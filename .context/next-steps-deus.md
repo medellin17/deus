@@ -1,7 +1,7 @@
 # deus: что дальше (состояние на 2026-11-29)
 
-> Точка входа для продолжения работы. Baseline commit: `a493850` (C0–C3 запушены);
-> Runtime P1/P1b — `6e71206`. Текущие тесты: 557, `typecheck` 0, `v2:smoke` ok,
+> Точка входа для продолжения работы. Baseline commit: `0641c23` (C0–C3 запушены);
+> Runtime P1/P1b — `6e71206`. Текущие тесты: 572, `typecheck` 0, `v2:smoke` ok,
 > live same-id probe OpenCode 2.4.2 — один durable admission.
 
 ## Где мы сейчас
@@ -19,7 +19,8 @@
 | Runtime P1 | done, `6e71206` |
 | Runtime P1b | done, `6e71206` |
 | Orchestration C0–C2 | done, `a493850` |
-| Orchestration C3 | done; discover/SPEC approval, 557 тестов |
+| Orchestration C3 | done, `0641c23`; discover/SPEC approval |
+| Orchestration C4 | done; planner/plan review/rework, 572 теста |
 
 Аудит: `.context/deep-audit-report.md` (4 направления, TOP-3 угрозы).
 Планы P1: `.context/plan-06…09-*.md`. Дорожная карта:
@@ -57,11 +58,11 @@
 
 `SPEC.md + PLAN.md`: пятиролевый pipeline, model routing, teams и
 bounded swarm. SPEC активирован, PLAN готов после ручного review без `[Critical]`/`[Major]`;
-отчёт `.context/plan-review-report.md`. C0–C2 завершены и запушены коммитом `a493850`.
-C3 (stack checkpoint, discover и SPEC approval) тоже завершён: 557 тестов, typecheck
-и smoke зелёные. Runner пишет `SPEC.md`, ждёт `--approve-spec --resume`, сохраняет
-hash approval и переходит в `planning`; planner/review реализуются в C4. Следующий
-шаг — C4 (planner, plan review и один rework). Решение по scope:
+отчёт `.context/plan-review-report.md`. C0–C3 запушены; C3 — коммит `0641c23`.
+C4 (planner, plan review и один rework) завершён: 572 теста, typecheck и smoke
+зелёные. Runner пишет `PLAN.md`/`plan.json`, проверяет hashes, сохраняет reviewer
+verdict и после `pass` переходит в `implementing`. Выполнение карточек намеренно
+остановлено до C5. Следующий шаг — C5 (implement → gate → verify → close).
 `workspace/budget/reports_to` остаются follow-up.
 
 ## Отложенные follow-up

@@ -131,3 +131,21 @@
 - **Rule:** Stack run and approval resume hold the existing project lock; `waiting`/`blocked` return exit code 2.
   **Why:** Approval must not race another writer, and automation must distinguish human checkpoints from runner failure.
   **Check:** `cli-stack.test.ts` and lock call path in `src/v2/cli.ts`.
+
+## Orchestration C4 — planner and plan review
+
+- **Rule:** StackPlan is a strict 1–8 card schema with unique ids and dependencies only on earlier cards; `PLAN.md` and `plan.json` are deterministic runner-owned artifacts.
+  **Why:** C5 executes a linear card sequence and must not infer agents, permissions or ordering from model prose.
+  **Check:** `src/__tests__/v2/stack-plan.test.ts`.
+- **Rule:** Planner and reviewer attempts are checkpointed with role, attempt, prior cost and cost knowledge before output parsing; invalid plan/verdict fails the run.
+  **Why:** Paid attempts must survive crashes, and malformed model output must never authorize implementation.
+  **Check:** `stack.test.ts` invalid-output, resume and cost-carry tests.
+- **Rule:** Plan review allows exactly one persisted `planRework`; the first `changes_requested` returns formatted findings to planner, the second blocks.
+  **Why:** The retry budget belongs to the checkpoint, not to prompt text or model memory.
+  **Check:** stack rework and second-changes tests.
+- **Rule:** A plan is accepted only after reviewer `pass` and fresh SPEC/PLAN hash checks both before and after review; `implementing` is not execution in C4.
+  **Why:** Files changed during review must not be accepted under a stale verdict, and C5 owns all code changes.
+  **Check:** stack pass, PLAN tamper and changed-during-review tests.
+- **Rule:** Reviewer/verifier artifacts render structured verdicts; stack progress exposes plan/review attempts and phase changes.
+  **Why:** Human and automated resume need actionable evidence, not only raw model JSON.
+  **Check:** `pipeline.ts` artifact rendering, `plan-review.md` assertions and CLI progress tests.

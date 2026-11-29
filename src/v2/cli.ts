@@ -648,13 +648,35 @@ function printProgress(event: PipelineProgress): void {
 function printStackProgress(event: StackProgress): void {
   switch (event.type) {
     case "discover-start":
-      log("[stack] discover ...");
+      log(`[stack] discover — attempt ${event.attempt} ...`);
       break;
     case "discover-end": {
       const { result } = event;
       const status = result.status === "succeeded" ? "ok" : `failed: ${result.error}`;
       log(
         `[stack] discover — ${status} (${formatDuration(result.durationMs)}, ${formatCost(result.cost, result.costEstimated, isCostKnown(result))})`,
+      );
+      break;
+    }
+    case "plan-start":
+      log(`[stack] plan — attempt ${event.attempt} ...`);
+      break;
+    case "plan-end": {
+      const { result } = event;
+      const status = result.status === "succeeded" ? "ok" : `failed: ${result.error}`;
+      log(
+        `[stack] plan — ${status} (${formatDuration(result.durationMs)}, ${formatCost(result.cost, result.costEstimated, isCostKnown(result))})`,
+      );
+      break;
+    }
+    case "plan-review-start":
+      log(`[stack] plan review — attempt ${event.attempt} ...`);
+      break;
+    case "plan-review-end": {
+      const { result } = event;
+      const status = result.status === "succeeded" ? "ok" : `failed: ${result.error}`;
+      log(
+        `[stack] plan review — ${status} (${formatDuration(result.durationMs)}, ${formatCost(result.cost, result.costEstimated, isCostKnown(result))})`,
       );
       break;
     }
@@ -714,8 +736,18 @@ function printHumanResult(result: { runDir: string; state: RunState }): void {
   if (state.baseline) log(`baseline: ${state.baseline.status}`);
   if (state.stack) {
     log(`stack:    ${state.stack.phase}`);
-    if (state.stack.phase === "awaiting_spec" || state.stack.phase === "planning") {
+    if (state.stack.phase !== "discover" && state.stack.phase !== "awaiting_spec") {
       log(`spec:     ${path.join(state.workDir, state.stack.spec.path)} (${state.stack.spec.hash.slice(0, 12)})`);
+    }
+    if (state.stack.phase === "plan_review" || state.stack.phase === "implementing") {
+      log(`plan:     ${path.join(state.workDir, state.stack.plan.path)} (${state.stack.plan.hash.slice(0, 12)})`);
+    }
+    if (
+      state.stack.phase === "planning" ||
+      state.stack.phase === "plan_review" ||
+      state.stack.phase === "implementing"
+    ) {
+      log(`rework:   ${state.stack.planRework}/1`);
     }
     if (state.stack.phase === "awaiting_spec" && state.stack.questions.length > 0) {
       log(`questions: ${state.stack.questions.length}`);

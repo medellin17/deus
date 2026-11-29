@@ -81,19 +81,19 @@ npm run v2 -- --cwd /path/to/project --pipeline build "Добавь multiply(a, 
 | `fix` | `investigate` → `fix` → `verify` | Баг с неизвестной причиной |
 | `audit` | `survey` → `audit` → `synthesize` | Аудит без изменений в коде |
 | `auto` | план от LLM-планировщика | Нестандартная задача |
-| `stack` | `architect/discover` → SPEC approval → дальнейшие фазы C4–C5 | Role-based процесс с явным подтверждением SPEC |
+| `stack` | `architect/discover` → SPEC approval → planner → plan review → implementing (C5) | Role-based процесс с явным подтверждением SPEC и PLAN |
 
 `plan`, `investigate`, `survey`, `review`, `verify`, `audit`, `synthesize` работают
 с запретом на `edit`, `shell` и `subagent`. Реализация (`implement`, `fix`) получает
 полный доступ, но её действия ограничены permission-политикой и worktree.
 
-## Stack pipeline: discover и SPEC approval
+## Stack pipeline: discover, SPEC approval и plan review
 
 ```bash
 npm run v2 -- --cwd /path/to/project --pipeline stack "Нужно переработать загрузчик конфигов"
 ```
 
-В карточке C3 реализованы первые фазы:
+В карточках C3–C4 реализованы фазы до implementation:
 
 1. Runner резолвит пять ролей из живого списка агентов OpenCode.
 2. `architect` работает read-only и возвращает один JSON-объект с `spec_markdown`
@@ -102,16 +102,23 @@ npm run v2 -- --cwd /path/to/project --pipeline stack "Нужно перераб
    `.deus/runs/<runId>/run.json`; фаза становится `awaiting_spec`, статус — `waiting`.
 4. Код выхода — `2`. В консоль печатается готовая команда resume с `--approve-spec`.
 5. Пользователь может поправить `SPEC.md` в worktree. `--approve-spec --resume`
-   пересчитывает SHA-256 текущего файла и сохраняет approval timestamp/hash в фазе
-   `planning`. Изменённый после approval SPEC блокирует следующий resume.
+   пересчитывает SHA-256 текущего файла, сохраняет approval timestamp/hash и сразу
+   продолжает `planning`. Изменённый после approval SPEC блокирует следующий resume.
+6. `planner` возвращает `StackPlan` из 1–8 карточек. Runner атомарно пишет `PLAN.md`
+   и `plan.json`, сохраняет plan hash и передаёт план `reviewer`.
+7. `pass` переводит checkpoint в `implementing`. `changes_requested` возвращает
+   findings planner один раз; второй `changes_requested` или `blocked` останавливает
+   run. Невалидный plan/verdict — `failed`, а не implicit pass.
+8. После `pass` C4 завершается как `blocked` с сообщением `C5`: cards, gate, verifier
+   и close ещё не реализованы, поэтому implementation/apply не запускаются.
 
 Обычный `--resume` без `--approve-spec` не повторяет завершённый discover. После
-approval architect тоже не вызывается. Незавершённый или упавший discover при
-resume повторяется с сохранённой стоимостью предыдущей попытки.
+approval architect тоже не вызывается. Незавершённые discover/planning/plan_review
+повторяют только свою фазу и переносят стоимость предыдущих попыток. Перед review,
+принятием verdict и входом в implementing проверяются SPEC/PLAN hashes.
 
-На текущей карточке C3 planner ещё не реализован: после approval checkpoint
-переходит в `planning` и завершается как `blocked` с явным сообщением `C4`.
-Никакой implementation/apply до появления C4–C5 не запускается. Старые
+StackPlan — отдельная схема карточек `id/title/why/what/how/dependsOn/degradation/checks/rollback`;
+она не использует legacy `PlanStep` и не выбирает агентов сама. Старые
 `build/fix/audit/auto` не меняют поведение.
 
 ## Планировщик
@@ -231,7 +238,7 @@ ignore-правилами. Иначе раннер не трогает осно�
 Код выхода: `0` — успех и мерж выполнен (или изменений нет), `1` — прогон упал,
 `2` — прогон успешен, но изменения остались в ветке и требуют ручного мержа.
 Для `stack` код `2` также означает ожидание SPEC approval или блокировку, требующую
-решения/следующей карточки; `0` пока не достигается в C3.
+решения/следующей карточки; `0` пока не достигается в C4.
 
 ```bash
 npm run v2 -- ...              # авто-мерж при чистых условиях
@@ -283,7 +290,8 @@ Worktree и план берутся из чекпоинта. Модель про
 
 Для stack в фазе `awaiting_spec` используйте напечатанную команду с
 `--approve-spec --resume`. Approval выполняется под тем же project lock, что и прогон;
-hash берётся от текущего `SPEC.md`, а не от старого черновика.
+hash берётся от текущего `SPEC.md`, а не от старого черновика. В фазах `planning` и
+`plan_review` продолжайте обычным `--resume <runId>` без `--approve-spec`.
 
 Старые checkpoints без `costKnown` читаются, но legacy zero и legacy retries без
 `priorCostKnown=true` считаются неизвестной стоимостью. Без cap resume работает и

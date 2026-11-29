@@ -5,6 +5,7 @@ import path from "node:path";
 import { applyBaseline, runGate } from "./gate.ts";
 import { isCostKnown, isStepCostKnown, preflightCostCap } from "./pricing.ts";
 import { generatePlan, planToSteps, type PlannerInput } from "./planner.ts";
+import { formatVerdict } from "./verdict.ts";
 import type {
   CheckCommand,
   Executor,
@@ -257,6 +258,10 @@ export function writeStepArtifact(
     result.text || "(empty)",
   ];
 
+  if (result.verdict) {
+    lines.push("", "## Structured verdict", "", formatVerdict(result.verdict));
+  }
+
   if (result.gate) {
     lines.push("", "## Checks", "");
     if (result.gate.baselineStatus) {
@@ -345,8 +350,21 @@ export function writeRunSummary(runDir: string, state: RunState): void {
     state.stack?.phase === "awaiting_spec" || state.stack?.phase === "planning"
       ? `- SPEC hash: \`${state.stack.spec.hash}\``
       : undefined,
-    state.stack?.phase === "planning"
+    state.stack?.phase === "planning" ||
+    state.stack?.phase === "plan_review" ||
+    state.stack?.phase === "implementing"
       ? `- SPEC approved: ${state.stack.approval.approvedAt}`
+      : undefined,
+    state.stack?.phase === "plan_review" || state.stack?.phase === "implementing"
+      ? `- PLAN hash: \`${state.stack.plan.hash}\``
+      : undefined,
+    state.stack?.phase === "planning" ||
+    state.stack?.phase === "plan_review" ||
+    state.stack?.phase === "implementing"
+      ? `- Plan rework: ${state.stack.planRework}/1`
+      : undefined,
+    state.stack?.phase === "implementing"
+      ? `- PLAN accepted: ${state.stack.acceptedAt}`
       : undefined,
     state.error ? `- Error: ${state.error}` : undefined,
     "",

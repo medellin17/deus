@@ -403,6 +403,9 @@ Approval сохраняет фазу `planning`; её выполнение на�
 
 ### C4. Planner, plan review и один rework
 
+**Статус:** done, 2026-11-29. Evidence: typecheck, 572/572 tests, `v2:smoke ok`.
+Reviewer `pass` переводит в `implementing`; выполнение карточек начинается в C5.
+
 **Зачем.** План должен быть проверен до реализации.
 
 **Что.** StackPlan schema, `PLAN.md`, reviewer verdict, один planner rework.

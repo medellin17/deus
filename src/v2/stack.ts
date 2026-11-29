@@ -11,10 +11,20 @@ import {
   writeStepArtifact,
 } from "./pipeline.ts";
 import { STACK_ROLES, stackPermissions, type StackRole } from "./roles.ts";
-import type { Executor, PipelineStepDef, RunState, StepExecution } from "./types.ts";
+import {
+  parseStackPlan,
+  renderStackPlanMarkdown,
+  serializeStackPlan,
+  STACK_PLAN_JSON_PATH,
+  STACK_PLAN_PATH,
+  validateStackPlan,
+  type StackPlan,
+} from "./stack-plan.ts";
+import type { Executor, PipelineStepDef, PlanStep, RunState, StepExecution } from "./types.ts";
+import { formatVerdict, parseVerdict, type Verdict } from "./verdict.ts";
 
 export const STACK_SPEC_PATH = "SPEC.md";
-const PLANNING_PENDING = "stack planning is not implemented yet (C4)";
+const IMPLEMENTATION_PENDING = "stack implementation is not implemented yet (C5)";
 const MAX_SPEC_CHARS = 200_000;
 const MAX_QUESTIONS = 20;
 const MAX_QUESTION_CHARS = 2_000;
@@ -31,12 +41,24 @@ export interface StackApproval {
   approvedAt: string;
 }
 
+export interface StackPlanRef {
+  path: string;
+  /** SHA-256 of the exact rendered PLAN.md bytes. */
+  hash: string;
+}
+
 interface StackCore {
   version: 1;
   agents: Record<StackRole, string>;
 }
 
-/** Discriminated stack checkpoint. Later cards extend this union in C4–C5. */
+interface ApprovedStackCore extends StackCore {
+  spec: StackSpec;
+  questions: string[];
+  approval: StackApproval;
+}
+
+/** Discriminated stack checkpoint. Implementation cards extend this in C5. */
 export type StackState =
   | (StackCore & { phase: "discover" })
   | (StackCore & {
@@ -44,11 +66,21 @@ export type StackState =
       spec: StackSpec;
       questions: string[];
     })
-  | (StackCore & {
+  | (ApprovedStackCore & {
       phase: "planning";
-      spec: StackSpec;
-      questions: string[];
-      approval: StackApproval;
+      planRework: number;
+      reworkFeedback?: string;
+    })
+  | (ApprovedStackCore & {
+      phase: "plan_review";
+      plan: StackPlanRef;
+      planRework: number;
+    })
+  | (ApprovedStackCore & {
+      phase: "implementing";
+      plan: StackPlanRef;
+      planRework: number;
+      acceptedAt: string;
     });
 
 export type StackPhase = StackState["phase"];
@@ -74,8 +106,12 @@ export interface RunStackOptions {
 }
 
 export type StackProgress =
-  | { type: "discover-start" }
+  | { type: "discover-start"; attempt: number }
   | { type: "discover-end"; result: StepExecution }
+  | { type: "plan-start"; attempt: number }
+  | { type: "plan-end"; result: StepExecution }
+  | { type: "plan-review-start"; attempt: number }
+  | { type: "plan-review-end"; result: StepExecution }
   | { type: "phase-change"; phase: StackPhase }
   | { type: "run-end"; state: RunState };
 
@@ -88,6 +124,10 @@ export interface ArchitectDraft {
   specMarkdown: string;
   questions: string[];
 }
+
+type StackStepOutcome =
+  | { kind: "result"; index: number; result: StepExecution }
+  | { kind: "error"; index: number; error: string };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -104,6 +144,46 @@ function isHash(value: unknown): value is string {
   return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 }
 
+function assertSpecRef(value: unknown): asserts value is StackSpec {
+  if (!isRecord(value) || value.path !== STACK_SPEC_PATH || !isHash(value.hash)) {
+    throw new Error("stack checkpoint SPEC reference is invalid");
+  }
+}
+
+function assertPlanRef(value: unknown): asserts value is StackPlanRef {
+  if (!isRecord(value) || value.path !== STACK_PLAN_PATH || !isHash(value.hash)) {
+    throw new Error("stack checkpoint PLAN reference is invalid");
+  }
+}
+
+function assertQuestions(value: unknown): asserts value is string[] {
+  if (!Array.isArray(value) || value.length > MAX_QUESTIONS) {
+    throw new Error("stack checkpoint questions are invalid");
+  }
+  for (const [index, question] of value.entries()) {
+    if (typeof question !== "string" || question.trim().length === 0) {
+      throw new Error(`stack checkpoint questions[${index}] is invalid`);
+    }
+  }
+}
+
+function assertApproval(value: unknown): asserts value is StackApproval {
+  if (
+    !isRecord(value) ||
+    !isHash(value.hash) ||
+    typeof value.approvedAt !== "string" ||
+    value.approvedAt.length === 0
+  ) {
+    throw new Error("stack checkpoint SPEC approval is invalid");
+  }
+}
+
+function assertRework(value: unknown): asserts value is number {
+  if (value !== 0 && value !== 1) {
+    throw new Error("stack checkpoint planRework must be 0 or 1");
+  }
+}
+
 function assertStackState(value: unknown): asserts value is StackState {
   if (!isRecord(value) || value.version !== 1) {
     throw new Error("stack checkpoint has an unsupported version");
@@ -114,33 +194,30 @@ function assertStackState(value: unknown): asserts value is StackState {
   }
 
   if (value.phase === "discover") return;
-  if (value.phase !== "awaiting_spec" && value.phase !== "planning") {
-    throw new Error(`stack checkpoint has unknown phase "${String(value.phase)}"`);
+  if (value.phase === "awaiting_spec") {
+    assertSpecRef(value.spec);
+    assertQuestions(value.questions);
+    return;
   }
   if (
-    !isRecord(value.spec) ||
-    value.spec.path !== STACK_SPEC_PATH ||
-    !isHash(value.spec.hash)
+    value.phase !== "planning" &&
+    value.phase !== "plan_review" &&
+    value.phase !== "implementing"
   ) {
-    throw new Error("stack checkpoint SPEC reference is invalid");
+    throw new Error(`stack checkpoint has unknown phase "${String(value.phase)}"`);
   }
-  if (!Array.isArray(value.questions) || value.questions.length > MAX_QUESTIONS) {
-    throw new Error("stack checkpoint questions are invalid");
-  }
-  for (const [index, question] of value.questions.entries()) {
-    if (typeof question !== "string" || question.trim().length === 0) {
-      throw new Error(`stack checkpoint questions[${index}] is invalid`);
-    }
-  }
+
+  assertSpecRef(value.spec);
+  assertQuestions(value.questions);
+  assertApproval(value.approval);
+  assertRework(value.planRework);
   if (value.phase === "planning") {
-    if (
-      !isRecord(value.approval) ||
-      !isHash(value.approval.hash) ||
-      typeof value.approval.approvedAt !== "string" ||
-      value.approval.approvedAt.length === 0
-    ) {
-      throw new Error("stack checkpoint SPEC approval is invalid");
-    }
+    if (value.planRework === 1) requiredString(value.reworkFeedback, "stack checkpoint reworkFeedback");
+    return;
+  }
+  assertPlanRef(value.plan);
+  if (value.phase === "implementing") {
+    requiredString(value.acceptedAt, "stack checkpoint acceptedAt");
   }
 }
 
@@ -206,6 +283,69 @@ ${task}
 questions должен быть массивом строк; если вопросов нет, используй пустой массив.`;
 }
 
+export function buildStackPlannerPrompt(
+  task: string,
+  specMarkdown: string,
+  reworkFeedback?: string,
+): string {
+  const rework = reworkFeedback
+    ? `\n\n## Rework reviewer findings\n\n${reworkFeedback}\n\nИсправь план по этим findings. Верни только исправленный JSON.`
+    : "";
+  return `Ты выполняешь фазу planning stack pipeline. Преврати утверждённый SPEC в атомарные карточки для implementer.
+
+## Исходная задача
+
+${task}
+
+## Утверждённый SPEC
+
+${specMarkdown}
+
+## Правила
+
+- Только чтение: не изменяй файлы и не запускай команды.
+- От 1 до 8 карточек, в линейном порядке. DAG и joins не нужны.
+- Каждая карточка должна быть отдельно проверяемой и иметь откат.
+- dependsOn может ссылаться только на более раннюю карточку.
+- checks — конкретные команды или проверяемые сценарии. Не выдумывай агентов и права.
+- Не добавляй работу вне SPEC.${rework}
+
+## Формат ответа
+
+Верни ТОЛЬКО один JSON-объект, без markdown и пояснений:
+
+{"goal":"...","cards":[{"id":"kebab-case","title":"...","why":"...","what":"...","how":["..."],"dependsOn":[],"degradation":"...","checks":["..."],"rollback":"..."}]}`;
+}
+
+export function buildStackReviewerPrompt(
+  specMarkdown: string,
+  planMarkdown: string,
+  planHash: string,
+): string {
+  return `Ты независимо проверяешь PLAN stack pipeline. Не исправляй его и не переходи к реализации.
+
+## Утверждённый SPEC
+
+${specMarkdown}
+
+## PLAN.md
+
+SHA-256: ${planHash}
+
+${planMarkdown}
+
+## Правила
+
+- Только чтение: не изменяй файлы и не запускай команды.
+- Проверь соответствие SPEC, полноту acceptance-критериев, атомарность карточек, зависимости, проверки, откат и деградацию.
+- Не включай стилистические придирки. Найди реальные дыры.
+- Верни ТОЛЬКО один JSON-объект по контракту ниже.
+
+{"verdict":"pass|changes_requested|blocked","findings":[{"severity":"critical|major|minor|info","file":"PLAN.md","line":1,"problem":"...","required_change":"..."}],"evidence":["..."]}
+
+pass требует пустой findings. changes_requested требует хотя бы один actionable finding. blocked требует finding или evidence.`;
+}
+
 function discoverStep(agent: string): PipelineStepDef {
   return {
     id: "discover",
@@ -213,6 +353,14 @@ function discoverStep(agent: string): PipelineStepDef {
     task: buildArchitectPrompt(""),
     permissions: stackPermissions("architect"),
   };
+}
+
+function plannerStep(agent: string, prompt: string): PipelineStepDef {
+  return { id: "plan", agent, task: prompt, permissions: stackPermissions("planner") };
+}
+
+function reviewerStep(agent: string, prompt: string): PipelineStepDef {
+  return { id: "plan-review", agent, task: prompt, permissions: stackPermissions("reviewer") };
 }
 
 function writeAtomic(file: string, text: string): void {
@@ -226,27 +374,229 @@ function hashBytes(bytes: Buffer): string {
   return crypto.createHash("sha256").update(bytes).digest("hex");
 }
 
-function readApprovedSpec(state: RunState): string {
-  if (state.stack?.phase !== "awaiting_spec" && state.stack?.phase !== "planning") {
-    throw new Error("stack checkpoint has no SPEC to approve");
+function readSpec(state: RunState): { text: string; hash: string } {
+  if (
+    state.stack?.phase !== "awaiting_spec" &&
+    state.stack?.phase !== "planning" &&
+    state.stack?.phase !== "plan_review" &&
+    state.stack?.phase !== "implementing"
+  ) {
+    throw new Error("stack checkpoint has no SPEC");
   }
   const file = path.join(state.workDir, state.stack.spec.path);
   if (!fs.existsSync(file)) throw new Error(`approved SPEC file is missing: ${file}`);
   const bytes = fs.readFileSync(file);
-  if (bytes.toString("utf-8").trim().length === 0) {
-    throw new Error(`approved SPEC file is empty: ${file}`);
-  }
-  return hashBytes(bytes);
+  const text = bytes.toString("utf-8");
+  if (text.trim().length === 0) throw new Error(`approved SPEC file is empty: ${file}`);
+  return { text, hash: hashBytes(bytes) };
 }
 
-/**
- * Owns the stack checkpoint and phase transitions. C3 implements discover and
- * explicit SPEC approval; planning is persisted as the next phase for C4.
- */
+function readApprovedSpec(state: RunState): { text: string; hash: string } {
+  const current = readSpec(state);
+  const stack = state.stack;
+  if (
+    stack === undefined ||
+    (stack.phase !== "awaiting_spec" &&
+      stack.phase !== "planning" &&
+      stack.phase !== "plan_review" &&
+      stack.phase !== "implementing")
+  ) {
+    throw new Error("stack checkpoint has no approved SPEC");
+  }
+  if (
+    stack.phase !== "awaiting_spec" &&
+    (current.hash !== stack.approval.hash || current.hash !== stack.spec.hash)
+  ) {
+    throw new Error("SPEC.md changed after approval; restore it or start a new stack run");
+  }
+  return current;
+}
+
+function readCheckedPlan(state: RunState): { plan: StackPlan; markdown: string; hash: string } {
+  if (state.stack?.phase !== "plan_review" && state.stack?.phase !== "implementing") {
+    throw new Error("stack checkpoint has no PLAN to review");
+  }
+  const jsonFile = path.join(state.workDir, STACK_PLAN_JSON_PATH);
+  const markdownFile = path.join(state.workDir, STACK_PLAN_PATH);
+  if (!fs.existsSync(jsonFile)) throw new Error(`stack plan file is missing: ${jsonFile}`);
+  if (!fs.existsSync(markdownFile)) throw new Error(`stack plan file is missing: ${markdownFile}`);
+
+  let plan: StackPlan;
+  try {
+    plan = validateStackPlan(JSON.parse(fs.readFileSync(jsonFile, "utf-8")));
+  } catch (error) {
+    throw new Error(`stack plan.json is invalid: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const markdown = fs.readFileSync(markdownFile, "utf-8");
+  const hash = hashBytes(Buffer.from(markdown, "utf-8"));
+  if (hash !== state.stack.plan.hash) {
+    throw new Error("PLAN.md hash changed after planning; restore it before review or implementation");
+  }
+  if (markdown !== renderStackPlanMarkdown(plan)) {
+    throw new Error("PLAN.md does not match plan.json; restore the runner-owned plan files");
+  }
+  return { plan, markdown, hash };
+}
+
+function writePlanFiles(workDir: string, plan: StackPlan): string {
+  const markdown = renderStackPlanMarkdown(plan);
+  writeAtomic(path.join(workDir, STACK_PLAN_JSON_PATH), serializeStackPlan(plan));
+  writeAtomic(path.join(workDir, STACK_PLAN_PATH), markdown);
+  return hashBytes(Buffer.from(markdown, "utf-8"));
+}
+
+function planSteps(plan: StackPlan, agent: string): PlanStep[] {
+  return plan.cards.map((card) => ({
+    id: card.id,
+    agent,
+    mode: "change",
+    task: `${card.title}: ${card.what}`,
+  }));
+}
+
+function writePlanReviewArtifact(runDir: string, result: StepExecution, verdict: Verdict, planHash: string): void {
+  fs.writeFileSync(
+    path.join(runDir, "plan-review.md"),
+    `${[
+      "# Plan review",
+      "",
+      `- Agent: \`${result.agent}\``,
+      `- Role: \`${result.role ?? "reviewer"}\``,
+      `- Model: \`${result.model ?? "unknown"}\``,
+      `- Session: \`${result.sessionID || "none"}\``,
+      `- Status: **${result.status}**`,
+      `- PLAN hash: \`${planHash}\``,
+      "",
+      formatVerdict(verdict),
+      "",
+      "## Raw output",
+      "",
+      result.text || "(empty)",
+    ].join("\n")}\n`,
+    "utf-8",
+  );
+}
+
+function failedExecution(step: PipelineStepDef, role: StackRole, error: string): StepExecution {
+  const now = new Date().toISOString();
+  return {
+    stepId: step.id,
+    agent: step.agent,
+    role,
+    sessionID: "",
+    status: "failed",
+    text: "",
+    transcript: "",
+    error,
+    costKnown: false,
+    startedAt: now,
+    endedAt: now,
+    durationMs: 0,
+    permissionDecisions: [],
+  };
+}
+
+/** Runs and checkpoints one paid stack attempt before parsing its output. */
+async function executeStackStep(
+  options: RunStackOptions,
+  state: RunState,
+  runDir: string,
+  step: PipelineStepDef,
+  role: StackRole,
+): Promise<StackStepOutcome> {
+  const existingIndex = state.steps.findIndex((item) => item.stepId === step.id);
+  const index = existingIndex === -1 ? state.steps.length : existingIndex;
+  const existing = state.steps[index];
+  const priorCost = existing ? (existing.cost ?? 0) + (existing.priorCost ?? 0) : 0;
+  const priorCostKnown = existing ? isStepCostKnown(existing) : true;
+  const attempt = existing ? (existing.attempt ?? 1) + 1 : 1;
+
+  if (role === "architect") options.onProgress?.({ type: "discover-start", attempt });
+  if (role === "planner") options.onProgress?.({ type: "plan-start", attempt });
+  if (role === "reviewer") options.onProgress?.({ type: "plan-review-start", attempt });
+
+  if (options.maxCost !== undefined) {
+    if (!isRunCostKnown(state) || !priorCostKnown) {
+      return {
+        kind: "error",
+        index,
+        error: "checkpoint cost is unknown; --max-cost cannot be enforced safely",
+      };
+    }
+    if (totalCost(state) >= options.maxCost) {
+      return {
+        kind: "error",
+        index,
+        error: `cost cap reached before stack ${step.id}: ~$${totalCost(state).toFixed(4)} >= $${options.maxCost.toFixed(4)}`,
+      };
+    }
+  }
+
+  const startedAt = new Date().toISOString();
+  const started = Date.now();
+  let result: StepExecution;
+  try {
+    result = await options.executor.run({
+      step,
+      prompt: step.task,
+      runId: options.runId,
+      index,
+      workDir: state.workDir,
+      timeoutMs: step.timeoutMs ?? options.timeoutMs,
+      signal: options.signal,
+    });
+  } catch (error) {
+    result = {
+      ...failedExecution(step, role, error instanceof Error ? error.message : String(error)),
+      startedAt,
+      endedAt: new Date().toISOString(),
+      durationMs: Date.now() - started,
+    };
+  }
+
+  result.role = role;
+  result.attempt = attempt;
+  result.costKnown = isCostKnown(result);
+  result.priorCost = priorCost;
+  result.priorCostKnown = priorCostKnown;
+  state.steps[index] = result;
+
+  if (options.signal?.aborted) {
+    result.status = "failed";
+    result.error = "run interrupted";
+  }
+  if (options.maxCost !== undefined) {
+    if (!isStepCostKnown(result)) {
+      result.status = "failed";
+      result.error = "cost is unknown; --max-cost cannot be enforced safely";
+    } else if (totalCost(state) > options.maxCost) {
+      result.status = "failed";
+      result.error = `cost limit exceeded: ~$${totalCost(state).toFixed(4)} > $${options.maxCost.toFixed(4)}`;
+    }
+  }
+
+  const suffix = attempt > 1 ? `-attempt-${attempt}` : "";
+  writeStepArtifact(runDir, index, step, result, suffix);
+  persistRunState(runDir, state);
+
+  if (role === "architect") options.onProgress?.({ type: "discover-end", result });
+  if (role === "planner") options.onProgress?.({ type: "plan-end", result });
+  if (role === "reviewer") options.onProgress?.({ type: "plan-review-end", result });
+  return { kind: "result", index, result };
+}
+
+/** Owns stack checkpoint and transitions; no implementation starts before C5. */
 export async function runStack(options: RunStackOptions): Promise<StackResult> {
-  const architectStep = discoverStep(options.agents.architect);
-  const discoverModel = options.modelFor?.(architectStep) ?? options.model;
-  preflightCostCap(options.maxCost, [discoverModel], "stack discover");
+  const preflightSteps = [
+    discoverStep(options.agents.architect),
+    plannerStep(options.agents.planner, ""),
+    reviewerStep(options.agents.reviewer, ""),
+  ];
+  preflightCostCap(
+    options.maxCost,
+    preflightSteps.map((step) => options.modelFor?.(step) ?? options.model),
+    "stack phases",
+  );
 
   const runDir = runDirFor(options.projectDir, options.runId);
   fs.mkdirSync(runDir, { recursive: true });
@@ -301,33 +651,146 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
 
   if (state.stack?.phase === "awaiting_spec") {
     if (!options.approveSpec) return finish("waiting");
-
-    let currentHash: string;
+    let current: { text: string; hash: string };
     try {
-      currentHash = readApprovedSpec(state);
+      current = readSpec(state);
     } catch (error) {
       return finish("blocked", error instanceof Error ? error.message : String(error));
     }
     state.stack = {
       ...state.stack,
       phase: "planning",
-      spec: { path: STACK_SPEC_PATH, hash: currentHash },
-      approval: { hash: currentHash, approvedAt: new Date().toISOString() },
+      spec: { path: STACK_SPEC_PATH, hash: current.hash },
+      approval: { hash: current.hash, approvedAt: new Date().toISOString() },
+      planRework: 0,
     };
     options.onProgress?.({ type: "phase-change", phase: "planning" });
-    return finish("blocked", PLANNING_PENDING);
+    persistRunState(runDir, state);
   }
 
   if (state.stack?.phase === "planning") {
+    let spec: { text: string; hash: string };
     try {
-      const currentHash = readApprovedSpec(state);
-      if (currentHash !== state.stack.approval.hash || currentHash !== state.stack.spec.hash) {
-        return finish("blocked", "SPEC.md changed after approval; restore it or start a new stack run");
-      }
+      spec = readApprovedSpec(state);
     } catch (error) {
       return finish("blocked", error instanceof Error ? error.message : String(error));
     }
-    return finish("blocked", PLANNING_PENDING);
+    const step = plannerStep(
+      options.agents.planner,
+      buildStackPlannerPrompt(state.task, spec.text, state.stack.reworkFeedback),
+    );
+    const outcome = await executeStackStep(options, state, runDir, step, "planner");
+    if (outcome.kind === "error") return finish("failed", outcome.error);
+    const { index, result } = outcome;
+    if (result.status !== "succeeded") {
+      return finish(options.signal?.aborted ? "interrupted" : "failed", result.error ?? "planner failed");
+    }
+
+    let plan: StackPlan;
+    try {
+      plan = parseStackPlan(result.text);
+    } catch (error) {
+      result.status = "failed";
+      result.error = `planner returned invalid stack plan: ${error instanceof Error ? error.message : String(error)}`;
+      writeStepArtifact(runDir, index, step, result);
+      return finish("failed", result.error);
+    }
+
+    const planHash = writePlanFiles(state.workDir, plan);
+    state.plan = planSteps(plan, options.agents.implementer);
+    state.stack = {
+      ...state.stack,
+      phase: "plan_review",
+      plan: { path: STACK_PLAN_PATH, hash: planHash },
+    };
+    writeStepArtifact(runDir, index, step, result);
+    options.onProgress?.({ type: "phase-change", phase: "plan_review" });
+    persistRunState(runDir, state);
+  }
+
+  if (state.stack?.phase === "plan_review") {
+    let spec: { text: string; hash: string };
+    let checkedPlan: { plan: StackPlan; markdown: string; hash: string };
+    try {
+      spec = readApprovedSpec(state);
+      checkedPlan = readCheckedPlan(state);
+    } catch (error) {
+      return finish("failed", error instanceof Error ? error.message : String(error));
+    }
+    const step = reviewerStep(
+      options.agents.reviewer,
+      buildStackReviewerPrompt(spec.text, checkedPlan.markdown, checkedPlan.hash),
+    );
+    const outcome = await executeStackStep(options, state, runDir, step, "reviewer");
+    if (outcome.kind === "error") return finish("failed", outcome.error);
+    const { index, result } = outcome;
+    if (result.status !== "succeeded") {
+      return finish(options.signal?.aborted ? "interrupted" : "failed", result.error ?? "plan reviewer failed");
+    }
+
+    let verdict: Verdict;
+    try {
+      verdict = parseVerdict(result.text);
+    } catch (error) {
+      result.status = "failed";
+      result.error = `plan reviewer returned invalid verdict: ${error instanceof Error ? error.message : String(error)}`;
+      writeStepArtifact(runDir, index, step, result);
+      return finish("failed", result.error);
+    }
+    try {
+      readApprovedSpec(state);
+      const currentPlan = readCheckedPlan(state);
+      if (currentPlan.hash !== checkedPlan.hash) {
+        throw new Error("PLAN.md changed during review; restore it before accepting the verdict");
+      }
+    } catch (error) {
+      result.status = "failed";
+      result.error = error instanceof Error ? error.message : String(error);
+      writeStepArtifact(runDir, index, step, result);
+      return finish("failed", result.error);
+    }
+
+    result.verdict = verdict;
+    writeStepArtifact(runDir, index, step, result);
+    writePlanReviewArtifact(runDir, result, verdict, checkedPlan.hash);
+
+    if (verdict.verdict === "pass") {
+      state.stack = {
+        ...state.stack,
+        phase: "implementing",
+        acceptedAt: new Date().toISOString(),
+      };
+      options.onProgress?.({ type: "phase-change", phase: "implementing" });
+      return finish("blocked", IMPLEMENTATION_PENDING);
+    }
+    if (verdict.verdict === "blocked") {
+      return finish("blocked", formatVerdict(verdict));
+    }
+    if (state.stack.planRework === 1) {
+      return finish("blocked", `plan rework limit reached\n\n${formatVerdict(verdict)}`);
+    }
+
+    state.plan = undefined;
+    state.stack = {
+      ...state.stack,
+      phase: "planning",
+      planRework: 1,
+      reworkFeedback: formatVerdict(verdict),
+    };
+    writeStepArtifact(runDir, index, step, result);
+    options.onProgress?.({ type: "phase-change", phase: "planning" });
+    persistRunState(runDir, state);
+    return runStack({ ...options, resume: state, approveSpec: false });
+  }
+
+  if (state.stack?.phase === "implementing") {
+    try {
+      readApprovedSpec(state);
+      readCheckedPlan(state);
+    } catch (error) {
+      return finish("failed", error instanceof Error ? error.message : String(error));
+    }
+    return finish("blocked", IMPLEMENTATION_PENDING);
   }
 
   if (state.stack?.phase !== "discover") {
@@ -335,71 +798,14 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
   }
   if (options.signal?.aborted) return finish("interrupted", "run interrupted");
 
-  const existingIndex = state.steps.findIndex((step) => step.stepId === "discover");
-  const index = existingIndex === -1 ? state.steps.length : existingIndex;
-  const existing = state.steps[index];
-  const priorCost = existing ? (existing.cost ?? 0) + (existing.priorCost ?? 0) : 0;
-  const priorCostKnown = existing ? isStepCostKnown(existing) : true;
-
-  if (options.maxCost !== undefined) {
-    if (!isRunCostKnown(state) || !priorCostKnown) {
-      return finish("failed", "checkpoint cost is unknown; --max-cost cannot be enforced safely");
-    }
-    if (totalCost(state) >= options.maxCost) {
-      return finish(
-        "failed",
-        `cost cap reached before stack discover: ~$${totalCost(state).toFixed(4)} >= $${options.maxCost.toFixed(4)}`,
-      );
-    }
-  }
-
   const step: PipelineStepDef = {
-    ...architectStep,
+    ...discoverStep(options.agents.architect),
     task: buildArchitectPrompt(state.task),
   };
-  options.onProgress?.({ type: "discover-start" });
-
-  let result: StepExecution;
-  try {
-    result = await options.executor.run({
-      step,
-      prompt: step.task,
-      runId: options.runId,
-      index,
-      workDir: state.workDir,
-      timeoutMs: step.timeoutMs ?? options.timeoutMs,
-      signal: options.signal,
-    });
-  } catch (error) {
-    return finish(
-      options.signal?.aborted ? "interrupted" : "failed",
-      error instanceof Error ? error.message : String(error),
-    );
-  }
-
-  result.role = "architect";
-  result.attempt = existing ? (existing.attempt ?? 1) + 1 : 1;
-  result.costKnown = isCostKnown(result);
-  result.priorCost = priorCost;
-  result.priorCostKnown = priorCostKnown;
-  state.steps[index] = result;
-  options.onProgress?.({ type: "discover-end", result });
-
-  if (options.signal?.aborted) {
-    result.status = "failed";
-    result.error = "run interrupted";
-  }
-  if (options.maxCost !== undefined) {
-    if (!isStepCostKnown(result)) {
-      result.status = "failed";
-      result.error = "cost is unknown; --max-cost cannot be enforced safely";
-    } else if (totalCost(state) > options.maxCost) {
-      result.status = "failed";
-      result.error = `cost limit exceeded: ~$${totalCost(state).toFixed(4)} > $${options.maxCost.toFixed(4)}`;
-    }
-  }
+  const outcome = await executeStackStep(options, state, runDir, step, "architect");
+  if (outcome.kind === "error") return finish("failed", outcome.error);
+  const { index, result } = outcome;
   if (result.status !== "succeeded") {
-    writeStepArtifact(runDir, index, step, result, result.attempt && result.attempt > 1 ? `-attempt-${result.attempt}` : "");
     return finish(options.signal?.aborted ? "interrupted" : "failed", result.error ?? "architect failed");
   }
 
@@ -409,13 +815,11 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
   } catch (error) {
     result.status = "failed";
     result.error = `architect returned invalid SPEC draft: ${error instanceof Error ? error.message : String(error)}`;
-    state.steps[index] = result;
     writeStepArtifact(runDir, index, step, result);
     return finish("failed", result.error);
   }
 
   writeAtomic(path.join(state.workDir, STACK_SPEC_PATH), draft.specMarkdown);
-  state.steps[index] = result;
   state.stack = {
     ...state.stack,
     phase: "awaiting_spec",
