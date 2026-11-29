@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 
 import type Database from "better-sqlite3";
 
+import { isModelRef } from "./model.ts";
 import { openStore, openStoreReadonly } from "./store.ts";
 import { enqueueTransitionWake, cancelTaskWakes } from "./wake.ts";
 
@@ -25,6 +26,7 @@ export type BoardErrorCode =
   | "not_found"
   | "not_owner"
   | "invalid_transition"
+  | "invalid_input"
   | "dependency_not_done"
   | "verification_required"
   | "team_closed"
@@ -71,6 +73,8 @@ export interface BoardTask {
   doneWhen: string;
   assignee?: string;
   workspace?: string;
+  /** Per-task model override; used by team runs and visible on the board. */
+  model?: string;
   status: BoardStatus;
   priority: number;
   dependsOn: string[];
@@ -114,6 +118,7 @@ export interface CreateTaskInput {
   doneWhen?: string;
   assignee?: string;
   workspace?: string;
+  model?: string;
   dependsOn?: string[];
   priority?: number;
   actor: string;
@@ -187,6 +192,7 @@ interface TaskRow {
   done_when: string;
   assignee: string | null;
   workspace: string | null;
+  model: string | null;
   status: BoardStatus;
   priority: number;
   depends_on_json: string;
@@ -260,6 +266,7 @@ function toTask(row: TaskRow): BoardTask {
     doneWhen: row.done_when,
     assignee: row.assignee ?? undefined,
     workspace: row.workspace ?? undefined,
+    model: row.model ?? undefined,
     status: row.status,
     priority: row.priority,
     dependsOn: parseJson<string[]>(row.depends_on_json, []),
@@ -422,6 +429,15 @@ class SqliteBoard implements Board {
   }
 
   createTask(input: CreateTaskInput): BoardTask {
+    const model = input.model?.trim();
+    if (model !== undefined && !isModelRef(model)) {
+      throw new BoardError("invalid_input", `task model is invalid: ${model}`);
+    }
+    const assignee = input.assignee?.trim();
+    if (input.assignee !== undefined && assignee?.length === 0) {
+      throw new BoardError("invalid_input", "task assignee must not be empty");
+    }
+
     return this.write(() => {
       this.assertTeamActive(input.teamId);
       for (const dependency of input.dependsOn ?? []) {
@@ -442,9 +458,9 @@ class SqliteBoard implements Board {
       this.db
         .prepare(
           `INSERT INTO board_tasks (
-             board_task_id, team_id, title, goal, done_when, assignee, workspace,
+             board_task_id, team_id, title, goal, done_when, assignee, workspace, model,
              status, priority, depends_on_json, created_by, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'backlog', ?, ?, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'backlog', ?, ?, ?, ?, ?)`,
         )
         .run(
           taskId,
@@ -452,8 +468,9 @@ class SqliteBoard implements Board {
           input.title,
           input.goal,
           input.doneWhen ?? "",
-          input.assignee ?? null,
+          assignee ?? null,
           input.workspace ?? null,
+          model ?? null,
           input.priority ?? 0,
           JSON.stringify(input.dependsOn ?? []),
           input.actor,

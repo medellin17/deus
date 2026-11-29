@@ -2,10 +2,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import type { AgentRef } from "./agents.ts";
 import { BoardError } from "./board.ts";
 import type { Board, BoardEvent, BoardStatus, BoardTask, Verification } from "./board.ts";
 import type { OpenCodeClient } from "./client.ts";
-import { SessionExecutor } from "./executor.ts";
+import { SessionExecutor, type SessionExecutorOptions } from "./executor.ts";
 import { applyBaseline, runGate } from "./gate.ts";
 import {
   branchDiff,
@@ -29,6 +30,8 @@ import {
   type LeadDecision,
 } from "./lead.ts";
 import { acquireProjectLock, clearCrashMarker, readCrashMarker } from "./lock.ts";
+import { assertModelRef } from "./model.ts";
+import type { PermissionPolicy } from "./permissions.ts";
 import { isCostKnown, preflightCostCap } from "./pricing.ts";
 import { recordStepSession } from "./sessions.ts";
 import type { CheckCommand, Executor, GateResult } from "./types.ts";
@@ -61,8 +64,14 @@ export interface CodingTeamOptions {
   checks: CheckCommand[];
   /** Board actor for every mutation the runner performs. */
   actor?: string;
-  /** Agent that writes the code. */
+  /** Agent that writes the code; a task assignee takes precedence. */
   agent?: string;
+  /** Live agents used to validate assignees and resolve their models. */
+  agents?: AgentRef[];
+  /** An explicit --model must win over task and agent model overrides. */
+  modelExplicit?: boolean;
+  /** Permission policy for worker sessions; defaults to the built-in policy. */
+  policy?: PermissionPolicy;
   maxParallel?: number;
   /** Attempts a task may have before the runner blocks it. */
   maxAttempts?: number;
@@ -94,6 +103,10 @@ export interface TaskRunResult {
   title: string;
   status: "merged" | "review" | "blocked" | "error" | "skipped";
   boardStatus?: BoardStatus;
+  /** Effective worker agent for this attempt. */
+  agent?: string;
+  /** Effective worker model for this attempt. */
+  model?: string;
   branch?: string;
   workDir?: string;
   commit?: string;
@@ -140,6 +153,130 @@ export interface TeamRunResult {
   /** The run stopped because it reached `maxCost`. */
   costCapped: boolean;
   cost: number;
+}
+
+/** The agent and model one task runs with, resolved before any session. */
+export interface TaskSettings {
+  agent: string;
+  model: string;
+}
+
+/**
+ * The board stores the claim holder in `assignee`, so a task claimed by this
+ * run carries the runner's actor there. That value is bookkeeping, not a role;
+ * only a live agent id is taken as the worker.
+ */
+export function resolveTaskAgent(options: {
+  task: Pick<BoardTask, "boardTaskId" | "assignee">;
+  fallback: string;
+  actor: string;
+  known?: ReadonlySet<string>;
+}): string {
+  const assignee = options.task.assignee?.trim();
+  if (!assignee) return options.fallback;
+  if (options.known === undefined || options.known.has(assignee)) return assignee;
+  if (assignee === options.actor) return options.fallback;
+  const available = options.known.size > 0 ? [...options.known].sort().join(", ") : "none";
+  throw new TeamError(
+    "unknown_agent",
+    `task ${options.task.boardTaskId} is assigned to unknown agent "${assignee}"; available agents: ${available}`,
+  );
+}
+
+/**
+ * `--model` → task model → the agent's own model → run model. A task override
+ * must not survive an explicit --model: the operator asked for one model.
+ */
+export function resolveTaskModel(options: {
+  task: Pick<BoardTask, "model">;
+  agent: string;
+  runModel: string;
+  modelExplicit?: boolean;
+  agents?: readonly AgentRef[];
+}): string {
+  if (options.modelExplicit) return assertModelRef(options.runModel, "--model");
+  if (options.task.model !== undefined) {
+    return assertModelRef(options.task.model, "task model");
+  }
+  const agentModel = options.agents?.find((agent) => agent.id === options.agent)?.model;
+  if (agentModel !== undefined) {
+    return assertModelRef(agentModel, `agent ${options.agent} model`);
+  }
+  return assertModelRef(options.runModel, "run model");
+}
+
+/** One task's agent and model, with model-reference errors as team errors. */
+function taskSettings(
+  task: BoardTask,
+  options: Pick<CodingTeamOptions, "model" | "modelExplicit" | "agents">,
+  context: { fallback: string; actor: string; known?: ReadonlySet<string> },
+): TaskSettings {
+  const agent = resolveTaskAgent({
+    task,
+    fallback: context.fallback,
+    actor: context.actor,
+    known: context.known,
+  });
+  try {
+    return {
+      agent,
+      model: resolveTaskModel({
+        task,
+        agent,
+        runModel: options.model,
+        modelExplicit: options.modelExplicit,
+        agents: options.agents,
+      }),
+    };
+  } catch (error) {
+    throw new TeamError(
+      "invalid_input",
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+}
+
+/** Validates every team task before the run claims or starts any session. */
+function planTeamTasks(
+  board: Board,
+  options: Pick<
+    CodingTeamOptions,
+    "teamId" | "agent" | "actor" | "model" | "modelExplicit" | "agents"
+  >,
+): Map<string, TaskSettings> {
+  const known =
+    options.agents === undefined
+      ? undefined
+      : new Set(options.agents.map((agent) => agent.id));
+  const fallback = options.agent ?? "build";
+  const actor = options.actor ?? "team";
+  const settings = new Map<string, TaskSettings>();
+
+  for (const task of board.list({ teamId: options.teamId, limit: 1_000 })) {
+    // Only tasks this run can still pick up: a finished task with an old
+    // assignee must not block the whole team, `running` is recovered rather
+    // than re-run, and `blocked` needs an explicit human retry first.
+    if (task.status !== "backlog" && task.status !== "claimed" && task.status !== "review") {
+      continue;
+    }
+    settings.set(
+      task.boardTaskId,
+      taskSettings(task, options, { fallback, actor, known }),
+    );
+  }
+
+  return settings;
+}
+
+/** Kept separate from the run loop so the wiring is provable in tests. */
+export function teamSessionOptions(
+  options: Pick<CodingTeamOptions, "model" | "policy">,
+): SessionExecutorOptions {
+  return {
+    model: options.model,
+    modelFor: (step) => step.model ?? options.model,
+    policy: options.policy,
+  };
 }
 
 /** Same instruction, different whitespace and case. */
@@ -300,6 +437,8 @@ interface Deps {
     CodingTeamOptions;
   actor: string;
   agent: string;
+  /** Effective agent and model per board task, resolved before the run. */
+  settings: ReadonlyMap<string, TaskSettings>;
   executor: Executor;
   mergeLock: <T>(fn: () => Promise<T> | T) => Promise<T>;
   count: { value: number };
@@ -349,8 +488,38 @@ function attachAgentCommit(
 }
 
 async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResult }): Promise<TaskRunResult> {
-  const { board, options, actor, agent } = deps;
-  const base = { boardTaskId: task.boardTaskId, title: task.title, costKnown: true };
+  const { board, options, actor } = deps;
+  let settings: TaskSettings;
+  try {
+    // A task added to the board after the preflight is resolved here, so its
+    // assignee and model are never silently replaced by the fallback.
+    settings =
+      deps.settings.get(task.boardTaskId) ??
+      taskSettings(task, options, {
+        fallback: deps.agent,
+        actor,
+        known:
+          options.agents === undefined
+            ? undefined
+            : new Set(options.agents.map((agent) => agent.id)),
+      });
+  } catch (error) {
+    return {
+      boardTaskId: task.boardTaskId,
+      title: task.title,
+      status: "error",
+      costKnown: true,
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
+  const { agent, model } = settings;
+  const base = {
+    boardTaskId: task.boardTaskId,
+    title: task.title,
+    agent,
+    model,
+    costKnown: true,
+  };
   let claim: ReturnType<Board["claim"]>;
   try {
     claim = board.claim(task.boardTaskId, actor);
@@ -521,7 +690,7 @@ async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResul
     const prompt = promptFor(task, { notes, diff });
 
     const execution = await deps.executor.run({
-      step: { id: task.boardTaskId, agent, task: prompt },
+      step: { id: task.boardTaskId, agent, model, task: prompt },
       prompt,
       runId: options.runId,
       index: deps.count.value++,
@@ -862,9 +1031,20 @@ export async function runCodingTeam(
       "a coding team cannot mark work done without checks; add \"checks\" to deus.json",
     );
   }
+  let settings: Map<string, TaskSettings>;
   try {
-    preflightCostCap(options.maxCost, [options.model], "team");
+    // Every model and assignee is validated before the run claims a task or
+    // opens a session, including tasks that are not ready yet.
+    settings = planTeamTasks(board, options);
+    preflightCostCap(
+      options.maxCost,
+      options.modelExplicit
+        ? [options.model]
+        : [...new Set([options.model, ...[...settings.values()].map((entry) => entry.model)])],
+      "team tasks",
+    );
   } catch (error) {
+    if (error instanceof TeamError) throw error;
     throw new TeamError("invalid_input", error instanceof Error ? error.message : String(error));
   }
 
@@ -955,7 +1135,7 @@ export async function runCodingTeam(
     const executor: Executor =
       options.executor ??
       new SessionExecutor(client, {
-        model: options.model,
+        ...teamSessionOptions(options),
         onLog: (line) => options.onProgress?.(line),
       });
 
@@ -1002,6 +1182,7 @@ export async function runCodingTeam(
       options,
       actor,
       agent,
+      settings,
       executor,
       mergeLock,
       count: { value: 0 },

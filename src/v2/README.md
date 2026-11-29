@@ -73,6 +73,11 @@ npm run v2 -- --cwd /path/to/project --pipeline build "Добавь multiply(a, 
 Неизвестный step id и невалидная model reference отклоняются до первой сессии.
 Фактическая модель каждого шага пишется в `run.json`, step artifact и `run.md`.
 
+В команде карта применяется к задаче: `--model` → `board_tasks.model`
+(`--board-model` при `add`) → модель агента из live `agent.list` → модель прогона.
+Явный `--model` отключает override задачи и агента. `assignee` задачи — id агента;
+неизвестный assignee и невалидная модель падают до claim и первой сессии.
+
 ## Пайплайны
 
 | Пайплайн | Шаги | Когда |
@@ -509,14 +514,16 @@ runner сохраняет SPEC/PLAN, а reviewer/verifier получают read-
 ### Доска из CLI
 
 Читать — `--board`. Менять — `--board-task <действие>` с `--board-id`; актор по умолчанию
-`main` (`--board-actor`), а `assignee` при создании задаётся отдельно (`--board-assignee`).
-Вывод машинно-читаемый: `add` печатает `task: <id>`, остальные действия — `task: <id> status: <…>`,
+`main` (`--board-actor`), а `assignee` и модель при создании задаются отдельно
+(`--board-assignee`, `--board-model`). `--board` печатает `@assignee` и `model=…`, когда
+они заданы. Вывод машинно-читаемый: `add` печатает `task: <id>`, остальные действия — `task: <id> status: <…>`,
 `claim` — `claim_token:` и `lease_until:`. Проигранная гонка за задачу — не ошибка:
 строка начинается с `claim: none`, exit 0.
 
 ```bash
 deus --team-add --team-name research --team-goal "…"
-deus --board-task add --board-title "…" --board-goal "…" [--board-team main]
+deus --board-task add --board-title "…" --board-goal "…" [--board-team main] \
+  [--board-assignee fixer] [--board-model provider/model#variant]
 deus --board-task claim --board-id bt-…
 deus --board-task start --board-id bt-… --board-token … --board-execution-ref run-…/step
 deus --board-task submit --board-id bt-… --board-token … --board-gate passed --board-summary "…"
@@ -542,6 +549,18 @@ deus --team-add --team-name coding --team-goal "…"
 deus --board-task add --board-title "…" --board-goal "…" --board-team coding
 deus --team-run --team-name coding --team-parallel 3
 ```
+
+Кого и чем запускать, решают поля задачи: `assignee` — id агента (иначе `--agent`,
+по умолчанию `build`), `model` (`--board-model`) — модель этой задачи. Приоритет:
+`--model` → `model` задачи → модель агента из live `agent.list` → модель прогона;
+явный `--model` отключает оба override. До claim и первой сессии раннер сверяет
+assignee с живым списком агентов (`unknown_agent`) и проверяет все эффективные модели
+через `--max-cost`. Значение `assignee`, которое доска записала сама как держателя
+claim (`--board-actor`), ролью не считается и ведёт к fallback `--agent`.
+
+`--policy <file>` (или `policy` в `deus.json`, `.deus/policy.json`) применяется к
+сессиям воркеров команды; советник авто-лида всегда работает под deny-all, а не под
+политикой проекта.
 
 Ход одной задачи:
 

@@ -34,6 +34,11 @@ CLI использует коды `0` (успех), `2` (SPEC approval, block и
 `--approve-spec` добавляется только к `awaiting_spec`. `applyRun` независимо
 отказывается работать с checkpoint, статус которого не `succeeded`.
 
+Team-run маршрутизирует каждую задачу по `assignee` и `model` (schema v5), сверяет
+assignee с живым `agent.list` до первой сессии, применяет выбранную permission policy
+к воркерам и проверяет все эффективные модели при `--max-cost`. Держатель claim,
+записанный доской в `assignee`, ролью не считается.
+
 ---
 
 ## 1. Что нового в v2

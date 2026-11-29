@@ -124,6 +124,7 @@ void describe("teamRunFlags", () => {
     teamTasks: "bt-1, bt-2",
     agent: "fixer",
     boardActor: "lead",
+    modelExplicit: false,
   };
 
   void it("passes the auto-lead flags to the runner instead of dropping them", () => {
@@ -137,7 +138,12 @@ void describe("teamRunFlags", () => {
       taskIds: ["bt-1", "bt-2"],
       agent: "fixer",
       actor: "lead",
+      modelExplicit: false,
     });
+  });
+
+  void it("forwards the explicit-model marker so task overrides cannot win", () => {
+    assert.equal(teamRunFlags({ ...base, modelExplicit: true }, {}).modelExplicit, true);
   });
 
   void it("lets an explicit --max-cost win over deus.json", () => {
@@ -275,6 +281,33 @@ void describe("team-run CLI guards", () => {
     assert.equal(result.code, 1);
     assert.match(result.stderr, /error: not_found: team not found: ghost/);
     assert.doesNotMatch(result.stderr, /cannot be combined/);
+  });
+
+  void it("accepts --policy for a team run and fails fast on a missing file", () => {
+    const dir = makeRepo();
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      `${JSON.stringify({ checks: { readme: "test -f readme.md" } })}\n`,
+      "utf-8",
+    );
+    git(dir, "add", "-A");
+    git(dir, "commit", "-qm", "config");
+    assert.equal(cli(["--team-add", "--team-name", "coding", "--team-goal", "g", "--cwd", dir]).code, 0);
+
+    const missing = path.join(dir, "missing-policy.json");
+    const result = cli([
+      "--team-run",
+      "--team-name",
+      "coding",
+      "--policy",
+      missing,
+      "--cwd",
+      dir,
+    ]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /policy file not found/);
+    assert.doesNotMatch(result.stderr, /cannot be combined/);
+    assert.doesNotMatch(result.stderr, /error: not_found/);
   });
 
   void it("reports an unknown team with a code", () => {

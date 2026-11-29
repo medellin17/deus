@@ -194,3 +194,29 @@
 - **Rule:** `applyRun` itself refuses any checkpoint whose status is not `succeeded`, and the stack CLI rechecks SPEC/PLAN hashes immediately before invoking it.
   **Why:** Apply is the final side effect; neither a direct caller nor a stale checkpoint may bypass the success and document contracts.
   **Check:** `apply.test.ts` non-succeeded guard, stack apply assertions and interrupted-card tests.
+
+## Orchestration C7 — team task agent, model and policy
+
+- **Rule:** Schema v5 adds `board_tasks.model TEXT` through an idempotent `ALTER TABLE`; existing rows stay NULL and a v4 database upgrades without losing tasks.
+  **Why:** A per-task model must be queryable and typed, not buried in artifacts, and an old board must not be rebuilt or downgraded.
+  **Check:** `board.test.ts` v4→v5 migration, default-NULL and round-trip tests.
+
+- **Rule:** A task runs with `assignee ?? --agent`; the task model resolves as `--model` → task model → the agent's live model → run model, and an explicit `--model` disables both overrides.
+  **Why:** Task-level routing must not silently override an operator's explicit model choice, while the default path keeps the old `--agent`/run-model behavior.
+  **Check:** `resolveTaskModel`, `resolveTaskAgent` and team session tests in `team.test.ts`.
+
+- **Rule:** Every non-terminal team task is validated before the run claims anything: an unknown assignee is `unknown_agent` and an invalid stored model is `invalid_input`, both before the first session.
+  **Why:** A typo must not burn a worktree, a claim or a paid session.
+  **Check:** `team.test.ts` unknown-assignee, invalid-model and no-session assertions.
+
+- **Rule:** The board's own claim holder in `assignee` is not a role: when it is not a live agent id but equals the run actor, the task falls back to `--agent`.
+  **Why:** `claim` writes the actor into `assignee`, and a reworked or retried task must not turn the actor name into an agent id.
+  **Check:** `resolveTaskAgent` actor-fallback test and rework-path team runs.
+
+- **Rule:** `CodingTeamOptions.policy` is passed to worker sessions; the auto-lead advisor keeps its own deny-all policy.
+  **Why:** The project policy governs code-writing sessions, while the advisor must never gain tools regardless of project settings.
+  **Check:** `team.test.ts` custom-policy session test (permission reply is `reject`).
+
+- **Rule:** With `--max-cost`, preflight covers the run model and every effective task/agent model before any claim; an unknown price fails the run.
+  **Why:** Task-level model routing must not bypass the cost guard.
+  **Check:** `team.test.ts` effective-model cost-cap test.

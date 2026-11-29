@@ -40,6 +40,58 @@ function id(out: string, prefix: string): string {
 }
 
 void describe("board CLI", () => {
+  void it("stores --board-model and shows it on the board", () => {
+    const dir = tempDir();
+    const added = cli([
+      "--board-task",
+      "add",
+      "--board-title",
+      "priced task",
+      "--board-goal",
+      "g",
+      "--board-assignee",
+      "fixer",
+      "--board-model",
+      "opencode-go/hy4-flash-free#high",
+      "--cwd",
+      dir,
+    ]);
+    assert.equal(added.code, 0, added.stderr);
+    const taskId = id(added.stdout, "task");
+
+    const board = cli(["--board", "--cwd", dir]);
+    assert.equal(board.code, 0, board.stderr);
+    assert.match(board.stdout, /@fixer model=opencode-go\/hy4-flash-free#high/);
+
+    const db = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
+    const row = db
+      .prepare(`SELECT model FROM board_tasks WHERE board_task_id = ?`)
+      .get(taskId) as { model: string | null };
+    db.close();
+    assert.equal(row.model, "opencode-go/hy4-flash-free#high");
+  });
+
+  void it("rejects an invalid --board-model without creating a task", () => {
+    const dir = tempDir();
+    const added = cli([
+      "--board-task",
+      "add",
+      "--board-title",
+      "bad model",
+      "--board-goal",
+      "g",
+      "--board-model",
+      "not-a-model",
+      "--cwd",
+      dir,
+    ]);
+    assert.equal(added.code, 1);
+    assert.match(added.stderr, /error: invalid_input: task model is invalid/);
+
+    const board = cli(["--board", "--cwd", dir]);
+    assert.doesNotMatch(board.stdout, /bad model/);
+  });
+
   void it("drives a task through add, claim, start, submit and accept", () => {
     const dir = tempDir();
 

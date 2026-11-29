@@ -1,7 +1,7 @@
 # deus: что дальше (состояние на 2026-11-29)
 
 > Точка входа для продолжения работы. Baseline commit: `f7cab87` (C0–C6 запушены);
-> Runtime P1/P1b — `6e71206`. Текущие тесты: 592, `typecheck` 0, `v2:smoke` ok,
+> Runtime P1/P1b — `6e71206`. Текущие тесты: 607, `typecheck` 0, `v2:smoke` ok,
 > live same-id probe OpenCode 2.4.2 — один durable admission.
 
 ## Где мы сейчас
@@ -23,6 +23,7 @@
 | Orchestration C4 | done, `497dcc9`; planner/plan review/rework |
 | Orchestration C5 | done, `eddbd3c`; cards/gate/verify/close |
 | Orchestration C6 | done, `f7cab87`; CLI/artifacts/safe apply, live Hy4 + DeepSeek |
+| Orchestration C7 | done, не закоммичена; schema v5 task model, agent/policy routing |
 
 Аудит: `.context/deep-audit-report.md` (4 направления, TOP-3 угрозы).
 Планы P1: `.context/plan-06…09-*.md`. Дорожная карта:
@@ -61,13 +62,17 @@
 `SPEC.md + PLAN.md`: пятиролевый pipeline, model routing, teams и
 bounded swarm. SPEC активирован, PLAN готов после ручного review без `[Critical]`/`[Major]`;
 отчёт `.context/plan-review-report.md`. C0–C6 запушены; C5 — `eddbd3c`, C6 —
-`f7cab87`. C6 (stack CLI/artifacts/apply integration) завершён: 592 теста, typecheck и smoke
-зелёные. CLI печатает точную resume-команду, сохраняет явный `--model`, отклоняет
-несовместимые stack-флаги и возвращает `2` при ожидающем merge. `run.md` содержит
-phase/hashes/current card/verdict, а `applyRun` сам отказывает не-`succeeded`
-checkpoint. Контролируемые stack-циклы Hy4 Free и DeepSeek V4.1 Flash `high` прошли
-approval → plan review → card → gate → verify → close → merge. HungerG исключён
-пользователем. Следующий шаг — C7 (team task agent/model и policy).
+`f7cab87`. C6 (stack CLI/artifacts/apply integration) завершён: CLI печатает точную
+resume-команду, сохраняет явный `--model`, отклоняет несовместимые stack-флаги и
+возвращает `2` при ожидающем merge. `run.md` содержит phase/hashes/current card/verdict,
+а `applyRun` сам отказывает не-`succeeded` checkpoint. Контролируемые stack-циклы
+Hy4 Free и DeepSeek V4.1 Flash `high` прошли approval → plan review → card → gate →
+verify → close → merge. HungerG исключён пользователем.
+
+C7 (team task agent/model и policy) завершён: schema v5 `board_tasks.model`,
+`--board-model`, `assignee` → agent, приоритет `--model` → task model → agent model →
+run model, `--policy` в team-run и preflight эффективных моделей. 607 тестов,
+typecheck 0. Следующий шаг — C8 (team resume и безопасный retry).
 `workspace/budget/reports_to` остаются follow-up.
 
 ## Отложенные follow-up

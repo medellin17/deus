@@ -10,7 +10,7 @@ import Database from "better-sqlite3";
  * Both the board and the wake outbox live in this file because a status change
  * and the event it produces must be committed in one transaction.
  */
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS teams (
@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS board_tasks (
     done_when       TEXT NOT NULL DEFAULT '',
     assignee        TEXT,
     workspace       TEXT,
+    model           TEXT,
     status          TEXT NOT NULL CHECK(status IN (
         'backlog', 'claimed', 'running', 'review', 'done', 'blocked', 'cancelled'
     )),
@@ -143,6 +144,16 @@ function ensureWakeColumns(db: Database.Database): void {
   }
 }
 
+/** v5 adds an optional per-task model override; existing tasks keep NULL. */
+function ensureBoardTaskColumns(db: Database.Database): void {
+  const columns = db.prepare(`PRAGMA table_info(board_tasks)`).all() as Array<{ name: string }>;
+  if (columns.length === 0) return;
+
+  if (!new Set(columns.map((column) => column.name)).has("model")) {
+    db.exec(`ALTER TABLE board_tasks ADD COLUMN model TEXT`);
+  }
+}
+
 interface LegacyWakeBatch {
   batch_id: string;
   recipient_json: string;
@@ -226,6 +237,7 @@ function migrate(db: Database.Database): void {
     // the version bump would hide that forever. Intermediate builds of the wake
     // outbox predate `batch_id`.
     ensureWakeColumns(db);
+    ensureBoardTaskColumns(db);
     db.exec(`CREATE INDEX IF NOT EXISTS idx_wake_events_batch ON wake_events(batch_id)`);
     backfillWakeBatches(db);
     if (version < 2) {

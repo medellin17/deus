@@ -492,6 +492,11 @@ abort/rollback инварианты. Откат — отключить новы�
 
 ### C7. Team task agent/model и policy
 
+**Статус:** done, 2026-11-29. Schema v5 `board_tasks.model`, `--board-model`,
+assignee → agent, приоритет `--model` → task model → agent model → run model,
+`--policy` в team-run, preflight эффективных моделей до сессии. 607 тестов,
+typecheck 0. Evidence: `.context/code-verification-report.md`.
+
 **Зачем.** Сейчас team-run игнорирует `assignee`, task model и custom policy.
 
 **Что.** Schema v5 `model`, `--board-model`, per-task resolver, policy в team.

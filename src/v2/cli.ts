@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { loadAgents } from "./agents.ts";
+import { listAgentRefs, loadAgents } from "./agents.ts";
 import { applyRun } from "./apply.ts";
 import { BoardError, openBoard, type Board } from "./board.ts";
 import { createOpenCodeClient } from "./client.ts";
@@ -91,6 +91,7 @@ export interface CliOptions {
   boardTeam?: string;
   boardActor?: string;
   boardAssignee?: string;
+  boardModel?: string;
   boardToken?: string;
   boardReason?: string;
   boardNote?: string;
@@ -134,7 +135,7 @@ Usage:
 Options:
   --pipeline <name>    Pipeline: build, fix, audit, auto, stack (default: build)
   --direct             Run one agent on the task (no pipeline)
-  --agent <id>         Agent for --direct (default: build)
+  --agent <id>         Agent for --direct; fallback for team tasks (default: build)
   --cwd <path>         Project directory (default: current directory)
   --resume <runId>     Resume a checkpointed run
   --approve-spec       Approve the current SPEC.md and resume a stack run
@@ -155,6 +156,7 @@ Options:
   --board-id <id>      Task id for --board-task
   --board-actor <name> Who performs the mutation (default: main)
   --board-assignee <name> Optional assignee for "add" (default: unassigned)
+  --board-model <ref>  Optional per-task model for "add", e.g. provider/model#variant
   --board-title/--board-goal/--board-done-when/--board-team  Fields for "add"
   --board-token <tok>  Claim token for start|submit|block|cancel
   --board-execution-ref <ref>  run-…/step-id for "start"
@@ -342,6 +344,9 @@ function parseArgs(argv: string[]): CliOptions {
       case "--board-assignee":
         options.boardAssignee = next();
         break;
+      case "--board-model":
+        options.boardModel = next();
+        break;
       case "--board-token":
         options.boardToken = next();
         break;
@@ -507,7 +512,6 @@ function parseArgs(argv: string[]): CliOptions {
       [options.direct, "--direct"],
       [options.cleanup, "--cleanup"],
       [options.json, "--json"],
-      [options.policy !== undefined, "--policy"],
     ];
     for (const [present, flag] of together) {
       if (present) {
@@ -1050,8 +1054,9 @@ function showBoard(projectDir: string): number {
       }
       for (const task of tasks) {
         const assignee = task.assignee ? ` @${task.assignee}` : "";
+        const model = task.model ? ` model=${task.model}` : "";
         console.log(
-          `  [${task.status}] ${task.boardTaskId} ${task.title}${assignee} (attempt ${task.attempt})`,
+          `  [${task.status}] ${task.boardTaskId} ${task.title}${assignee}${model} (attempt ${task.attempt})`,
         );
       }
     }
@@ -1253,6 +1258,10 @@ function runBoardTask(projectDir: string, options: CliOptions): number {
             options.boardAssignee === undefined
               ? undefined
               : requireOption(options.boardAssignee, "--board-assignee"),
+          model:
+            options.boardModel === undefined
+              ? undefined
+              : requireOption(options.boardModel, "--board-model"),
           priority: options.boardPriority,
           dependsOn,
           actor,
@@ -1363,6 +1372,8 @@ export interface TeamRunFlags {
   taskIds?: string[];
   agent: string;
   actor?: string;
+  /** An explicit --model wins over task and agent models. */
+  modelExplicit: boolean;
 }
 
 /**
@@ -1383,6 +1394,7 @@ type TeamFlagInput = Pick<
   | "teamTasks"
   | "agent"
   | "boardActor"
+  | "modelExplicit"
 >;
 
 export function teamRunFlags(options: TeamFlagInput, config: DeusConfig): TeamRunFlags {
@@ -1399,6 +1411,7 @@ export function teamRunFlags(options: TeamFlagInput, config: DeusConfig): TeamRu
       .filter((value) => value.length > 0),
     agent: options.agent ?? "build",
     actor: options.boardActor,
+    modelExplicit: options.modelExplicit,
   };
 }
 
@@ -1422,7 +1435,12 @@ async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number
 
     const flags = teamRunFlags(options, config);
     preflightCostCap(flags.maxCost, [options.model], "team");
+    // Policy errors must fail before discovery, exactly like the pipeline path.
+    const policy = loadPolicy(resolvePolicyPath(options, config, projectDir));
     const client = await createOpenCodeClient(signal);
+    // Assignees are agent ids: the live list validates them and supplies the
+    // agent's own model before any task session is opened.
+    const agents = await listAgentRefs(client, projectDir, { signal });
     // Two runs started in the same millisecond would share a directory, a
     // worktree and a branch. Make the id unique before anything uses it.
     let runId = makeRunId();
@@ -1435,6 +1453,8 @@ async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number
       runId,
       model: options.model,
       checks,
+      agents,
+      policy,
       timeoutMs: options.timeoutSeconds * 1_000,
       signal,
       onProgress: (line) => log(`team: ${line}`),
@@ -1446,6 +1466,8 @@ async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number
         `task: ${task.boardTaskId}`,
         task.status,
         `status: ${task.boardStatus ?? "-"}`,
+        task.agent ? `agent: ${task.agent}` : undefined,
+        task.model ? `model: ${task.model}` : undefined,
         task.branch ? `branch: ${task.branch}` : undefined,
         task.commit ? `commit: ${task.commit}` : undefined,
         task.gate ? `gate: ${task.gate.status}` : undefined,

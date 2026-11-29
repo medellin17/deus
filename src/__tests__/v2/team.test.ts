@@ -10,7 +10,7 @@ import Database from "better-sqlite3";
 import { BoardError, openBoard, type Board } from "../../v2/board.ts";
 import type { OpenCodeClient } from "../../v2/client.ts";
 import { RunBusyError } from "../../v2/lock.ts";
-import { runCodingTeam, selectReadyTasks, teamExitCode, TeamError } from "../../v2/team.ts";
+import { runCodingTeam, resolveTaskAgent, resolveTaskModel, selectReadyTasks, teamExitCode, TeamError } from "../../v2/team.ts";
 import type { LeadAdvisor, LeadDecision, LeadEvidence } from "../../v2/lead.ts";
 import type { Executor, ExecutorInput, StepExecution } from "../../v2/types.ts";
 
@@ -1380,5 +1380,255 @@ void describe("runCodingTeam", () => {
       runCodingTeam({} as OpenCodeClient, board, teamOptions(repo, teamId, "run-locked", executor)),
       (error: unknown) => error instanceof RunBusyError && error.code === "run_busy",
     );
+  });
+});
+
+void describe("team task agent and model", () => {
+  const RUN_MODEL = "opencode-go/deepseek-v4.1-flash";
+  const AGENT_MODEL = "opencode-go/deepseek-v4.1-flash#max";
+  const TASK_MODEL = "opencode-go/hy4-flash-free#high";
+
+  void it("orders task model below an explicit run model and above the agent model", () => {
+    const agents = [{ id: "fixer", model: AGENT_MODEL }];
+    const task = { model: TASK_MODEL };
+    const base = { task, agent: "fixer", runModel: RUN_MODEL, agents };
+
+    assert.equal(resolveTaskModel({ ...base, modelExplicit: true }), RUN_MODEL);
+    assert.equal(resolveTaskModel(base), TASK_MODEL);
+    assert.equal(resolveTaskModel({ ...base, task: {} }), AGENT_MODEL);
+    assert.equal(resolveTaskModel({ ...base, task: {}, agents: [] }), RUN_MODEL);
+  });
+
+  void it("treats a claim holder in assignee as bookkeeping, not as a role", () => {
+    const known = new Set(["build", "fixer"]);
+
+    assert.equal(
+      resolveTaskAgent({ task: { boardTaskId: "bt-1", assignee: "fixer" }, fallback: "build", actor: "main", known }),
+      "fixer",
+    );
+    assert.equal(
+      resolveTaskAgent({ task: { boardTaskId: "bt-2", assignee: "main" }, fallback: "build", actor: "main", known }),
+      "build",
+    );
+    assert.throws(
+      () =>
+        resolveTaskAgent({
+          task: { boardTaskId: "bt-3", assignee: "ghost" },
+          fallback: "build",
+          actor: "main",
+          known,
+        }),
+      (error: unknown) => error instanceof TeamError && error.code === "unknown_agent",
+    );
+  });
+
+  void it("runs the session with the task assignee, task model and team policy", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = board.createTask({
+      teamId,
+      title: "assigned work",
+      goal: "write one file",
+      actor: "lead",
+      assignee: "fixer",
+      model: TASK_MODEL,
+    }).boardTaskId;
+
+    const creates: Array<{ agent: string; model: unknown; permissions: unknown[] }> = [];
+    const replies: Array<{ decision: string }> = [];
+    let gets = 0;
+    const client = {
+      session: {
+        create: async (input: {
+          agent: string;
+          model: unknown;
+          location: { directory: string };
+          permissions: unknown[];
+        }) => {
+          creates.push({
+            agent: input.agent,
+            model: input.model,
+            permissions: input.permissions,
+          });
+          fs.writeFileSync(path.join(input.location.directory, "feature.txt"), "x\n", "utf-8");
+          return { id: "ses-team" };
+        },
+        prompt: async () => undefined,
+        get: async () => {
+          gets += 1;
+          return gets === 1
+            ? { id: "ses-team" }
+            : { id: "ses-team", outcome: "stop", cost: 0 };
+        },
+        interrupt: async () => ({ interrupted: true }),
+        remove: async () => undefined,
+      },
+      permission: {
+        list: async () => [
+          { id: "per-1", action: "shell", resources: ["git push origin main"] },
+        ],
+        reply: async (input: { decision: string }) => {
+          replies.push(input);
+        },
+      },
+      message: {
+        list: async () => ({
+          data: [
+            {
+              id: "msg-1",
+              type: "assistant",
+              finish: "stop",
+              content: [{ type: "text", text: "done" }],
+            },
+          ],
+        }),
+      },
+    } as unknown as OpenCodeClient;
+
+    const policy = { defaultDecision: "deny" as const, rules: [] };
+    const result = await runCodingTeam(client, board, {
+      projectDir: repo,
+      teamId,
+      runId: "run-assigned",
+      model: RUN_MODEL,
+      checks: ALWAYS_OK,
+      timeoutMs: 5_000,
+      agents: [{ id: "fixer" }],
+      policy,
+    });
+
+    assert.equal(result.merged, 1);
+    assert.equal(result.tasks[0].agent, "fixer");
+    assert.equal(result.tasks[0].model, TASK_MODEL);
+    assert.equal(creates.length, 1);
+    assert.equal(creates[0].agent, "fixer");
+    assert.deepEqual(creates[0].model, {
+      providerID: "opencode-go",
+      id: "hy4-flash-free",
+      variant: "high",
+    });
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].decision, "reject", "the custom policy must answer the permission");
+    assert.equal(board.getTask(taskId)?.status, "done");
+  });
+
+  void it("keeps the --agent and run model fallback for an unassigned task", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "unassigned");
+    const calls: Array<{ agent: string; model?: string }> = [];
+    const executor: Executor = {
+      async run(input) {
+        calls.push({ agent: input.step.agent, model: input.step.model });
+        fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8");
+        return ok(input);
+      },
+    };
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-fallback", executor),
+      agents: [{ id: "build" }],
+    });
+
+    assert.equal(result.merged, 1);
+    assert.deepEqual(calls, [{ agent: "build", model: RUN_MODEL }]);
+  });
+
+  void it("uses the agent's live model when the task has no override", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    board.createTask({
+      teamId,
+      title: "agent model",
+      goal: "g",
+      actor: "lead",
+      assignee: "fixer",
+    });
+    const calls: string[] = [];
+    const executor: Executor = {
+      async run(input) {
+        calls.push(input.step.model ?? "missing");
+        fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8");
+        return ok(input);
+      },
+    };
+
+    await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-agentmodel", executor),
+      agents: [{ id: "fixer", model: AGENT_MODEL }],
+    });
+
+    assert.deepEqual(calls, [AGENT_MODEL]);
+  });
+
+  void it("rejects an unknown assignee before any claim or session", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = board.createTask({
+      teamId,
+      title: "ghost work",
+      goal: "g",
+      actor: "lead",
+      assignee: "ghost",
+    }).boardTaskId;
+    const { executor, calls } = fakeExecutor({ run: () => undefined });
+
+    await assert.rejects(
+      runCodingTeam({} as OpenCodeClient, board, {
+        ...teamOptions(repo, teamId, "run-ghost", executor),
+        agents: [{ id: "build" }],
+      }),
+      (error: unknown) => error instanceof TeamError && error.code === "unknown_agent",
+    );
+    assert.equal(calls.length, 0);
+    assert.equal(board.getTask(taskId)?.status, "backlog");
+  });
+
+  void it("rejects a stored model reference that is not valid", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "broken model");
+    const db = new Database(path.join(repo, ".deus", "board.db"));
+    db.prepare(`UPDATE board_tasks SET model = ? WHERE board_task_id = ?`).run(
+      "not a model",
+      taskId,
+    );
+    db.close();
+    const { executor, calls } = fakeExecutor({ run: () => undefined });
+
+    await assert.rejects(
+      runCodingTeam({} as OpenCodeClient, board, {
+        ...teamOptions(repo, teamId, "run-badmodel", executor),
+        agents: [{ id: "build" }],
+      }),
+      (error: unknown) => error instanceof TeamError && error.code === "invalid_input",
+    );
+    assert.equal(calls.length, 0);
+  });
+
+  void it("checks the effective task model against the cost cap before work", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    board.createTask({
+      teamId,
+      title: "unknown price",
+      goal: "g",
+      actor: "lead",
+      model: "acme/secret-model#high",
+    });
+    const { executor, calls } = fakeExecutor({ run: () => undefined });
+
+    await assert.rejects(
+      runCodingTeam({} as OpenCodeClient, board, {
+        ...teamOptions(repo, teamId, "run-modelcap", executor),
+        agents: [{ id: "build" }],
+        maxCost: 0.1,
+      }),
+      (error: unknown) =>
+        error instanceof TeamError &&
+        error.code === "invalid_input" &&
+        /cost is unknown for model acme\/secret-model#high/.test(error.message),
+    );
+    assert.equal(calls.length, 0);
   });
 });

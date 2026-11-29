@@ -8,6 +8,7 @@ import Database from "better-sqlite3";
 
 import { openBoard, type Board, type CreateTaskInput } from "../../v2/board.ts";
 import type { OpenCodeClient } from "../../v2/client.ts";
+import { SCHEMA_VERSION } from "../../v2/store.ts";
 import {
   openWake,
   openWakeReadonly,
@@ -510,7 +511,7 @@ void describe("wake outbox", () => {
     db.close();
 
     assert.ok(columns.includes("batch_id"));
-    assert.equal(version, 4);
+    assert.equal(version, SCHEMA_VERSION);
     assert.equal(queue.stats().pending, 0);
     const batchDb = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
     const batchTable = batchDb
@@ -581,7 +582,7 @@ void describe("wake outbox", () => {
     const version = db.pragma("user_version", { simple: true }) as number;
     db.close();
 
-    assert.equal(version, 4);
+    assert.equal(version, SCHEMA_VERSION);
     assert.deepEqual(
       batches.map(({ batch_id, cost_state, cost }) => ({ batch_id, cost_state, cost })),
       [

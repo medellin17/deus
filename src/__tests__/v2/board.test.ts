@@ -8,6 +8,7 @@ import { after, describe, it } from "node:test";
 import Database from "better-sqlite3";
 
 import { BoardError, openBoard, type Board, type CreateTaskInput } from "../../v2/board.ts";
+import { SCHEMA_VERSION } from "../../v2/store.ts";
 
 const tempDirs: string[] = [];
 const boards: Board[] = [];
@@ -76,6 +77,54 @@ void describe("board", () => {
     assert.equal(task.attempt, 1);
     assert.equal(task.title, "write the report");
     assert.equal(board.listTeams().filter((team) => team.name === "main").length, 1);
+  });
+
+  void it("stores a per-task model and leaves it undefined by default", () => {
+    const board = newBoard();
+    const plain = newTask(board);
+    const modelled = newTask(board, { model: "opencode-go/hy4-flash-free#high" });
+
+    assert.equal(plain.model, undefined);
+    assert.equal(board.getTask(plain.boardTaskId)?.model, undefined);
+    assert.equal(
+      board.getTask(modelled.boardTaskId)?.model,
+      "opencode-go/hy4-flash-free#high",
+    );
+  });
+
+  void it("rejects an invalid per-task model before writing the task", () => {
+    const board = newBoard();
+    const before = board.list().length;
+    assert.throws(
+      () => newTask(board, { model: "not-a-model" }),
+      isBoardError("invalid_input"),
+    );
+    assert.equal(board.list().length, before);
+  });
+
+  void it("migrates a v4 board with a nullable model column", () => {
+    const dir = tempDir();
+    const first = newBoard(dir);
+    const old = newTask(first);
+    first.close();
+
+    const raw = new Database(path.join(dir, ".deus", "board.db"));
+    raw.exec(`ALTER TABLE board_tasks DROP COLUMN model`);
+    raw.pragma("user_version = 4");
+    raw.close();
+
+    const migrated = newBoard(dir);
+    assert.equal(migrated.getTask(old.boardTaskId)?.model, undefined);
+    const fresh = newTask(migrated, { model: "opencode-go/deepseek-v4.1-flash#low" });
+    assert.equal(
+      migrated.getTask(fresh.boardTaskId)?.model,
+      "opencode-go/deepseek-v4.1-flash#low",
+    );
+
+    const check = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
+    const version = check.pragma("user_version", { simple: true }) as number;
+    check.close();
+    assert.equal(version, SCHEMA_VERSION);
   });
 
   void it("claims through CAS: only the first claim wins", () => {
