@@ -81,19 +81,19 @@ npm run v2 -- --cwd /path/to/project --pipeline build "Добавь multiply(a, 
 | `fix` | `investigate` → `fix` → `verify` | Баг с неизвестной причиной |
 | `audit` | `survey` → `audit` → `synthesize` | Аудит без изменений в коде |
 | `auto` | план от LLM-планировщика | Нестандартная задача |
-| `stack` | `architect/discover` → SPEC approval → planner → plan review → implementing (C5) | Role-based процесс с явным подтверждением SPEC и PLAN |
+| `stack` | `architect/discover` → SPEC approval → planner → plan review → card implement → gate → verify → close | Role-based процесс с явным подтверждением SPEC и PLAN |
 
 `plan`, `investigate`, `survey`, `review`, `verify`, `audit`, `synthesize` работают
 с запретом на `edit`, `shell` и `subagent`. Реализация (`implement`, `fix`) получает
 полный доступ, но её действия ограничены permission-политикой и worktree.
 
-## Stack pipeline: discover, SPEC approval и plan review
+## Stack pipeline: discover, SPEC approval, plan review, cards и close
 
 ```bash
 npm run v2 -- --cwd /path/to/project --pipeline stack "Нужно переработать загрузчик конфигов"
 ```
 
-В карточках C3–C4 реализованы фазы до implementation:
+В карточках C3–C5 реализован полный stack lifecycle:
 
 1. Runner резолвит пять ролей из живого списка агентов OpenCode.
 2. `architect` работает read-only и возвращает один JSON-объект с `spec_markdown`
@@ -109,13 +109,28 @@ npm run v2 -- --cwd /path/to/project --pipeline stack "Нужно перераб
 7. `pass` переводит checkpoint в `implementing`. `changes_requested` возвращает
    findings planner один раз; второй `changes_requested` или `blocked` останавливает
    run. Невалидный plan/verdict — `failed`, а не implicit pass.
-8. После `pass` C4 завершается как `blocked` с сообщением `C5`: cards, gate, verifier
-   и close ещё не реализованы, поэтому implementation/apply не запускаются.
+8. После `pass` runner выполняет карточки линейно. Каждая получает отдельный
+   `implement-<card-id>` шаг с утверждёнными SPEC/PLAN и контекстом карточки.
+9. Перед каждой paid-попыткой сохраняется fingerprint worktree. Runner-owned
+   `SPEC.md`, `PLAN.md`, `plan.json` и `.deus/**` не считаются изменением карточки;
+   пустой diff в git-worktree даёт `step produced no changes`.
+10. После implement запускается существующий gate с baseline. Gate retry имеет
+    отдельный лимит попыток и не расходует verifier rework. Verifier получает
+    SPEC, PLAN, diff с содержимым новых файлов, gate evidence и строгий verdict
+    contract. `changes_requested` возвращает карточку implementer один раз;
+    повторный verdict или `blocked` останавливает run.
+11. После последней карточки implementer выполняет close: документация и
+    инварианты без обязательного diff. Runner сам пишет `close-report.md`, ещё раз
+    проверяет hashes и gate, и только затем возвращает `succeeded` в CLI.
+12. Apply вызывается существующим CLI только после `succeeded` и повторной проверки
+    SPEC/PLAN hashes. `waiting`, `blocked`, `failed` и `interrupted` не коммитят,
+    не мержат и не принимают изменения.
 
-Обычный `--resume` без `--approve-spec` не повторяет завершённый discover. После
-approval architect тоже не вызывается. Незавершённые discover/planning/plan_review
-повторяют только свою фазу и переносят стоимость предыдущих попыток. Перед review,
-принятием verdict и входом в implementing проверяются SPEC/PLAN hashes.
+Обычный `--resume` без `--approve-spec` не повторяет завершённые discover, planner,
+reviewer, карточки и close. Незавершённая paid-попытка повторяется с сохранёнными
+`attempt`, `priorCost` и `costKnown`; gate feedback и verifier findings остаются в
+checkpoint. SPEC/PLAN hashes проверяются перед review, implement, verify, close и
+apply.
 
 StackPlan — отдельная схема карточек `id/title/why/what/how/dependsOn/degradation/checks/rollback`;
 она не использует legacy `PlanStep` и не выбирает агентов сама. Старые
@@ -198,6 +213,12 @@ Runtime-ошибки (`AssertionError`, `TypeError`, …) сравниваютс
 Вывод проверок сохраняется в артефакт шага, baseline — в `run.json`.
 Отключить проверки совсем: `--no-gate`.
 
+Для `stack` gate выполняется после каждой карточки и после close, до verifier или
+`succeeded`. Diff/verification artifacts находятся в `.deus/runs/<runId>/`:
+`card-NN-<id>-diff.md`, `card-NN-<id>-verification.md` и `close-report.md`.
+В diff evidence входят не только tracked-изменения, но и содержимое untracked-файлов
+с ограничением размера; runner-owned SPEC/PLAN и runtime-каталог исключены.
+
 Чего gate не делает:
 
 - не мешает агенту удалить тест полностью — в промпте есть запрет, а review-шаг
@@ -237,8 +258,8 @@ ignore-правилами. Иначе раннер не трогает осно�
 
 Код выхода: `0` — успех и мерж выполнен (или изменений нет), `1` — прогон упал,
 `2` — прогон успешен, но изменения остались в ветке и требуют ручного мержа.
-Для `stack` код `2` также означает ожидание SPEC approval или блокировку, требующую
-решения/следующей карточки; `0` пока не достигается в C4.
+Для `stack` код `0` означает завершённый `succeeded` run, `2` — ожидание SPEC
+approval или блокировку, требующую решения/следующей карточки, `1` — failed/interrupted.
 
 ```bash
 npm run v2 -- ...              # авто-мерж при чистых условиях

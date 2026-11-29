@@ -1,9 +1,13 @@
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import { applyBaseline, runGate } from "./gate.ts";
 import { isCostKnown, isStepCostKnown, preflightCostCap } from "./pricing.ts";
 import {
+  collectDiff,
+  formatGateFeedback,
   isRunCostKnown,
   persistRunState,
   runDirFor,
@@ -19,13 +23,23 @@ import {
   STACK_PLAN_PATH,
   validateStackPlan,
   type StackPlan,
+  type StackPlanCard,
 } from "./stack-plan.ts";
-import type { Executor, PipelineStepDef, PlanStep, RunState, StepExecution } from "./types.ts";
+import type {
+  CheckCommand,
+  Executor,
+  GateResult,
+  PipelineStepDef,
+  PlanStep,
+  RunState,
+  StepExecution,
+} from "./types.ts";
 import { formatVerdict, parseVerdict, type Verdict } from "./verdict.ts";
 
 export const STACK_SPEC_PATH = "SPEC.md";
-const IMPLEMENTATION_PENDING = "stack implementation is not implemented yet (C5)";
 const MAX_SPEC_CHARS = 200_000;
+const MAX_STACK_DIFF_CHARS = 30_000;
+const MAX_UNTRACKED_FILE_CHARS = 100_000;
 const MAX_QUESTIONS = 20;
 const MAX_QUESTION_CHARS = 2_000;
 
@@ -58,7 +72,28 @@ interface ApprovedStackCore extends StackCore {
   approval: StackApproval;
 }
 
-/** Discriminated stack checkpoint. Implementation cards extend this in C5. */
+interface StackCardProgress {
+  /** Zero-based index in the accepted plan. */
+  currentCard: number;
+  /** Verifier reworks already used for this card. */
+  cardRework: number;
+  /** Snapshot before the latest implement/close attempt; absent outside git. */
+  preCardFingerprint?: string;
+  /** Actionable verifier findings for the next implement attempt. */
+  reworkFeedback?: string;
+  /** Paid attempts in the current gate retry cycle. */
+  gateAttempt: number;
+  /** Check output retained for resume if the next provider attempt fails. */
+  gateFeedback?: string;
+}
+
+interface AcceptedStackCore extends ApprovedStackCore {
+  plan: StackPlanRef;
+  planRework: number;
+  acceptedAt: string;
+}
+
+/** Discriminated stack checkpoint. C4 implementing checkpoints may omit card progress. */
 export type StackState =
   | (StackCore & { phase: "discover" })
   | (StackCore & {
@@ -76,12 +111,9 @@ export type StackState =
       plan: StackPlanRef;
       planRework: number;
     })
-  | (ApprovedStackCore & {
-      phase: "implementing";
-      plan: StackPlanRef;
-      planRework: number;
-      acceptedAt: string;
-    });
+  | (AcceptedStackCore & { phase: "implementing" } & Partial<StackCardProgress>)
+  | (AcceptedStackCore & { phase: "verifying" } & StackCardProgress)
+  | (AcceptedStackCore & { phase: "closing" } & StackCardProgress & { closedAt?: string });
 
 export type StackPhase = StackState["phase"];
 
@@ -97,6 +129,12 @@ export interface RunStackOptions {
   model: string;
   timeoutMs: number;
   maxCost?: number;
+  /** Total attempts for each gated implement/close cycle, including the first. */
+  maxAttempts?: number;
+  checks?: CheckCommand[];
+  checkTimeoutMs?: number;
+  /** Compare card/close checks with the untouched worktree; defaults to true. */
+  baseline?: boolean;
   executor: Executor;
   resume?: RunState;
   approveSpec?: boolean;
@@ -112,6 +150,16 @@ export type StackProgress =
   | { type: "plan-end"; result: StepExecution }
   | { type: "plan-review-start"; attempt: number }
   | { type: "plan-review-end"; result: StepExecution }
+  | { type: "baseline-start" }
+  | { type: "baseline-end"; gate: GateResult }
+  | { type: "implement-start"; step: PipelineStepDef; attempt: number }
+  | { type: "implement-end"; step: PipelineStepDef; result: StepExecution }
+  | { type: "verify-start"; step: PipelineStepDef; attempt: number }
+  | { type: "verify-end"; step: PipelineStepDef; result: StepExecution }
+  | { type: "close-start"; step: PipelineStepDef; attempt: number }
+  | { type: "close-end"; step: PipelineStepDef; result: StepExecution }
+  | { type: "gate-start"; step: PipelineStepDef; attempt: number }
+  | { type: "gate-end"; step: PipelineStepDef; gate: GateResult }
   | { type: "phase-change"; phase: StackPhase }
   | { type: "run-end"; state: RunState };
 
@@ -178,10 +226,25 @@ function assertApproval(value: unknown): asserts value is StackApproval {
   }
 }
 
-function assertRework(value: unknown): asserts value is number {
+function assertRework(value: unknown, where = "planRework"): asserts value is number {
   if (value !== 0 && value !== 1) {
-    throw new Error("stack checkpoint planRework must be 0 or 1");
+    throw new Error(`stack checkpoint ${where} must be 0 or 1`);
   }
+}
+
+function assertCardProgress(value: Record<string, unknown>): void {
+  if (!Number.isInteger(value.currentCard) || (value.currentCard as number) < 0 || (value.currentCard as number) > 7) {
+    throw new Error("stack checkpoint currentCard must be an integer between 0 and 7");
+  }
+  assertRework(value.cardRework, "cardRework");
+  if (!Number.isInteger(value.gateAttempt) || (value.gateAttempt as number) < 0) {
+    throw new Error("stack checkpoint gateAttempt must be a non-negative integer");
+  }
+  if (value.preCardFingerprint !== undefined && !isHash(value.preCardFingerprint)) {
+    throw new Error("stack checkpoint preCardFingerprint is invalid");
+  }
+  if (value.reworkFeedback !== undefined) requiredString(value.reworkFeedback, "stack checkpoint reworkFeedback");
+  if (value.gateFeedback !== undefined) requiredString(value.gateFeedback, "stack checkpoint gateFeedback");
 }
 
 function assertStackState(value: unknown): asserts value is StackState {
@@ -202,7 +265,9 @@ function assertStackState(value: unknown): asserts value is StackState {
   if (
     value.phase !== "planning" &&
     value.phase !== "plan_review" &&
-    value.phase !== "implementing"
+    value.phase !== "implementing" &&
+    value.phase !== "verifying" &&
+    value.phase !== "closing"
   ) {
     throw new Error(`stack checkpoint has unknown phase "${String(value.phase)}"`);
   }
@@ -216,8 +281,22 @@ function assertStackState(value: unknown): asserts value is StackState {
     return;
   }
   assertPlanRef(value.plan);
+  if (value.phase === "plan_review") return;
+  requiredString(value.acceptedAt, "stack checkpoint acceptedAt");
   if (value.phase === "implementing") {
-    requiredString(value.acceptedAt, "stack checkpoint acceptedAt");
+    const hasProgress =
+      value.currentCard !== undefined ||
+      value.cardRework !== undefined ||
+      value.gateAttempt !== undefined ||
+      value.preCardFingerprint !== undefined ||
+      value.reworkFeedback !== undefined ||
+      value.gateFeedback !== undefined;
+    if (hasProgress) assertCardProgress(value);
+    return;
+  }
+  assertCardProgress(value);
+  if (value.phase === "closing" && value.closedAt !== undefined) {
+    requiredString(value.closedAt, "stack checkpoint closedAt");
   }
 }
 
@@ -346,6 +425,126 @@ ${planMarkdown}
 pass требует пустой findings. changes_requested требует хотя бы один actionable finding. blocked требует finding или evidence.`;
 }
 
+export function buildStackImplementPrompt(
+  task: string,
+  specMarkdown: string,
+  planMarkdown: string,
+  card: StackPlanCard,
+  cardIndex: number,
+  reworkFeedback?: string,
+): string {
+  const rework = reworkFeedback
+    ? `\n\n## Rework verifier findings\n\n${reworkFeedback}\n\nИсправь причину в рамках этой карточки. Верни краткий отчёт о сделанном.`
+    : "";
+  return `Ты выполняешь одну карточку утверждённого PLAN stack pipeline.
+
+## Исходная задача
+
+${task}
+
+## Утверждённый SPEC
+
+${specMarkdown}
+
+## Утверждённый PLAN
+
+SHA-256 карточек и порядка зафиксирован runner'ом.
+
+${planMarkdown}
+
+## Текущая карточка ${cardIndex + 1}
+
+${JSON.stringify(card, null, 2)}
+
+## Правила
+
+- Реализуй только эту карточку. Не меняй SPEC.md, PLAN.md и plan.json.
+- Изучи текущий diff и существующий код; предыдущие карточки уже могут быть в worktree.
+- Выполни указанные проверки карточки, не удаляй и не отключай тесты ради зелёного результата.
+- Не делай commit/push и не запускай следующий card: runner остановит gate после этой попытки.
+- Если карточка уже реализована предыдущей попыткой, всё равно внеси только необходимые исправления; пустой diff не будет принят.${rework}`;
+}
+
+export function buildStackVerifierPrompt(
+  specMarkdown: string,
+  planMarkdown: string,
+  card: StackPlanCard,
+  cardIndex: number,
+  diff: string,
+  gate: GateResult,
+): string {
+  return `Ты независимо проверяешь одну реализованную карточку stack pipeline. Не исправляй код.
+
+## Утверждённый SPEC
+
+${specMarkdown}
+
+## Утверждённый PLAN
+
+${planMarkdown}
+
+## Карточка ${cardIndex + 1}
+
+${JSON.stringify(card, null, 2)}
+
+## Diff после реализации и gate
+
+${diff}
+
+## Gate evidence
+
+${formatGateEvidence(gate)}
+
+## Правила
+
+- Только чтение: не изменяй файлы и не запускай команды.
+- Проверь SPEC, границы карточки, регрессии, проверки и откат/деградацию.
+- Не принимай сообщение implementer как доказательство: опирайся на diff и gate evidence.
+- Верни ТОЛЬКО один JSON-объект по контракту ниже.
+
+{"verdict":"pass|changes_requested|blocked","findings":[{"severity":"critical|major|minor|info","file":"path/to/file","line":1,"problem":"...","required_change":"..."}],"evidence":["..."]}
+
+pass требует пустой findings. changes_requested требует хотя бы один actionable finding. blocked требует finding или evidence.`;
+}
+
+export function buildStackClosePrompt(
+  task: string,
+  specMarkdown: string,
+  planMarkdown: string,
+  acceptedEvidence: string,
+  diff: string,
+): string {
+  return `Ты выполняешь close stack pipeline после приёмки всех карточек.
+
+## Исходная задача
+
+${task}
+
+## Утверждённый SPEC
+
+${specMarkdown}
+
+## Утверждённый PLAN
+
+${planMarkdown}
+
+## Evidence принятых карточек
+
+${acceptedEvidence}
+
+## Итоговый diff
+
+${diff}
+
+## Правила
+
+- Обнови документацию и SYSTEM_INVARIANTS только там, где изменилось поведение.
+- Не выдумывай evidence и не повторяй commit/push: runner сам сохранит close report и выполнит apply.
+- Не меняй SPEC.md, PLAN.md и plan.json.
+- Если документы уже актуальны, верни отчёт без лишних правок: close не требует обязательного diff.
+- Верни краткий отчёт: что закрыто, какие проверки выполнены, какие ограничения остаются.`;
+}
+
 function discoverStep(agent: string): PipelineStepDef {
   return {
     id: "discover",
@@ -379,7 +578,9 @@ function readSpec(state: RunState): { text: string; hash: string } {
     state.stack?.phase !== "awaiting_spec" &&
     state.stack?.phase !== "planning" &&
     state.stack?.phase !== "plan_review" &&
-    state.stack?.phase !== "implementing"
+    state.stack?.phase !== "implementing" &&
+    state.stack?.phase !== "verifying" &&
+    state.stack?.phase !== "closing"
   ) {
     throw new Error("stack checkpoint has no SPEC");
   }
@@ -399,7 +600,9 @@ function readApprovedSpec(state: RunState): { text: string; hash: string } {
     (stack.phase !== "awaiting_spec" &&
       stack.phase !== "planning" &&
       stack.phase !== "plan_review" &&
-      stack.phase !== "implementing")
+      stack.phase !== "implementing" &&
+      stack.phase !== "verifying" &&
+      stack.phase !== "closing")
   ) {
     throw new Error("stack checkpoint has no approved SPEC");
   }
@@ -413,8 +616,13 @@ function readApprovedSpec(state: RunState): { text: string; hash: string } {
 }
 
 function readCheckedPlan(state: RunState): { plan: StackPlan; markdown: string; hash: string } {
-  if (state.stack?.phase !== "plan_review" && state.stack?.phase !== "implementing") {
-    throw new Error("stack checkpoint has no PLAN to review");
+  if (
+    state.stack?.phase !== "plan_review" &&
+    state.stack?.phase !== "implementing" &&
+    state.stack?.phase !== "verifying" &&
+    state.stack?.phase !== "closing"
+  ) {
+    throw new Error("stack checkpoint has no accepted PLAN");
   }
   const jsonFile = path.join(state.workDir, STACK_PLAN_JSON_PATH);
   const markdownFile = path.join(state.workDir, STACK_PLAN_PATH);
@@ -436,6 +644,151 @@ function readCheckedPlan(state: RunState): { plan: StackPlan; markdown: string; 
     throw new Error("PLAN.md does not match plan.json; restore the runner-owned plan files");
   }
   return { plan, markdown, hash };
+}
+
+/** Fresh contract check used before implementation, verification, close and apply. */
+export function assertStackDocumentsUnchanged(state: RunState): void {
+  readApprovedSpec(state);
+  readCheckedPlan(state);
+}
+
+const STACK_FINGERPRINT_EXCLUDES = [
+  ":(top,exclude).deus",
+  ":(top,exclude)SPEC.md",
+  ":(top,exclude)PLAN.md",
+  ":(top,exclude)plan.json",
+] as const;
+
+function stackGit(workDir: string, args: string[]): string {
+  return execFileSync("git", ["-C", workDir, ...args], {
+    encoding: "utf-8",
+    stdio: ["ignore", "pipe", "pipe"],
+    maxBuffer: 32 * 1024 * 1024,
+  });
+}
+
+/**
+ * Hashes tracked diffs and untracked contents while ignoring runner-owned files.
+ * Unlike porcelain status alone, this notices edits to an already modified file.
+ */
+function stackFingerprint(workDir: string): string | undefined {
+  try {
+    const excludes = [...STACK_FINGERPRINT_EXCLUDES];
+    const head = stackGit(workDir, ["rev-parse", "HEAD"]);
+    const status = stackGit(workDir, [
+      "status",
+      "--porcelain=v1",
+      "-z",
+      "--untracked-files=all",
+      "--",
+      ".",
+      ...excludes,
+    ]);
+    const diff = stackGit(workDir, [
+      "diff",
+      "--binary",
+      "--no-color",
+      "HEAD",
+      "--",
+      ".",
+      ...excludes,
+    ]);
+    const untracked = stackGit(workDir, [
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+      "--",
+      ".",
+      ...excludes,
+    ]);
+    const hash = crypto.createHash("sha256").update(head).update(status).update(diff);
+    for (const file of untracked.split("\0").filter(Boolean)) {
+      const absolute = path.resolve(workDir, file);
+      const stat = fs.lstatSync(absolute);
+      hash.update(`\0${file}\0${stat.mode}`);
+      if (stat.isSymbolicLink()) hash.update(fs.readlinkSync(absolute));
+      else if (stat.isFile()) hash.update(fs.readFileSync(absolute));
+    }
+    return hash.digest("hex");
+  } catch {
+    return undefined;
+  }
+}
+
+function formatGateEvidence(gate: GateResult): string {
+  const lines = [
+    `Status: ${gate.status}`,
+    gate.baselineStatus ? `Baseline: ${gate.baselineStatus}` : "Baseline: not used",
+    ...(gate.warnings ?? []).map((warning) => `Warning: ${warning}`),
+  ];
+  for (const check of gate.checks) {
+    lines.push("", `### ${check.name}: ${check.command}`, `Status: ${check.status}, exit: ${check.exitCode ?? "none"}`);
+    if (check.status !== "passed") lines.push(check.output || "(no output)");
+  }
+  if (gate.error) lines.push("", `Error: ${gate.error}`);
+  return lines.join("\n");
+}
+
+/** Stack review needs new-file contents too; legacy collectDiff only shows their status. */
+function collectStackDiff(workDir: string): string {
+  try {
+    const excludes = [...STACK_FINGERPRINT_EXCLUDES];
+    const status = stackGit(workDir, [
+      "status",
+      "--porcelain=v1",
+      "-z",
+      "--untracked-files=all",
+      "--",
+      ".",
+      ...excludes,
+    ]).replaceAll("\0", "\n").trim();
+    const diff = stackGit(workDir, [
+      "diff",
+      "--no-color",
+      "HEAD",
+      "--",
+      ".",
+      ...excludes,
+    ]).trim();
+    const untracked = stackGit(workDir, [
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+      "--",
+      ".",
+      ...excludes,
+    ]);
+    const sections: string[] = [];
+    if (status) sections.push(`### git status\n${status}`);
+    if (diff) sections.push(`### git diff\n${diff}`);
+    for (const file of untracked.split("\0").filter(Boolean)) {
+      const absolute = path.resolve(workDir, file);
+      const stat = fs.lstatSync(absolute);
+      let content: string;
+      if (stat.isSymbolicLink()) {
+        content = `(symlink -> ${fs.readlinkSync(absolute)})`;
+      } else if (!stat.isFile()) {
+        continue;
+      } else if (stat.size > MAX_UNTRACKED_FILE_CHARS) {
+        content = `(untracked file omitted: ${stat.size} bytes)`;
+      } else {
+        const bytes = fs.readFileSync(absolute);
+        content = bytes.includes(0)
+          ? `(binary file: ${stat.size} bytes)`
+          : bytes.toString("utf-8");
+      }
+      sections.push(`### untracked file: ${file}\n\n${content}`);
+    }
+    const body = sections.join("\n\n");
+    if (!body) return "(no changes)";
+    return body.length > MAX_STACK_DIFF_CHARS
+      ? `${body.slice(0, MAX_STACK_DIFF_CHARS)}\n\n… diff truncated`
+      : body;
+  } catch {
+    return collectDiff(workDir);
+  }
 }
 
 function writePlanFiles(workDir: string, plan: StackPlan): string {
@@ -472,6 +825,128 @@ function writePlanReviewArtifact(runDir: string, result: StepExecution, verdict:
       "## Raw output",
       "",
       result.text || "(empty)",
+    ].join("\n")}\n`,
+    "utf-8",
+  );
+}
+
+function cardArtifactStem(index: number, cardId: string): string {
+  return `card-${String(index + 1).padStart(2, "0")}-${cardId}`;
+}
+
+function writeCardDiffArtifact(
+  runDir: string,
+  index: number,
+  card: StackPlanCard,
+  result: StepExecution,
+  gate: GateResult,
+  diff: string,
+): string {
+  const name = `${cardArtifactStem(index, card.id)}-diff.md`;
+  fs.writeFileSync(
+    path.join(runDir, name),
+    `${[
+      `# Card ${index + 1} diff — ${card.id}`,
+      "",
+      `- Implementer: \`${result.agent}\``,
+      `- Model: \`${result.model ?? "unknown"}\``,
+      `- Session: \`${result.sessionID || "none"}\``,
+      `- Gate: **${gate.status}**`,
+      gate.baselineStatus ? `- Baseline: **${gate.baselineStatus}**` : undefined,
+      "",
+      "## Diff evidence",
+      "",
+      diff,
+    ].filter((line): line is string => line !== undefined).join("\n")}\n`,
+    "utf-8",
+  );
+  return name;
+}
+
+function writeCardVerificationArtifact(
+  runDir: string,
+  index: number,
+  card: StackPlanCard,
+  result: StepExecution,
+  verdict: Verdict,
+  gate: GateResult,
+  diffArtifact: string,
+): string {
+  const name = `${cardArtifactStem(index, card.id)}-verification.md`;
+  fs.writeFileSync(
+    path.join(runDir, name),
+    `${[
+      `# Card ${index + 1} verification — ${card.id}`,
+      "",
+      `- Verifier: \`${result.agent}\``,
+      `- Role: \`${result.role ?? "verifier"}\``,
+      `- Model: \`${result.model ?? "unknown"}\``,
+      `- Session: \`${result.sessionID || "none"}\``,
+      `- Gate: **${gate.status}**`,
+      gate.baselineStatus ? `- Baseline: **${gate.baselineStatus}**` : undefined,
+      `- Diff evidence: [${diffArtifact}](${diffArtifact})`,
+      "",
+      formatVerdict(verdict),
+      "",
+      "## Gate evidence",
+      "",
+      formatGateEvidence(gate),
+    ].filter((line): line is string => line !== undefined).join("\n")}\n`,
+    "utf-8",
+  );
+  return name;
+}
+
+function acceptedCardsEvidence(state: RunState, plan: StackPlan): string {
+  return plan.cards.map((card, index) => {
+    const result = state.steps.find((step) => step.stepId === `verify-${card.id}`);
+    return [
+      `### ${index + 1}. ${card.id} — ${card.title}`,
+      result?.verdict ? formatVerdict(result.verdict) : "Verdict evidence is missing",
+      result ? `Session: ${result.sessionID || "none"}; model: ${result.model ?? "unknown"}` : "",
+    ].filter(Boolean).join("\n");
+  }).join("\n\n");
+}
+
+function writeCloseReport(
+  runDir: string,
+  state: RunState,
+  plan: StackPlan,
+  closeResult: StepExecution,
+  diff: string,
+): void {
+  const rows = plan.cards.map((card, index) => {
+    const verify = state.steps.find((step) => step.stepId === `verify-${card.id}`);
+    const implement = state.steps.find((step) => step.stepId === `implement-${card.id}`);
+    return `| ${index + 1} | ${card.id} | ${verify?.verdict?.verdict ?? "missing"} | ${implement?.gate?.status ?? "missing"} | ${verify?.model ?? "unknown"} |`;
+  });
+  fs.writeFileSync(
+    path.join(runDir, "close-report.md"),
+    `${[
+      "# Stack close report",
+      "",
+      `- Run: \`${state.runId}\``,
+      `- Closed at: ${new Date().toISOString()}`,
+      `- SPEC hash: \`${state.stack?.phase === "closing" ? state.stack.spec.hash : "unknown"}\``,
+      `- PLAN hash: \`${state.stack?.phase === "closing" ? state.stack.plan.hash : "unknown"}\``,
+      `- Close agent: \`${closeResult.agent}\``,
+      `- Close model: \`${closeResult.model ?? "unknown"}\``,
+      `- Close session: \`${closeResult.sessionID || "none"}\``,
+      `- Close gate: **${closeResult.gate?.status ?? "missing"}**`,
+      "",
+      "## Accepted cards",
+      "",
+      "| # | Card | Verdict | Gate | Verifier model |",
+      "|---|---|---|---|---|",
+      ...rows,
+      "",
+      "## Close output",
+      "",
+      closeResult.text || "(empty)",
+      "",
+      "## Final diff evidence",
+      "",
+      diff,
     ].join("\n")}\n`,
     "utf-8",
   );
@@ -514,6 +989,14 @@ async function executeStackStep(
   if (role === "architect") options.onProgress?.({ type: "discover-start", attempt });
   if (role === "planner") options.onProgress?.({ type: "plan-start", attempt });
   if (role === "reviewer") options.onProgress?.({ type: "plan-review-start", attempt });
+  if (role === "implementer") {
+    options.onProgress?.({
+      type: step.id === "close" ? "close-start" : "implement-start",
+      step,
+      attempt,
+    });
+  }
+  if (role === "verifier") options.onProgress?.({ type: "verify-start", step, attempt });
 
   if (options.maxCost !== undefined) {
     if (!isRunCostKnown(state) || !priorCostKnown) {
@@ -582,6 +1065,14 @@ async function executeStackStep(
   if (role === "architect") options.onProgress?.({ type: "discover-end", result });
   if (role === "planner") options.onProgress?.({ type: "plan-end", result });
   if (role === "reviewer") options.onProgress?.({ type: "plan-review-end", result });
+  if (role === "implementer") {
+    options.onProgress?.({
+      type: step.id === "close" ? "close-end" : "implement-end",
+      step,
+      result,
+    });
+  }
+  if (role === "verifier") options.onProgress?.({ type: "verify-end", step, result });
   return { kind: "result", index, result };
 }
 
@@ -591,6 +1082,8 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
     discoverStep(options.agents.architect),
     plannerStep(options.agents.planner, ""),
     reviewerStep(options.agents.reviewer, ""),
+    { id: "implement", agent: options.agents.implementer, task: "" },
+    { id: "verify", agent: options.agents.verifier, task: "", permissions: stackPermissions("verifier") },
   ];
   preflightCostCap(
     options.maxCost,
@@ -647,6 +1140,155 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
     persistRunState(runDir, state);
     options.onProgress?.({ type: "run-end", state });
     return { runDir, state };
+  };
+
+  const checks = options.checks ?? [];
+  const effectiveBaseline = (): GateResult | undefined =>
+    options.baseline === false ? undefined : state.baseline;
+  const cardProgress = (): StackCardProgress => {
+    const stack = state.stack;
+    if (
+      stack === undefined ||
+      (stack.phase !== "implementing" && stack.phase !== "verifying" && stack.phase !== "closing") ||
+      stack.currentCard === undefined ||
+      stack.cardRework === undefined ||
+      stack.gateAttempt === undefined
+    ) {
+      throw new Error("stack checkpoint has no valid card progress");
+    }
+    return {
+      currentCard: stack.currentCard,
+      cardRework: stack.cardRework,
+      gateAttempt: stack.gateAttempt,
+      preCardFingerprint: stack.preCardFingerprint,
+      reworkFeedback: stack.reworkFeedback,
+      gateFeedback: stack.gateFeedback,
+    };
+  };
+  const updateCardProgress = (patch: Partial<StackCardProgress>): void => {
+    const stack = state.stack;
+    if (stack === undefined || (stack.phase !== "implementing" && stack.phase !== "verifying" && stack.phase !== "closing")) {
+      throw new Error("stack checkpoint cannot update card progress");
+    }
+    state.stack = { ...stack, ...patch };
+  };
+
+  const runChangeStep = async (
+    step: PipelineStepDef,
+    initialFeedback: string,
+  ): Promise<
+    | { kind: "ready"; result: StepExecution; gate: GateResult; diff: string }
+    | { kind: "failed"; error: string; interrupted: boolean }
+  > => {
+    let index = state.steps.findIndex((item) => item.stepId === step.id);
+    const maxAttempts = Math.max(1, options.maxAttempts ?? 2);
+    let result = index === -1 ? undefined : state.steps[index];
+    let feedback = initialFeedback;
+    const pendingAttempt =
+      result?.error === "card rework attempt pending" ||
+      result?.error === "gate retry attempt pending";
+    let retryingGate = result?.gate?.status === "failed" && !pendingAttempt;
+    let shouldExecute =
+      result === undefined ||
+      result.status !== "succeeded" ||
+      retryingGate ||
+      cardProgress().gateAttempt === 0;
+
+    if (retryingGate && result && cardProgress().gateAttempt >= maxAttempts) {
+      const error = result.gate?.error ?? "checks failed";
+      result.status = "failed";
+      result.error = error;
+      writeStepArtifact(runDir, index, step, result);
+      persistRunState(runDir, state);
+      return { kind: "failed", error, interrupted: false };
+    }
+
+    for (;;) {
+      if (shouldExecute) {
+        if (result?.status === "succeeded" && (retryingGate || cardProgress().gateAttempt === 0)) {
+          // Persist a pending retry before the paid call. A crash between this
+          // checkpoint and session creation must not reuse the prior gate result.
+          result.status = "failed";
+          result.error = retryingGate ? "gate retry attempt pending" : "card rework attempt pending";
+          state.steps[index] = result;
+        }
+        const attempt = retryingGate ? cardProgress().gateAttempt + 1 : Math.max(1, cardProgress().gateAttempt);
+        updateCardProgress({
+          gateAttempt: attempt,
+          preCardFingerprint: stackFingerprint(state.workDir),
+          gateFeedback: feedback || undefined,
+        });
+        persistRunState(runDir, state);
+        const attemptStep = feedback
+          ? {
+              ...step,
+              task: `${step.task}\n\n## Gate retry feedback\n\n${feedback}\n\nИсправь причину падения проверок, не отключай проверки.`,
+            }
+          : step;
+        const outcome = await executeStackStep(options, state, runDir, attemptStep, "implementer");
+        if (outcome.kind === "error") return { kind: "failed", error: outcome.error, interrupted: false };
+        index = outcome.index;
+        result = outcome.result;
+        if (result.status !== "succeeded") {
+          return {
+            kind: "failed",
+            error: result.error ?? `${step.id} failed`,
+            interrupted: options.signal?.aborted === true || result.error === "run interrupted",
+          };
+        }
+        shouldExecute = false;
+      }
+
+      if (result === undefined) throw new Error("stack change attempt produced no result");
+      if (step.requireChanges && result.gate === undefined) {
+        const before = cardProgress().preCardFingerprint;
+        const after = stackFingerprint(state.workDir);
+        if (before !== undefined && after !== undefined && before === after) {
+          result.status = "failed";
+          result.error = "step produced no changes";
+          writeStepArtifact(runDir, index, step, result);
+          persistRunState(runDir, state);
+          return { kind: "failed", error: result.error, interrupted: false };
+        }
+      }
+
+      if (result.gate === undefined) {
+        options.onProgress?.({ type: "gate-start", step, attempt: result.attempt ?? 1 });
+        const current = await runGate(checks, state.workDir, {
+          timeoutMs: options.checkTimeoutMs,
+          stopOnFirstFailure: effectiveBaseline()?.status !== "failed",
+          signal: options.signal,
+        });
+        result.gate = applyBaseline(effectiveBaseline(), current);
+        options.onProgress?.({ type: "gate-end", step, gate: result.gate });
+        if (options.signal?.aborted || result.gate.aborted) {
+          result.status = "failed";
+          result.error = "run interrupted";
+          writeStepArtifact(runDir, index, step, result);
+          persistRunState(runDir, state);
+          return { kind: "failed", error: "run interrupted", interrupted: true };
+        }
+        writeStepArtifact(runDir, index, step, result);
+        persistRunState(runDir, state);
+      }
+
+      const gate = result.gate;
+      if (gate.status !== "failed") {
+        return { kind: "ready", result, gate, diff: collectStackDiff(state.workDir) };
+      }
+      if (cardProgress().gateAttempt >= maxAttempts) {
+        result.status = "failed";
+        result.error = gate.error ?? "checks failed";
+        writeStepArtifact(runDir, index, step, result);
+        persistRunState(runDir, state);
+        return { kind: "failed", error: result.error, interrupted: false };
+      }
+
+      feedback = formatGateFeedback(gate);
+      writeStepArtifact(runDir, index, step, result, `-attempt-${result.attempt ?? 1}`);
+      retryingGate = true;
+      shouldExecute = true;
+    }
   };
 
   if (state.stack?.phase === "awaiting_spec") {
@@ -761,36 +1403,309 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
         acceptedAt: new Date().toISOString(),
       };
       options.onProgress?.({ type: "phase-change", phase: "implementing" });
-      return finish("blocked", IMPLEMENTATION_PENDING);
+      persistRunState(runDir, state);
+    } else {
+      if (verdict.verdict === "blocked") {
+        return finish("blocked", formatVerdict(verdict));
+      }
+      if (state.stack.planRework === 1) {
+        return finish("blocked", `plan rework limit reached\n\n${formatVerdict(verdict)}`);
+      }
+
+      state.plan = undefined;
+      state.stack = {
+        ...state.stack,
+        phase: "planning",
+        planRework: 1,
+        reworkFeedback: formatVerdict(verdict),
+      };
+      writeStepArtifact(runDir, index, step, result);
+      options.onProgress?.({ type: "phase-change", phase: "planning" });
+      persistRunState(runDir, state);
+      return runStack({ ...options, resume: state, approveSpec: false });
     }
-    if (verdict.verdict === "blocked") {
-      return finish("blocked", formatVerdict(verdict));
-    }
-    if (state.stack.planRework === 1) {
-      return finish("blocked", `plan rework limit reached\n\n${formatVerdict(verdict)}`);
+  }
+
+  if (state.stack?.phase === "implementing") {
+    let checkedPlan: { plan: StackPlan; markdown: string; hash: string };
+    try {
+      assertStackDocumentsUnchanged(state);
+      checkedPlan = readCheckedPlan(state);
+    } catch (error) {
+      return finish("failed", error instanceof Error ? error.message : String(error));
     }
 
-    state.plan = undefined;
+    if (checks.length > 0 && options.baseline !== false && !state.baseline) {
+      const legacyBoundary =
+        state.stack.currentCard === undefined &&
+        !state.steps.some((step) => step.role === "implementer");
+      if (options.resume && !legacyBoundary) {
+        state.baseline = {
+          status: "skipped",
+          checks: [],
+          durationMs: 0,
+          warnings: ["baseline is unavailable for this checkpoint; checks are strict"],
+        };
+        persistRunState(runDir, state);
+      } else {
+        options.onProgress?.({ type: "baseline-start" });
+        const baseline = await runGate(checks, state.workDir, {
+          timeoutMs: options.checkTimeoutMs,
+          stopOnFirstFailure: false,
+          signal: options.signal,
+        });
+        if (baseline.aborted || options.signal?.aborted) {
+          state.baseline = {
+            status: "skipped",
+            checks: [],
+            durationMs: 0,
+            warnings: ["baseline was interrupted; resumed checks are strict"],
+          };
+          persistRunState(runDir, state);
+          return finish("interrupted", "run interrupted");
+        }
+        state.baseline = baseline;
+        options.onProgress?.({ type: "baseline-end", gate: baseline });
+        persistRunState(runDir, state);
+      }
+    }
+
+    try {
+      assertStackDocumentsUnchanged(state);
+      checkedPlan = readCheckedPlan(state);
+    } catch (error) {
+      return finish("failed", error instanceof Error ? error.message : String(error));
+    }
+    if (state.stack.currentCard === undefined) {
+      state.stack = {
+        ...state.stack,
+        currentCard: 0,
+        cardRework: 0,
+        gateAttempt: 0,
+        preCardFingerprint: stackFingerprint(state.workDir),
+      };
+      persistRunState(runDir, state);
+    }
+
+    const progress = cardProgress();
+    const card = checkedPlan.plan.cards[progress.currentCard];
+    if (!card) return finish("failed", "stack checkpoint currentCard is outside the accepted PLAN");
+    const step: PipelineStepDef = {
+      id: `implement-${card.id}`,
+      agent: options.agents.implementer,
+      task: buildStackImplementPrompt(
+        state.task,
+        readApprovedSpec(state).text,
+        checkedPlan.markdown,
+        card,
+        progress.currentCard,
+        progress.reworkFeedback,
+      ),
+      permissions: stackPermissions("implementer"),
+      gate: true,
+      requireChanges: true,
+    };
+    const outcome = await runChangeStep(step, progress.gateFeedback ?? "");
+    if (outcome.kind === "failed") {
+      return finish(outcome.interrupted ? "interrupted" : "failed", outcome.error);
+    }
+    if (options.signal?.aborted) return finish("interrupted", "run interrupted");
+
+    writeCardDiffArtifact(
+      runDir,
+      progress.currentCard,
+      card,
+      outcome.result,
+      outcome.gate,
+      outcome.diff,
+    );
+    try {
+      assertStackDocumentsUnchanged(state);
+    } catch (error) {
+      return finish("failed", error instanceof Error ? error.message : String(error));
+    }
+    const completedProgress = cardProgress();
     state.stack = {
       ...state.stack,
-      phase: "planning",
-      planRework: 1,
-      reworkFeedback: formatVerdict(verdict),
+      phase: "verifying",
+      currentCard: completedProgress.currentCard,
+      cardRework: completedProgress.cardRework,
+      gateAttempt: completedProgress.gateAttempt,
+      preCardFingerprint: completedProgress.preCardFingerprint,
+      reworkFeedback: completedProgress.reworkFeedback,
+      gateFeedback: completedProgress.gateFeedback,
     };
-    writeStepArtifact(runDir, index, step, result);
-    options.onProgress?.({ type: "phase-change", phase: "planning" });
+    options.onProgress?.({ type: "phase-change", phase: "verifying" });
     persistRunState(runDir, state);
     return runStack({ ...options, resume: state, approveSpec: false });
   }
 
-  if (state.stack?.phase === "implementing") {
+  if (state.stack?.phase === "verifying") {
+    let spec: { text: string; hash: string };
+    let checkedPlan: { plan: StackPlan; markdown: string; hash: string };
+    let progress: StackCardProgress;
     try {
-      readApprovedSpec(state);
-      readCheckedPlan(state);
+      spec = readApprovedSpec(state);
+      checkedPlan = readCheckedPlan(state);
+      progress = cardProgress();
     } catch (error) {
       return finish("failed", error instanceof Error ? error.message : String(error));
     }
-    return finish("blocked", IMPLEMENTATION_PENDING);
+    const card = checkedPlan.plan.cards[progress.currentCard];
+    const implement = state.steps.find((step) => step.stepId === `implement-${card?.id}`);
+    if (!card || !implement || implement.status !== "succeeded" || !implement.gate) {
+      return finish("failed", "stack verification has no successful implementation gate evidence");
+    }
+
+    const diff = collectStackDiff(state.workDir);
+    const diffArtifact = writeCardDiffArtifact(
+      runDir,
+      progress.currentCard,
+      card,
+      implement,
+      implement.gate,
+      diff,
+    );
+    const step: PipelineStepDef = {
+      id: `verify-${card.id}`,
+      agent: options.agents.verifier,
+      task: buildStackVerifierPrompt(
+        spec.text,
+        checkedPlan.markdown,
+        card,
+        progress.currentCard,
+        diff,
+        implement.gate,
+      ),
+      permissions: stackPermissions("verifier"),
+    };
+    const existingIndex = state.steps.findIndex((item) => item.stepId === step.id);
+    let index = existingIndex;
+    let result = existingIndex === -1 ? undefined : state.steps[existingIndex];
+    const staleReworkVerdict =
+      result?.status === "succeeded" &&
+      result.verdict !== undefined &&
+      (result.attempt ?? 1) !== progress.cardRework + 1;
+    if (result?.status !== "succeeded" || staleReworkVerdict) {
+      const outcome = await executeStackStep(options, state, runDir, step, "verifier");
+      if (outcome.kind === "error") return finish("failed", outcome.error);
+      index = outcome.index;
+      result = outcome.result;
+      if (result.status !== "succeeded") {
+        return finish(options.signal?.aborted ? "interrupted" : "failed", result.error ?? "verifier failed");
+      }
+    }
+
+    let verdict = result.verdict;
+    if (!verdict) {
+      try {
+        verdict = parseVerdict(result.text);
+      } catch (error) {
+        result.status = "failed";
+        result.error = `verifier returned invalid verdict: ${error instanceof Error ? error.message : String(error)}`;
+        writeStepArtifact(runDir, index, step, result);
+        return finish("failed", result.error);
+      }
+    }
+    try {
+      assertStackDocumentsUnchanged(state);
+    } catch (error) {
+      result.status = "failed";
+      result.error = error instanceof Error ? error.message : String(error);
+      writeStepArtifact(runDir, index, step, result);
+      return finish("failed", result.error);
+    }
+
+    if (options.signal?.aborted) {
+      result.status = "failed";
+      result.error = "run interrupted";
+      writeStepArtifact(runDir, index, step, result);
+      return finish("interrupted", "run interrupted");
+    }
+
+    result.verdict = verdict;
+    writeStepArtifact(runDir, index, step, result);
+    writeCardVerificationArtifact(runDir, progress.currentCard, card, result, verdict, implement.gate, diffArtifact);
+    persistRunState(runDir, state);
+
+    if (verdict.verdict === "blocked") return finish("blocked", formatVerdict(verdict));
+    if (verdict.verdict === "changes_requested") {
+      if (progress.cardRework === 1) {
+        return finish("blocked", `card rework limit reached\n\n${formatVerdict(verdict)}`);
+      }
+      writeStepArtifact(runDir, index, step, result, `-attempt-${result.attempt ?? 1}`);
+      state.stack = {
+        ...state.stack,
+        phase: "implementing",
+        cardRework: 1,
+        gateAttempt: 0,
+        preCardFingerprint: stackFingerprint(state.workDir),
+        reworkFeedback: formatVerdict(verdict),
+        gateFeedback: undefined,
+      };
+      options.onProgress?.({ type: "phase-change", phase: "implementing" });
+      persistRunState(runDir, state);
+      return runStack({ ...options, resume: state, approveSpec: false });
+    }
+
+    const lastCard = progress.currentCard === checkedPlan.plan.cards.length - 1;
+    state.stack = {
+      ...state.stack,
+      phase: lastCard ? "closing" : "implementing",
+      currentCard: lastCard ? progress.currentCard : progress.currentCard + 1,
+      cardRework: 0,
+      gateAttempt: 0,
+      preCardFingerprint: stackFingerprint(state.workDir),
+      reworkFeedback: undefined,
+      gateFeedback: undefined,
+      ...(lastCard ? { closedAt: undefined } : {}),
+    };
+    options.onProgress?.({ type: "phase-change", phase: lastCard ? "closing" : "implementing" });
+    persistRunState(runDir, state);
+    return runStack({ ...options, resume: state, approveSpec: false });
+  }
+
+  if (state.stack?.phase === "closing") {
+    let spec: { text: string; hash: string };
+    let checkedPlan: { plan: StackPlan; markdown: string; hash: string };
+    try {
+      assertStackDocumentsUnchanged(state);
+      spec = readApprovedSpec(state);
+      checkedPlan = readCheckedPlan(state);
+      cardProgress();
+    } catch (error) {
+      return finish("failed", error instanceof Error ? error.message : String(error));
+    }
+    if (state.stack.closedAt) return finish("succeeded");
+
+    const progress = cardProgress();
+    const step: PipelineStepDef = {
+      id: "close",
+      agent: options.agents.implementer,
+      task: buildStackClosePrompt(
+        state.task,
+        spec.text,
+        checkedPlan.markdown,
+        acceptedCardsEvidence(state, checkedPlan.plan),
+        collectStackDiff(state.workDir),
+      ),
+      permissions: stackPermissions("implementer"),
+      gate: true,
+    };
+    const outcome = await runChangeStep(step, progress.gateFeedback ?? "");
+    if (outcome.kind === "failed") {
+      return finish(outcome.interrupted ? "interrupted" : "failed", outcome.error);
+    }
+    if (options.signal?.aborted) return finish("interrupted", "run interrupted");
+    try {
+      assertStackDocumentsUnchanged(state);
+    } catch (error) {
+      return finish("failed", error instanceof Error ? error.message : String(error));
+    }
+    writeCloseReport(runDir, state, checkedPlan.plan, outcome.result, outcome.diff);
+    state.stack = { ...state.stack, closedAt: new Date().toISOString() };
+    persistRunState(runDir, state);
+    return finish("succeeded");
   }
 
   if (state.stack?.phase !== "discover") {

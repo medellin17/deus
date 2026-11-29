@@ -149,3 +149,30 @@
 - **Rule:** Reviewer/verifier artifacts render structured verdicts; stack progress exposes plan/review attempts and phase changes.
   **Why:** Human and automated resume need actionable evidence, not only raw model JSON.
   **Check:** `pipeline.ts` artifact rendering, `plan-review.md` assertions and CLI progress tests.
+
+## Orchestration C5 — card implementation, gate, verification and close
+
+- **Rule:** Exactly one accepted PLAN card is implemented per `implement-<card-id>` step; cards advance only after verifier `pass`.
+  **Why:** Linear card boundaries keep changes reviewable and make rework/rollback card-local.
+  **Check:** two-card order and close tests in `src/__tests__/v2/stack.test.ts`.
+- **Rule:** Every paid implement/close attempt stores a fresh worktree fingerprint; `requireChanges` ignores `.deus/**`, `SPEC.md`, `PLAN.md` and `plan.json`, but hashes tracked diffs and untracked contents.
+  **Why:** Runner-owned documents must not satisfy a change step, and status-only comparison misses edits to already modified files.
+  **Check:** idle-card fingerprint test and git fingerprint implementation in `stack.ts`.
+- **Rule:** Existing `runGate`/baseline runs after implement and close, before verifier or `succeeded`; gate retries are checkpointed independently from the one verifier rework.
+  **Why:** A green model claim is not acceptance, and check repair must not consume the independent review budget.
+  **Check:** gate-retry, verifier-rework and close tests.
+- **Rule:** Verifier is read-only and receives SPEC, PLAN, bounded diff including untracked file contents, gate evidence and the strict verdict contract; invalid output fails closed.
+  **Why:** Independent acceptance needs the actual changed bytes and machine-checkable findings.
+  **Check:** verifier prompt/artifact tests and invalid/blocked verdict tests.
+- **Rule:** Card rework is limited to one persisted `cardRework`; findings return to the same implementer, and a second `changes_requested` or any `blocked` stops without close.
+  **Why:** Retry budget and card identity belong to the checkpoint, not model memory.
+  **Check:** one-rework and second-changes tests.
+- **Rule:** Close uses implementer without `requireChanges`; the runner writes `close-report.md`, rechecks documents/gate and sets `closedAt` before `succeeded`.
+  **Why:** Documentation may already be current, but success still needs runner-owned evidence.
+  **Check:** close-without-diff and failed-close resume tests.
+- **Rule:** CLI calls `applyRun` only after `succeeded` and a fresh SPEC/PLAN hash check; abort/failure never creates commit/merge/accept side effects.
+  **Why:** Apply is the final side effect and must not consume a stale or unaccepted contract.
+  **Check:** CLI apply guard, interrupted-card test and `state.apply === undefined` assertions.
+- **Rule:** Implement, verify, close and gate retries preserve role, actual model, attempt, prior cost, cost knowledge and resumable feedback; a pending retry marker is checkpointed before session creation.
+  **Why:** Paid attempts must survive crashes without duplication, reuse of a stale passed gate or turning unknown spend into zero.
+  **Check:** pending gate/card rework assertions, gate cost-carry, verifier resume and close resume tests.

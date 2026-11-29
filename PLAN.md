@@ -429,6 +429,9 @@ Reviewer `pass` переводит в `implementing`; выполнение ка�
 
 ### C5. Карточки implement → gate → verify, close
 
+**Статус:** done, 2026-11-29. Evidence: typecheck, 584/584 tests, `v2:smoke ok`.
+Controlled live stack smoke остаётся A16/C11.
+
 **Зачем.** Основной цикл реализации и независимая приёмка.
 
 **Что.** Одна карточка за implement, существующий gate, verifier, один rework,

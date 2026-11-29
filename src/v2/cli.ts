@@ -33,7 +33,7 @@ import {
 import { generatePlan, planToSteps, validatePlan } from "./planner.ts";
 import { getPipeline } from "./pipelines.ts";
 import { resolveStackAgents, STACK_ROLES } from "./roles.ts";
-import { runStack, type StackProgress } from "./stack.ts";
+import { assertStackDocumentsUnchanged, runStack, type StackProgress } from "./stack.ts";
 import { runCodingTeam, teamExitCode, TeamError } from "./team.ts";
 import {
   isWakeDisabled,
@@ -680,6 +680,37 @@ function printStackProgress(event: StackProgress): void {
       );
       break;
     }
+    case "baseline-start":
+      log("[stack] baseline — running checks before implementation ...");
+      break;
+    case "baseline-end":
+      log(`[stack] baseline — checks ${event.gate.status} (${formatDuration(event.gate.durationMs)})`);
+      break;
+    case "implement-start":
+      log(`[stack] ${event.step.id} — attempt ${event.attempt} ...`);
+      break;
+    case "implement-end":
+    case "close-end":
+    case "verify-end": {
+      const { result } = event;
+      const status = result.status === "succeeded" ? "ok" : `failed: ${result.error}`;
+      log(
+        `[stack] ${result.stepId} — ${status} (${formatDuration(result.durationMs)}, ${formatCost(result.cost, result.costEstimated, isCostKnown(result))})`,
+      );
+      break;
+    }
+    case "verify-start":
+      log(`[stack] ${event.step.id} — attempt ${event.attempt} ...`);
+      break;
+    case "close-start":
+      log(`[stack] close — attempt ${event.attempt} ...`);
+      break;
+    case "gate-start":
+      log(`[stack] ${event.step.id} — checks (attempt ${event.attempt}) ...`);
+      break;
+    case "gate-end":
+      log(`[stack] ${event.step.id} — checks ${event.gate.status} (${formatDuration(event.gate.durationMs)})`);
+      break;
     case "phase-change":
       log(`[stack] phase: ${event.phase}`);
       break;
@@ -739,15 +770,31 @@ function printHumanResult(result: { runDir: string; state: RunState }): void {
     if (state.stack.phase !== "discover" && state.stack.phase !== "awaiting_spec") {
       log(`spec:     ${path.join(state.workDir, state.stack.spec.path)} (${state.stack.spec.hash.slice(0, 12)})`);
     }
-    if (state.stack.phase === "plan_review" || state.stack.phase === "implementing") {
+    if (
+      state.stack.phase === "plan_review" ||
+      state.stack.phase === "implementing" ||
+      state.stack.phase === "verifying" ||
+      state.stack.phase === "closing"
+    ) {
       log(`plan:     ${path.join(state.workDir, state.stack.plan.path)} (${state.stack.plan.hash.slice(0, 12)})`);
     }
     if (
       state.stack.phase === "planning" ||
       state.stack.phase === "plan_review" ||
-      state.stack.phase === "implementing"
+      state.stack.phase === "implementing" ||
+      state.stack.phase === "verifying" ||
+      state.stack.phase === "closing"
     ) {
       log(`rework:   ${state.stack.planRework}/1`);
+    }
+    if (
+      (state.stack.phase === "implementing" ||
+        state.stack.phase === "verifying" ||
+        state.stack.phase === "closing") &&
+      state.stack.currentCard !== undefined
+    ) {
+      log(`card:     ${state.stack.currentCard + 1}/${state.plan?.length ?? "?"}`);
+      log(`card rework: ${state.stack.cardRework ?? 0}/1`);
     }
     if (state.stack.phase === "awaiting_spec" && state.stack.questions.length > 0) {
       log(`questions: ${state.stack.questions.length}`);
@@ -1706,6 +1753,8 @@ async function main(): Promise<void> {
           model,
           timeoutMs: timeoutSeconds * 1000,
           maxCost,
+          checks,
+          baseline,
           executor,
           resume: state,
           approveSpec: options.approveSpec,
@@ -1735,6 +1784,16 @@ async function main(): Promise<void> {
           signal: controller.signal,
           onProgress: printProgress,
         });
+
+  if (pipelineName === "stack" && result.state.status === "succeeded") {
+    try {
+      assertStackDocumentsUnchanged(result.state);
+    } catch (error) {
+      result.state.status = "failed";
+      result.state.error = `stack documents changed before apply: ${error instanceof Error ? error.message : String(error)}`;
+      persistRunState(result.runDir, result.state);
+    }
+  }
 
   if (result.state.status === "succeeded" && worktreeUsed) {
     log("");

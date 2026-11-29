@@ -216,7 +216,7 @@ function stepFileName(index: number, id: string): string {
   return `step-${String(index).padStart(2, "0")}-${id}.md`;
 }
 
-function formatGateFeedback(gate: GateResult): string {  return gate.checks
+export function formatGateFeedback(gate: GateResult): string {  return gate.checks
     .filter((check) => check.status !== "passed")
     .map((check) =>
       [
@@ -347,24 +347,51 @@ export function writeRunSummary(runDir: string, state: RunState): void {
       ? `- Conflict resolution: **${state.apply.resolution.status}** (${formatDuration(state.apply.resolution.durationMs)}, ${formatExecutionCost(state.apply.resolution)})`
       : undefined,
     state.stack ? `- Stack phase: \`${state.stack.phase}\`` : undefined,
-    state.stack?.phase === "awaiting_spec" || state.stack?.phase === "planning"
+    state.stack && state.stack.phase !== "discover"
       ? `- SPEC hash: \`${state.stack.spec.hash}\``
       : undefined,
-    state.stack?.phase === "planning" ||
-    state.stack?.phase === "plan_review" ||
-    state.stack?.phase === "implementing"
+    state.stack &&
+    state.stack.phase !== "discover" &&
+    state.stack.phase !== "awaiting_spec"
       ? `- SPEC approved: ${state.stack.approval.approvedAt}`
       : undefined,
-    state.stack?.phase === "plan_review" || state.stack?.phase === "implementing"
+    state.stack &&
+    (state.stack.phase === "plan_review" ||
+      state.stack.phase === "implementing" ||
+      state.stack.phase === "verifying" ||
+      state.stack.phase === "closing")
       ? `- PLAN hash: \`${state.stack.plan.hash}\``
       : undefined,
-    state.stack?.phase === "planning" ||
-    state.stack?.phase === "plan_review" ||
-    state.stack?.phase === "implementing"
+    state.stack &&
+    (state.stack.phase === "planning" ||
+      state.stack.phase === "plan_review" ||
+      state.stack.phase === "implementing" ||
+      state.stack.phase === "verifying" ||
+      state.stack.phase === "closing")
       ? `- Plan rework: ${state.stack.planRework}/1`
       : undefined,
-    state.stack?.phase === "implementing"
+    state.stack &&
+    (state.stack.phase === "implementing" ||
+      state.stack.phase === "verifying" ||
+      state.stack.phase === "closing")
       ? `- PLAN accepted: ${state.stack.acceptedAt}`
+      : undefined,
+    state.stack &&
+    (state.stack.phase === "implementing" ||
+      state.stack.phase === "verifying" ||
+      state.stack.phase === "closing") &&
+    state.stack.currentCard !== undefined
+      ? `- Current card: ${state.stack.currentCard + 1}/${state.plan?.length ?? "?"}`
+      : undefined,
+    state.stack &&
+    (state.stack.phase === "implementing" ||
+      state.stack.phase === "verifying" ||
+      state.stack.phase === "closing") &&
+    state.stack.cardRework !== undefined
+      ? `- Card rework: ${state.stack.cardRework}/1`
+      : undefined,
+    state.stack?.phase === "closing" && state.stack.closedAt
+      ? `- Closed at: ${state.stack.closedAt}`
       : undefined,
     state.error ? `- Error: ${state.error}` : undefined,
     "",
