@@ -79,6 +79,35 @@ void describe("loadConfig", () => {
     assert.throws(() => loadConfig(dir), /"model"/);
   });
 
+  void it("reads and validates opt-in pipeline agents", () => {
+    const dir = tempDir();
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ pipelineAgents: { review: "reviewer", implement: "implementer" } }),
+    );
+    assert.deepEqual(loadConfig(dir).pipelineAgents, {
+      review: "reviewer",
+      implement: "implementer",
+    });
+
+    for (const value of ["reviewer", ["review"], 3]) {
+      fs.writeFileSync(path.join(dir, "deus.json"), JSON.stringify({ pipelineAgents: value }));
+      assert.throws(() => loadConfig(dir), /pipelineAgents" must be an object/);
+    }
+
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ pipelineAgents: { "  ": "reviewer" } }),
+    );
+    assert.throws(() => loadConfig(dir), /non-empty step ids/);
+
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ pipelineAgents: { review: " " } }),
+    );
+    assert.throws(() => loadConfig(dir), /pipelineAgents\.review/);
+  });
+
   void it("reads and validates swarm limits", () => {
     const dir = tempDir();
     fs.writeFileSync(

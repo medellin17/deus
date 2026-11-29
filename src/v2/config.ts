@@ -19,6 +19,8 @@ export interface DeusConfig {
   modelProfile?: ModelProfile;
   /** Per-step model overrides for static pipelines, keyed by step id. */
   stepModels?: Record<string, string>;
+  /** Opt-in agent binding for static pipeline steps, keyed by step id. */
+  pipelineAgents?: Record<string, string>;
   /** Bounded swarm limits; CLI flags take precedence. */
   swarm?: SwarmSettings;
   timeoutSeconds?: number;
@@ -102,6 +104,25 @@ function parseStepModels(file: string, value: unknown): Record<string, string> |
       throw new Error(`${file}: "stepModels.${stepId}" has an invalid model reference`);
     }
     entries.push([stepId, model]);
+  }
+  return Object.fromEntries(entries);
+}
+
+function parsePipelineAgents(
+  file: string,
+  value: unknown,
+): Record<string, string> | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) {
+    throw new Error(`${file}: "pipelineAgents" must be an object of step id → agent id`);
+  }
+
+  const entries: Array<[string, string]> = [];
+  for (const [stepId, raw] of Object.entries(value)) {
+    if (stepId.trim().length === 0) {
+      throw new Error(`${file}: "pipelineAgents" keys must be non-empty step ids`);
+    }
+    entries.push([stepId, requiredString(file, `pipelineAgents.${stepId}`, raw)]);
   }
   return Object.fromEntries(entries);
 }
@@ -198,6 +219,7 @@ export function loadConfig(projectDir: string): DeusConfig {
     model,
     modelProfile: parseModelProfile(CONFIG_FILE, raw.modelProfile),
     stepModels: parseStepModels(CONFIG_FILE, raw.stepModels),
+    pipelineAgents: parsePipelineAgents(CONFIG_FILE, raw.pipelineAgents),
     swarm: parseSwarm(CONFIG_FILE, raw.swarm),
     timeoutSeconds: optionalPositiveNumber(CONFIG_FILE, "timeoutSeconds", raw.timeoutSeconds),
     maxCost: optionalNumber(CONFIG_FILE, "maxCost", raw.maxCost),

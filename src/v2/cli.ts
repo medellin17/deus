@@ -32,7 +32,12 @@ import {
   type PipelineProgress,
 } from "./pipeline.ts";
 import { generatePlan, planToSteps, validatePlan } from "./planner.ts";
-import { getPipeline } from "./pipelines.ts";
+import {
+  applyPipelineAgents,
+  assertPipelineAgentsAvailable,
+  getPipeline,
+  validatePipelineAgents,
+} from "./pipelines.ts";
 import { resolveStackAgents, STACK_ROLES } from "./roles.ts";
 import { assertStackDocumentsUnchanged, runStack, type StackProgress } from "./stack.ts";
 import { runSwarm, swarmExitCode, SwarmError, type SwarmLimits } from "./swarm.ts";
@@ -1912,6 +1917,19 @@ async function main(): Promise<void> {
     validateStepModels(config.stepModels, staticSteps, pipelineName);
   }
 
+  if (config.pipelineAgents !== undefined) {
+    if (staticSteps === undefined) {
+      throw new Error(`pipelineAgents is not supported for pipeline "${pipelineName}"`);
+    }
+    if (pipelineName === "direct") {
+      throw new CliInputError('pipelineAgents is not supported for pipeline "direct"; use --agent');
+    }
+    validatePipelineAgents(config.pipelineAgents, staticSteps, pipelineName);
+    // Bind roles before the model resolver sees the steps, so a mapped agent
+    // brings its own frontmatter/profile model instead of the original one.
+    staticSteps = applyPipelineAgents(staticSteps, config.pipelineAgents);
+  }
+
   if (staticSteps !== undefined) {
     const profiled = applyModelProfile(staticSteps, modelProfile);
     preflightCostCap(
@@ -1953,6 +1971,16 @@ async function main(): Promise<void> {
   // Service discovery/ensure is bounded and happens before the project lock,
   // so a silent local service cannot leave a live runner holding that lock.
   const client = await createOpenCodeClient(controller.signal);
+
+  // Opt-in step bindings are checked against the live agent list before the
+  // lock, the worktree and the first session, so a typo costs nothing.
+  if (config.pipelineAgents !== undefined) {
+    const liveAgents = await loadAgents(client, projectDir, { signal: controller.signal });
+    assertPipelineAgentsAvailable(
+      config.pipelineAgents,
+      liveAgents.map((agent) => agent.name),
+    );
+  }
 
   // A pipeline writes the same project worktree, `.deus/worktrees` and git
   // index as a team run, so it takes the same project lock. An exception here

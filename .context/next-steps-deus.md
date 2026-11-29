@@ -1,7 +1,7 @@
 # deus: что дальше (состояние на 2026-11-29)
 
 > Точка входа для продолжения работы. Baseline commit: `320dd9c` (C0–C7 запушены);
-> Runtime P1/P1b — `6e71206`. Текущие тесты: 648, `typecheck` 0, `v2:smoke` ok,
+> Runtime P1/P1b — `6e71206`. Текущие тесты: 663, `typecheck` 0, `v2:smoke` ok,
 > live same-id probe OpenCode 2.4.2 — один durable admission.
 
 ## Где мы сейчас
@@ -26,6 +26,7 @@
 | Orchestration C7 | done, `320dd9c`; schema v5 task model, agent/policy routing |
 | Orchestration C8 | done, не закоммичена; team resume, team.json, безопасный retry |
 | Orchestration C9 | done, не закоммичена; bounded read-only swarm, fingerprint, partial report |
+| Orchestration C10 | done, не закоммичена; opt-in pipelineAgents, live agent check, docs delta |
 
 Аудит: `.context/deep-audit-report.md` (4 направления, TOP-3 угрозы).
 Планы P1: `.context/plan-06…09-*.md`. Дорожная карта:
@@ -83,8 +84,12 @@ C8 (team resume и безопасный retry) завершён: `--team-run --r
 C9 (bounded read-only swarm) завершён: `--swarm` с allowlist, `continue/handoff/final`,
 лимитами, loop detection, partial/final `swarm.json`/`swarm.md` и git fingerprint;
 board/worktree/git не трогаются. 648 тестов, typecheck 0; controlled smoke на Hy4 Free —
-1 узел, `final`, exit 0, дерево unchanged. Следующий шаг — C10 (совместимость
-пайплайнов и документация). `workspace/budget/reports_to` остаются follow-up.
+1 узел, `final`, exit 0, дерево unchanged.
+C10 (совместимость пайплайнов) завершён: opt-in `deus.json.pipelineAgents`, валидация
+step id и live `agent.list`, mapping до model resolver; built-ins не переключены.
+663 теста, typecheck 0; живой build-прогон на Hy4 Free — `review` выполнил `reviewer`,
+live-отказ на `ghost` — до worktree и сессии. Следующий шаг — C11 (полная верификация
+и controlled stack/team/swarm smoke). `workspace/budget/reports_to` остаются follow-up.
 
 ## Отложенные follow-up
 

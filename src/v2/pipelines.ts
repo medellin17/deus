@@ -233,3 +233,55 @@ export function getPipeline(name: string): PipelineStepDef[] {
   }
   return pipeline;
 }
+
+/**
+ * Opt-in role binding (`deus.json.pipelineAgents`) keeps step ids, prompts and
+ * checkpoint shape intact and only changes the agent that runs the step.
+ */
+export function applyPipelineAgents(
+  steps: PipelineStepDef[],
+  mapping: Record<string, string> | undefined,
+): PipelineStepDef[] {
+  if (mapping === undefined) return steps;
+  return steps.map((step) => {
+    const agent = mapping[step.id];
+    return agent === undefined ? { ...step } : { ...step, agent };
+  });
+}
+
+/** Dynamic plans have no stable step ids before their first session. */
+export function validatePipelineAgents(
+  mapping: Record<string, string> | undefined,
+  steps: PipelineStepDef[],
+  pipeline: string,
+): void {
+  if (mapping === undefined) return;
+  if (pipeline === "auto" || pipeline === "plan") {
+    throw new Error(`pipelineAgents is not supported for pipeline "${pipeline}"`);
+  }
+
+  const ids = new Set(steps.map((step) => step.id));
+  for (const id of Object.keys(mapping)) {
+    if (!ids.has(id)) {
+      throw new Error(
+        `pipelineAgents refers to unknown step "${id}" for pipeline "${pipeline}"`,
+      );
+    }
+  }
+}
+
+/** A mapped agent is checked against the live agent list before the first session. */
+export function assertPipelineAgentsAvailable(
+  mapping: Record<string, string> | undefined,
+  available: Iterable<string>,
+): void {
+  if (mapping === undefined) return;
+  const known = new Set(available);
+  const sorted = [...known].sort().join(", ") || "none";
+  for (const agent of new Set(Object.values(mapping))) {
+    if (known.has(agent)) continue;
+    throw new Error(
+      `pipelineAgents uses unknown agent "${agent}"; available agents: ${sorted}`,
+    );
+  }
+}

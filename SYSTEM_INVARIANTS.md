@@ -280,3 +280,25 @@
 - **Rule:** Swarm takes the project lock, records its session ids in `run.json`, and rewrites `swarm.json`/`swarm.md` after every node; there is no `--resume`.
   **Why:** Partial evidence must survive abort, and serializing with team/pipeline keeps the fingerprint meaningful.
   **Check:** `swarm.test.ts` artifacts and session trace; `RunKind` includes `swarm` and typechecks.
+
+## Orchestration C10 — opt-in pipeline agents
+
+- **Rule:** `deus.json.pipelineAgents` only re-binds an existing step id of a static pipeline; step ids, prompts, permissions, checkpoint fields and artifacts do not change.
+  **Why:** The field exists to reuse `reviewer`/`verifier` without forking pipelines or rewriting history formats.
+  **Check:** `pipeline-agents.test.ts` mapping keeps task/permissions/gate; `PIPELINES` and the input array stay untouched.
+
+- **Rule:** Unknown step ids, and any mapping for `auto`, `--from-plan`, `stack` or `direct`, fail before the first session; `direct` points at `--agent`.
+  **Why:** A silently ignored mapping looks applied and produces a run with the wrong agent; dynamic pipelines have no stable ids yet.
+  **Check:** `pipeline-agents.test.ts` validation tests and `cli-pipeline.test.ts` preflight tests.
+
+- **Rule:** The mapping is applied after `getPipeline` and before `applyModelProfile`/`resolveStepModel`, so the step uses the mapped agent's role profile and frontmatter model.
+  **Why:** Binding the agent later would keep the old step model and make the mapping cosmetic.
+  **Check:** `pipeline-agents.test.ts` asserts `review → reviewer` resolves `PROFILE_MODELS.default.reviewer`.
+
+- **Rule:** Every mapped agent id is checked against the live `agent.list` before the project lock, worktree and first session.
+  **Why:** A typo must cost nothing, and the live server list is the only authority on which agents can be addressed.
+  **Check:** `assertPipelineAgentsAvailable` unit tests; live smoke with `ghost` fails with `pipelineAgents uses unknown agent` and creates no worktree or branch.
+
+- **Rule:** Built-in `build/fix/audit` keep their agents and advisory review steps unless `pipelineAgents` says otherwise; structured verdicts stay a stack-only contract.
+  **Why:** Switching review steps to strict verdicts without transition rules would break backward compatibility.
+  **Check:** Absent field leaves `getPipeline` output unchanged; existing pipeline/stack/team suites stay green.

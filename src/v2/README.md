@@ -40,6 +40,10 @@ npm run v2 -- --cwd /path/to/project --pipeline build "Добавь multiply(a, 
   "stepModels": {
     "implement": "opencode-go/deepseek-v4.1-flash#high"
   },
+  "pipelineAgents": {
+    "review": "reviewer",
+    "implement": "implementer"
+  },
   "swarm": {
     "maxHandoffs": 3,
     "maxIterations": 8,
@@ -78,6 +82,22 @@ npm run v2 -- --cwd /path/to/project --pipeline build "Добавь multiply(a, 
 
 Неизвестный step id и невалидная model reference отклоняются до первой сессии.
 Фактическая модель каждого шага пишется в `run.json`, step artifact и `run.md`.
+
+`pipelineAgents` — opt-in привязка шага к живому агенту: `{ stepId: agentId }`.
+Step id, промпт, permissions, checkpoint и артефакты не меняются, меняется только
+исполнитель. Привязка применяется после выбора пайплайна и до model resolver, поэтому
+шаг берёт роль и frontmatter-модель нового агента. Ограничения:
+
+- только шаги выбранного статического пайплайна; неизвестный step id — ошибка до
+  первой сессии, а не молчаливое игнорирование;
+- для `auto`, `--from-plan` и `stack` mapping отклоняется: у первых нет стабильных
+  id до первой сессии, у stack роли задаются отдельно;
+- для `direct` используйте `--agent`, mapping там отклоняется;
+- mapped agent проверяется по live `agent.list` до project lock, worktree и первой
+  сессии; неизвестный id — ошибка со списком доступных агентов;
+- built-ins сами на `reviewer`/`verifier` не переключаются: без поля конфига
+  поведение `build/fix/audit` прежнее, а review-шаги остаются advisory (исход
+  прогона по-прежнему решает gate, а не текст ревью).
 
 В команде карта применяется к задаче: `--model` → `board_tasks.model`
 (`--board-model` при `add`) → модель агента из live `agent.list` → модель прогона.
@@ -489,8 +509,8 @@ git -C <project> diff <baseCommit>..deus/<runId>
 `verifier`. Они переиспользуют модель `gemini-skills`, но адаптированы для deus:
 runner сохраняет SPEC/PLAN, а reviewer/verifier получают read-only overlay.
 Глобальные agent definitions тоже допустимы — локальные копии не обязательны.
-Сам stack runner появится в следующих карточках; старые пайплайны пока не меняют
-агентов.
+Stack runner использует эти роли; старые `build/fix/audit` остаются на своих агентах,
+пока шаг не перепривязан через `deus.json.pipelineAgents`.
 
 ## Доска задач
 

@@ -41,6 +41,15 @@ assignee с живым `agent.list` до первой сессии, примен
 к воркерам и проверяет все эффективные модели при `--max-cost`. Держатель claim,
 записанный доской в `assignee`, ролью не считается.
 
+Старые статические пайплайны (`build/fix/audit`) сохраняют свои шаги и агентов по
+умолчанию. Opt-in `deus.json.pipelineAgents` (`{ stepId: agentId }`) перепривязывает
+исполнителя шага после `getPipeline` и до model resolver: step id, промпт, permissions
+и checkpoint не меняются, а профильная/фронтматтер-модель берётся у нового агента.
+Unknown step id и mapping для `auto`/`--from-plan`/`stack` отклоняются до первой
+сессии; mapped agent сверяется с живым `agent.list` до project lock и worktree.
+Structured verdict по-прежнему принадлежит stack, поэтому review-шаги старых
+пайплайнов остаются advisory, пока роль не включена явно.
+
 `--team-run --resume <runId>` переиспользует run id и `.deus/runs/<runId>/team.json`,
 переводит потерянные runner-owned `running` задачи этого прогона в `blocked`, не
 повторяет accept/merge для `done` и печатает resume-команду. Retry после `blocked`

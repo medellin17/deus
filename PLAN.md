@@ -595,6 +595,12 @@ exit 0, дерево unchanged. Evidence: `.context/code-verification-report.md`
 
 ### C10. Совместимость текущих пайплайнов и документация
 
+**Статус:** done, 2026-11-29. `deus.json.pipelineAgents` с валидацией step id и live
+`agent.list`; mapping применяется после `getPipeline` и до model resolver; built-ins
+не переключены. 663 теста, typecheck 0; живой build-прогон на Hy4 Free: `review`
+выполнил `reviewer`, `plan`/`implement` остались прежними; live-отказ на `ghost` — до
+worktree, ветки и сессии. Evidence: `.context/code-verification-report.md`.
+
 **Зачем.** Роли должны быть доступны старым `build/fix/audit`, но без неожиданной
 смены поведения.
 
