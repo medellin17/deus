@@ -268,6 +268,58 @@ void describe("applyRun", () => {
     assert.equal(git(repo, "status", "--porcelain"), "");
   });
 
+  void it("refuses a capped resolver before the session when checkpoint cost is unknown", async () => {
+    const repo = makeRepo();
+    const prepared = prepare(repo);
+    fs.writeFileSync(path.join(prepared.workDir, "file.txt"), "branch\n", "utf-8");
+    moveHeadWithConflict(repo);
+    const executor = new FakeExecutor((input) => execution(input, "resolved"));
+    const state = { ...stateFor(repo, prepared), costKnown: false };
+
+    const result = await applyRun({
+      projectDir: repo,
+      workDir: prepared.workDir,
+      state,
+      merge: true,
+      resolve: { executor, timeoutMs: 1000, checks: [], maxCost: 0.1 },
+    });
+    assert.equal(result.status, "branch");
+    assert.match(result.reason ?? "", /checkpoint cost is unknown/);
+    assert.equal(executor.calls, 0);
+    assert.equal(fs.readFileSync(path.join(repo, "file.txt"), "utf-8"), "main\n");
+    assert.equal(git(repo, "status", "--porcelain"), "");
+  });
+
+  void it("fails a capped resolver whose own cost is unknown", async () => {
+    const repo = makeRepo();
+    const prepared = prepare(repo);
+    fs.writeFileSync(path.join(prepared.workDir, "file.txt"), "branch\n", "utf-8");
+    moveHeadWithConflict(repo);
+    const executor = new FakeExecutor((input) => ({
+      ...execution(input, "resolved"),
+      cost: undefined,
+      costKnown: false,
+    }));
+
+    const result = await applyRun({
+      projectDir: repo,
+      workDir: prepared.workDir,
+      state: stateFor(repo, prepared),
+      merge: true,
+      resolve: {
+        executor,
+        timeoutMs: 1000,
+        checks: [{ name: "content", command: "grep -q merged file.txt" }],
+        maxCost: 0.1,
+      },
+    });
+    assert.equal(result.status, "branch");
+    assert.match(result.reason ?? "", /cost is unknown/);
+    assert.equal(executor.calls, 1);
+    assert.equal(fs.readFileSync(path.join(repo, "file.txt"), "utf-8"), "main\n");
+    assert.equal(git(repo, "status", "--porcelain"), "");
+  });
+
   void it("aborts conflict merge when the run is interrupted", async () => {
     const repo = makeRepo();
     const prepared = prepare(repo);

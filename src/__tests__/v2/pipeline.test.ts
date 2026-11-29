@@ -6,6 +6,7 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 
 import {
+  isRunCostKnown,
   loadRunState,
   runDirFor,
   runPipeline,
@@ -184,6 +185,81 @@ void describe("runPipeline", () => {
     assert.deepEqual(executor.calls, ["one"]);
   });
 
+  void it("rejects an unknown capped model before the executor", async () => {
+    const executor = new FakeExecutor((input) => ok(input, "done"));
+    await assert.rejects(
+      runPipeline(baseOptions([{ id: "one", agent: "a", task: "First" }], executor, {
+        model: "unknown/model",
+        maxCost: 0.1,
+      })),
+      /cost is unknown for model unknown\/model/,
+    );
+    assert.deepEqual(executor.calls, []);
+  });
+
+  void it("starts no pipeline work for maxCost 0 even with a free model", async () => {
+    const executor = new FakeExecutor((input) => ok(input, "done"));
+    await assert.rejects(
+      runPipeline(baseOptions([{ id: "one", agent: "a", task: "First" }], executor, {
+        model: "opencode-go/hungerg-free",
+        maxCost: 0,
+      })),
+      /--max-cost 0 starts no work/,
+    );
+    assert.deepEqual(executor.calls, []);
+  });
+
+  void it("allows exact cap equality for the current task but not the next one", async () => {
+    const one = new FakeExecutor((input) => ok(input, "done", 0.5));
+    const single = await runPipeline(
+      baseOptions([{ id: "one", agent: "a", task: "First" }], one, { maxCost: 0.5 }),
+    );
+    assert.equal(single.state.status, "succeeded");
+
+    const two = new FakeExecutor((input) => ok(input, "done", 0.5));
+    const result = await runPipeline(
+      baseOptions(
+        [
+          { id: "one", agent: "a", task: "First" },
+          { id: "two", agent: "b", task: "Second" },
+        ],
+        two,
+        { maxCost: 0.5 },
+      ),
+    );
+    assert.equal(result.state.status, "failed");
+    assert.deepEqual(two.calls, ["one"]);
+    assert.match(result.state.error ?? "", /cost cap reached before step two/);
+  });
+
+  void it("fails an unknown current cost before gate and prints cost=unknown", async () => {
+    const dir = tempDir();
+    const executor = new FakeExecutor((input) => ({
+      ...ok(input, "done"),
+      cost: undefined,
+      costKnown: false,
+    }));
+    const result = await runPipeline({
+      ...baseOptions([{ id: "one", agent: "a", task: "First", gate: true }], executor, {
+        projectDir: dir,
+        workDir: dir,
+        maxCost: 0.1,
+      }),
+      baseline: false,
+      checks: [{ name: "marker", command: "touch gate-ran" }],
+    });
+    assert.equal(result.state.status, "failed");
+    assert.match(result.state.error ?? "", /cost is unknown/);
+    assert.equal(fs.existsSync(path.join(dir, "gate-ran")), false);
+    const runMd = fs.readFileSync(path.join(dir, ".deus", "runs", "run-test", "run.md"), "utf-8");
+    const stepMd = fs.readFileSync(
+      path.join(dir, ".deus", "runs", "run-test", "step-00-one.md"),
+      "utf-8",
+    );
+    assert.match(runMd, /Cost: unknown/);
+    assert.match(stepMd, /Cost: unknown/);
+  });
+
   void it("keeps the cost of a failed attempt across resume", async () => {
     const steps: PipelineStepDef[] = [{ id: "one", agent: "a", task: "First" }];
     const firstOptions = baseOptions(
@@ -203,6 +279,66 @@ void describe("runPipeline", () => {
 
     assert.equal(second.state.status, "succeeded");
     assert.ok(Math.abs((second.state.cost ?? 0) - 0.251) < 1e-9);
+  });
+
+  void it("refuses a legacy unknown checkpoint with a cap before a new session", async () => {
+    const steps: PipelineStepDef[] = [{ id: "one", agent: "a", task: "First" }];
+    const first = await runPipeline(
+      baseOptions(steps, new FakeExecutor((input) => failed(input, "boom"))),
+    );
+    assert.equal(first.state.status, "failed");
+    const file = path.join(first.runDir, "run.json");
+    const legacy = JSON.parse(fs.readFileSync(file, "utf-8")) as RunState;
+    delete legacy.costKnown;
+    delete legacy.steps[0].costKnown;
+    delete legacy.steps[0].priorCostKnown;
+    fs.writeFileSync(file, JSON.stringify(legacy), "utf-8");
+
+    const executor = new FakeExecutor((input) => ok(input, "done"));
+    const result = await runPipeline({
+      ...baseOptions(steps, executor),
+      projectDir: first.state.projectDir,
+      workDir: first.state.workDir,
+      runId: first.state.runId,
+      resume: loadRunState(first.state.projectDir, first.state.runId),
+      maxCost: 0.1,
+    });
+    assert.equal(result.state.status, "failed");
+    assert.match(result.state.error ?? "", /checkpoint cost is unknown/);
+    assert.deepEqual(executor.calls, []);
+  });
+
+  void it("persists an unknown failed attempt before a known retry and keeps aggregate unknown", async () => {
+    const dir = tempDir();
+    const steps: PipelineStepDef[] = [{ id: "one", agent: "a", task: "First", gate: true }];
+    const executor = new FakeExecutor((input, call) => {
+      if (call === 1) {
+        return { ...ok(input, "first"), cost: undefined, costKnown: false };
+      }
+      const checkpoint = JSON.parse(
+        fs.readFileSync(path.join(dir, ".deus", "runs", "run-test", "run.json"), "utf-8"),
+      ) as RunState;
+      assert.equal(checkpoint.steps[0].attempt, 1);
+      assert.equal(checkpoint.steps[0].costKnown, false);
+      assert.equal(checkpoint.costKnown, false);
+      fs.writeFileSync(path.join(dir, "ok"), "1", "utf-8");
+      return { ...ok(input, "second", 0.2), costKnown: true };
+    });
+
+    const result = await runPipeline({
+      ...baseOptions(steps, executor, { projectDir: dir, workDir: dir }),
+      checks: [{ name: "check", command: "test -f ok" }],
+      baseline: false,
+    });
+    assert.equal(result.state.status, "succeeded");
+    assert.equal(result.state.steps[0].attempt, 2);
+    assert.equal(result.state.steps[0].costKnown, true);
+    assert.equal(result.state.steps[0].priorCostKnown, false);
+    assert.equal(result.state.costKnown, false);
+    assert.ok(Math.abs((result.state.cost ?? 0) - 0.2) < 1e-9);
+    assert.ok(
+      fs.existsSync(path.join(dir, ".deus", "runs", "run-test", "step-00-one-attempt-1.md")),
+    );
   });
 
   void it("does not double count the carried cost against maxCost", async () => {
@@ -232,7 +368,7 @@ void describe("runPipeline", () => {
       resume: loadRunState(dir, "run-test"),
     });
 
-    assert.equal(second.state.status, "succeeded");
+    assert.equal(second.state.status, "succeeded", second.state.error ?? "");
     assert.ok(Math.abs((second.state.cost ?? 0) - 0.7) < 1e-9);
   });
 
@@ -688,6 +824,56 @@ void describe("runPipeline", () => {
 
     assert.equal(second.state.status, "succeeded");
     assert.deepEqual(secondExecutor.calls, ["one", "two"]);
+  });
+});
+
+void describe("run cost knowledge", () => {
+  const now = new Date().toISOString();
+  const step: StepExecution = {
+    stepId: "one",
+    agent: "a",
+    sessionID: "ses-old",
+    status: "failed",
+    text: "",
+    transcript: "",
+    cost: 0,
+    startedAt: now,
+    endedAt: now,
+    durationMs: 1,
+    permissionDecisions: [],
+  };
+  const base: RunState = {
+    version: 1,
+    runId: "run-test",
+    projectDir: "/tmp",
+    workDir: "/tmp",
+    worktree: false,
+    pipeline: "test",
+    task: "task",
+    model: "m",
+    status: "failed",
+    steps: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  void it("applies the legacy matrix to aggregate checkpoints", () => {
+    assert.equal(isRunCostKnown(base), true);
+    assert.equal(isRunCostKnown({ ...base, steps: [step] }), false);
+    assert.equal(isRunCostKnown({ ...base, steps: [{ ...step, costKnown: true }] }), true);
+    assert.equal(isRunCostKnown({ ...base, steps: [{ ...step, cost: 0.1 }] }), true);
+    assert.equal(
+      isRunCostKnown({
+        ...base,
+        steps: [{ ...step, attempt: 2, cost: 0.1, priorCost: 0.5 }],
+      }),
+      false,
+    );
+    assert.equal(isRunCostKnown({ ...base, planner: step }), false);
+    assert.equal(
+      isRunCostKnown({ ...base, apply: { status: "skipped", resolution: step } }),
+      false,
+    );
   });
 });
 

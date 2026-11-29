@@ -323,3 +323,172 @@ describe("per-agent model", () => {
     );
   });
 });
+
+describe("HTTP deadlines", () => {
+  const input = {
+    step: { id: "s1", agent: "build", task: "do it" },
+    prompt: "do it",
+    runId: "run-http",
+    index: 0,
+    workDir: "/tmp",
+    timeoutMs: 1_000,
+  };
+
+  void it("bounds a silent session.create call", async () => {
+    const client = {
+      session: { create: () => new Promise<never>(() => undefined) },
+    } as unknown as OpenCodeClient;
+    const executor = new SessionExecutor(client, {
+      model: "test/model",
+      httpTimeoutMs: 20,
+      cleanupTimeoutMs: 20,
+    });
+
+    const started = Date.now();
+    const result = await executor.run(input);
+    assert.ok(Date.now() - started < 300);
+    assert.equal(result.status, "failed");
+    assert.match(result.error ?? "", /session\.create timed out/);
+    assert.equal(result.sessionID, "");
+  });
+
+  void it("marks a timed-out prompt as delivery unknown and bounds cleanup", async () => {
+    const client = {
+      session: {
+        create: async () => ({ id: "ses-http" }),
+        prompt: () => new Promise<never>(() => undefined),
+        get: () => new Promise<never>(() => undefined),
+        interrupt: () => new Promise<never>(() => undefined),
+        remove: () => new Promise<never>(() => undefined),
+      },
+    } as unknown as OpenCodeClient;
+    const executor = new SessionExecutor(client, {
+      model: "test/model",
+      keepSessions: false,
+      httpTimeoutMs: 20,
+      cleanupTimeoutMs: 30,
+    });
+
+    const started = Date.now();
+    const result = await executor.run(input);
+    assert.ok(Date.now() - started < 300);
+    assert.equal(result.status, "failed");
+    assert.equal(result.deliveryUnknown, true);
+    assert.match(result.error ?? "", /session\.prompt timed out/);
+  });
+
+  void it("uses one cleanup budget instead of one timeout per cleanup call", async () => {
+    const calls = { get: 0, interrupt: 0, remove: 0 };
+    const client = {
+      session: {
+        create: async () => ({ id: "ses-cleanup" }),
+        prompt: async () => {
+          throw new Error("boom");
+        },
+        get: async () => {
+          calls.get++;
+          return new Promise<never>(() => undefined);
+        },
+        interrupt: async () => {
+          calls.interrupt++;
+          return new Promise<never>(() => undefined);
+        },
+        remove: async () => {
+          calls.remove++;
+          return new Promise<never>(() => undefined);
+        },
+      },
+    } as unknown as OpenCodeClient;
+    const executor = new SessionExecutor(client, {
+      model: "test/model",
+      keepSessions: false,
+      httpTimeoutMs: 1_000,
+      cleanupTimeoutMs: 40,
+    });
+
+    const started = Date.now();
+    const result = await executor.run(input);
+    assert.ok(Date.now() - started < 150);
+    assert.match(result.error ?? "", /boom/);
+    assert.equal(calls.get, 1);
+    assert.ok(calls.interrupt <= 1);
+    assert.equal(calls.remove, 0);
+  });
+
+  void it("includes the initial session read in the step deadline", async () => {
+    const client = {
+      session: {
+        create: async () => ({ id: "ses-poll" }),
+        prompt: async () => undefined,
+        get: () => new Promise<never>(() => undefined),
+        interrupt: async () => ({ interrupted: true }),
+      },
+    } as unknown as OpenCodeClient;
+    const executor = new SessionExecutor(client, {
+      model: "test/model",
+      httpTimeoutMs: 1_000,
+      cleanupTimeoutMs: 20,
+    });
+
+    const started = Date.now();
+    const result = await executor.run({ ...input, timeoutMs: 40 });
+    assert.ok(Date.now() - started < 250);
+    assert.match(result.error ?? "", /session\.get\(initial\) timed out/);
+  });
+});
+
+describe("session cost knowledge", () => {
+  function clientWith(info: Record<string, unknown>): OpenCodeClient {
+    return {
+      session: {
+        create: async () => ({ id: "ses-cost" }),
+        prompt: async () => undefined,
+        get: async () => ({ id: "ses-cost", outcome: "stop", ...info }),
+        interrupt: async () => ({ interrupted: false }),
+        remove: async () => undefined,
+      },
+      permission: { list: async () => [] },
+      message: {
+        list: async () => ({
+          data: [{ id: "a1", type: "assistant", finish: "stop", content: [{ type: "text", text: "done" }] }],
+        }),
+      },
+    } as unknown as OpenCodeClient;
+  }
+
+  const input = {
+    step: { id: "cost", agent: "build", task: "do it" },
+    prompt: "do it",
+    runId: "run-cost",
+    index: 0,
+    workDir: "/tmp",
+    timeoutMs: 1000,
+  };
+
+  void it("keeps a paid model without tokens unknown", async () => {
+    const executor = new SessionExecutor(clientWith({ cost: 0 }), {
+      model: "opencode-go/deepseek-v4.1-flash",
+    });
+    const result = await executor.run(input);
+    assert.equal(result.status, "succeeded");
+    assert.equal(result.costKnown, false);
+    assert.equal(result.cost, undefined);
+  });
+
+  void it("treats a known free model without tokens as known zero", async () => {
+    const executor = new SessionExecutor(clientWith({}), { model: "opencode-go/hungerg-free" });
+    const result = await executor.run(input);
+    assert.equal(result.status, "succeeded");
+    assert.equal(result.costKnown, true);
+    assert.equal(result.cost, 0);
+  });
+
+  void it("accepts a positive reported cost for an unknown model", async () => {
+    const executor = new SessionExecutor(clientWith({ cost: 0.25 }), { model: "unknown/model" });
+    const result = await executor.run(input);
+    assert.equal(result.status, "succeeded");
+    assert.equal(result.costKnown, true);
+    assert.equal(result.cost, 0.25);
+    assert.equal(result.costEstimated, false);
+  });
+});

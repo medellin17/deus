@@ -894,6 +894,14 @@ class SqliteBoard implements Board {
               AND created_at < ?`,
         )
         .run(eventCutoff).changes;
+      this.db
+        .prepare(
+          `DELETE FROM wake_batches
+            WHERE NOT EXISTS (
+              SELECT 1 FROM wake_events e WHERE e.batch_id = wake_batches.batch_id
+            )`,
+        )
+        .run();
       return { tasks, events, wakes };
     });
   }

@@ -7,8 +7,17 @@ import type {
 } from "@opencode/client";
 
 import { parseModelRef, type OpenCodeClient } from "./client.ts";
+import {
+  DEFAULT_CLEANUP_TIMEOUT_MS,
+  DEFAULT_HTTP_TIMEOUT_MS,
+  remainingMs,
+  RequestAbortedError,
+  RequestTimeoutError,
+  sleepWithDeadline,
+  withRequestDeadline,
+} from "./http.ts";
 import { decidePermission, DEFAULT_POLICY, type PermissionPolicy } from "./permissions.ts";
-import { estimateCost } from "./pricing.ts";
+import { resolveCost } from "./pricing.ts";
 import type {
   Executor,
   ExecutorInput,
@@ -57,6 +66,10 @@ export interface SessionExecutorOptions {
   keepSessions?: boolean;
   onLog?: (message: string) => void;
   firstOutputMs?: number;
+  /** Per-call HTTP deadline; always clamped to the remaining step deadline. */
+  httpTimeoutMs?: number;
+  /** Shared budget for metadata, interrupt and remove cleanup. */
+  cleanupTimeoutMs?: number;
   /** Per-agent model override; the run-level model stays the fallback. */
   modelFor?: (agent: string) => string | undefined;
 }
@@ -85,10 +98,6 @@ function mapTokens(tokens?: TokenUsageInfo): TokenUsage | undefined {
   };
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 /**
  * Runs one pipeline step as an isolated OpenCode V2 session.
  *
@@ -99,7 +108,15 @@ function sleep(ms: number): Promise<void> {
 export class SessionExecutor implements Executor {
   private readonly client: OpenCodeClient;
   private readonly options: Required<
-    Pick<SessionExecutorOptions, "model" | "policy" | "keepSessions" | "firstOutputMs">
+    Pick<
+      SessionExecutorOptions,
+      | "model"
+      | "policy"
+      | "keepSessions"
+      | "firstOutputMs"
+      | "httpTimeoutMs"
+      | "cleanupTimeoutMs"
+    >
   > &
     Pick<SessionExecutorOptions, "onLog" | "modelFor">;
 
@@ -110,6 +127,8 @@ export class SessionExecutor implements Executor {
       policy: options.policy ?? DEFAULT_POLICY,
       keepSessions: options.keepSessions ?? true,
       firstOutputMs: options.firstOutputMs ?? DEFAULT_FIRST_OUTPUT_MS,
+      httpTimeoutMs: options.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS,
+      cleanupTimeoutMs: options.cleanupTimeoutMs ?? DEFAULT_CLEANUP_TIMEOUT_MS,
       onLog: options.onLog,
       modelFor: options.modelFor,
     };
@@ -123,6 +142,8 @@ export class SessionExecutor implements Executor {
     const startedAt = new Date().toISOString();
     const started = Date.now();
     const timeoutMs = input.step.timeoutMs ?? input.timeoutMs;
+    const deadlineAt = started + timeoutMs;
+    const firstOutputDeadlineAt = started + Math.min(this.options.firstOutputMs, timeoutMs);
     const model = this.options.modelFor?.(input.step.agent) ?? this.options.model;
     if (model !== this.options.model) {
       this.log(`step ${input.step.id}: agent model ${model}`);
@@ -130,16 +151,60 @@ export class SessionExecutor implements Executor {
     const title = `[deus-v2] ${input.runId} · ${input.step.id}`;
 
     let sessionID = "";
+    let promptDeliveryUnknown = false;
+    let cleanupDeadlineAt: number | undefined;
     const permissionDecisions: PermissionDecision[] = [];
 
+    const cleanupDeadline = (): number => {
+      cleanupDeadlineAt ??= Math.min(
+        started + timeoutMs + this.options.cleanupTimeoutMs,
+        Date.now() + this.options.cleanupTimeoutMs,
+      );
+      return cleanupDeadlineAt;
+    };
+    const request = <T>(
+      operation: string,
+      call: (signal: AbortSignal) => Promise<T>,
+    ): Promise<T> =>
+      withRequestDeadline(
+        input.signal,
+        deadlineAt,
+        this.options.httpTimeoutMs,
+        operation,
+        call,
+      );
+    const cleanupRequest = <T>(
+      operation: string,
+      call: (signal: AbortSignal) => Promise<T>,
+    ): Promise<T> => {
+      const deadline = cleanupDeadline();
+      if (remainingMs(deadline) <= 0) {
+        return Promise.reject(new RequestTimeoutError(operation, 0, 0));
+      }
+      // Cleanup deliberately gets a fresh signal: an aborted run must still be
+      // able to interrupt/remove its session, but only inside this one budget.
+      return withRequestDeadline(
+        undefined,
+        deadline,
+        this.options.httpTimeoutMs,
+        operation,
+        call,
+      );
+    };
+
     try {
-      const session = await this.client.session.create({
-        title,
-        agent: input.step.agent,
-        model: parseModelRef(model),
-        location: { directory: input.workDir },
-        permissions: [...SESSION_OVERLAY, ...(input.step.permissions ?? [])],
-      });
+      const session = await request("session.create", (signal) =>
+        this.client.session.create(
+          {
+            title,
+            agent: input.step.agent,
+            model: parseModelRef(model),
+            location: { directory: input.workDir },
+            permissions: [...SESSION_OVERLAY, ...(input.step.permissions ?? [])],
+          },
+          { signal },
+        ),
+      );
       sessionID = session.id;
 
       const handled = new Set<string>();
@@ -147,35 +212,40 @@ export class SessionExecutor implements Executor {
 
       const pollPermissions = async (): Promise<void> => {
         try {
-          const requests: PermissionRequest[] = await this.client.permission.list({
-            sessionID,
-          });
+          const requests: PermissionRequest[] = await request("permission.list", (signal) =>
+            this.client.permission.list({ sessionID }, { signal }),
+          );
 
-          for (const request of requests) {
-            if (handled.has(request.id)) continue;
+          for (const permissionRequest of requests) {
+            if (handled.has(permissionRequest.id)) continue;
 
-            const attempts = replyAttempts.get(request.id) ?? 0;
+            const attempts = replyAttempts.get(permissionRequest.id) ?? 0;
             if (attempts >= 5) {
-              handled.add(request.id);
+              handled.add(permissionRequest.id);
               this.log(
-                `permission reply failed 5 times, giving up: ${request.action} ${request.resources.join(" ")}`,
+                `permission reply failed 5 times, giving up: ${permissionRequest.action} ${permissionRequest.resources.join(" ")}`,
               );
               continue;
             }
-            replyAttempts.set(request.id, attempts + 1);
+            replyAttempts.set(permissionRequest.id, attempts + 1);
 
             const verdict = decidePermission(this.options.policy, {
-              action: request.action,
-              resources: request.resources,
+              action: permissionRequest.action,
+              resources: permissionRequest.resources,
             });
 
             try {
-              await this.client.permission.reply({
-                sessionID,
-                requestID: request.id,
-                decision: verdict.decision === "allow" ? "once" : "reject",
-                message: verdict.reason,
-              });
+              await request("permission.reply", (signal) =>
+                this.client.permission.reply(
+                  {
+                    sessionID,
+                    requestID: permissionRequest.id,
+                    decision: verdict.decision === "allow" ? "once" : "reject",
+                    message: verdict.reason,
+                  },
+                  { signal },
+                ),
+              );
             } catch (error) {
               this.log(
                 `permission reply failed, will retry: ${error instanceof Error ? error.message : String(error)}`,
@@ -183,17 +253,17 @@ export class SessionExecutor implements Executor {
               continue;
             }
 
-            replyAttempts.delete(request.id);
-            handled.add(request.id);
+            replyAttempts.delete(permissionRequest.id);
+            handled.add(permissionRequest.id);
             permissionDecisions.push({
-              requestID: request.id,
-              action: request.action,
-              resources: request.resources,
+              requestID: permissionRequest.id,
+              action: permissionRequest.action,
+              resources: permissionRequest.resources,
               decision: verdict.decision,
               reason: verdict.reason,
             });
             this.log(
-              `permission ${verdict.decision}: ${request.action} ${request.resources.join(" ")} (${verdict.reason})`,
+              `permission ${verdict.decision}: ${permissionRequest.action} ${permissionRequest.resources.join(" ")} (${verdict.reason})`,
             );
           }
         } catch (error) {
@@ -203,23 +273,42 @@ export class SessionExecutor implements Executor {
         }
       };
 
-      await this.client.session.prompt({
-        sessionID,
-        text: input.prompt,
-      });
+      try {
+        await request("session.prompt", (signal) =>
+          this.client.session.prompt({ sessionID, text: input.prompt }, { signal }),
+        );
+      } catch (error) {
+        if (error instanceof RequestTimeoutError || error instanceof RequestAbortedError) {
+          promptDeliveryUnknown = true;
+        }
+        throw error;
+      }
 
       let timedOut = false;
       let aborted = false;
       let noFirstOutput = false;
-      let info = await this.client.session.get({ sessionID });
+      let info = await request("session.get(initial)", (signal) =>
+        this.client.session.get({ sessionID }, { signal }),
+      );
       let consecutiveErrors = 0;
 
       const interruptAndWait = async (): Promise<void> => {
-        await this.client.session.interrupt({ sessionID }).catch(() => undefined);
-        const graceEnd = Date.now() + 2000;
+        await cleanupRequest("session.interrupt", (signal) =>
+          this.client.session.interrupt({ sessionID }, { signal }),
+        ).catch(() => undefined);
+        const deadline = cleanupDeadline();
+        const graceEnd = Math.min(Date.now() + 2000, deadline);
         while (!info.outcome && Date.now() < graceEnd) {
-          await sleep(250);
-          info = await this.client.session.get({ sessionID }).catch(() => info);
+          const waitMs = Math.min(250, graceEnd - Date.now());
+          if (waitMs <= 0) break;
+          try {
+            await sleepWithDeadline(waitMs, undefined, deadline, "session cleanup wait");
+          } catch {
+            break;
+          }
+          info = await cleanupRequest("session.get(cleanup)", (signal) =>
+            this.client.session.get({ sessionID }, { signal }),
+          ).catch(() => info);
         }
       };
 
@@ -232,7 +321,7 @@ export class SessionExecutor implements Executor {
           break;
         }
 
-        if (Date.now() - started > timeoutMs) {
+        if (Date.now() >= deadlineAt) {
           timedOut = true;
           await interruptAndWait();
           break;
@@ -241,17 +330,24 @@ export class SessionExecutor implements Executor {
         const hasOutput =
           !!info.tokens &&
           (info.tokens.input + info.tokens.output + info.tokens.reasoning) > 0;
-        if (!hasOutput && Date.now() - started > this.options.firstOutputMs) {
+        if (!hasOutput && Date.now() >= firstOutputDeadlineAt) {
           noFirstOutput = true;
           await interruptAndWait();
           break;
         }
 
         await pollPermissions();
-        await sleep(250);
+        await sleepWithDeadline(250, input.signal, deadlineAt, "session poll");
+        if (Date.now() >= deadlineAt) {
+          timedOut = true;
+          await interruptAndWait();
+          break;
+        }
 
         try {
-          info = await this.client.session.get({ sessionID });
+          info = await request("session.get(poll)", (signal) =>
+            this.client.session.get({ sessionID }, { signal }),
+          );
           consecutiveErrors = 0;
         } catch (error) {
           consecutiveErrors++;
@@ -260,15 +356,17 @@ export class SessionExecutor implements Executor {
               error instanceof Error ? error.message : String(error)
             }`,
           );
-          if (consecutiveErrors >= 5) throw error;
+          if (consecutiveErrors >= 5 || Date.now() >= deadlineAt) throw error;
         }
       }
 
-      const response = await this.client.message.list({
-        sessionID,
-        order: "asc",
-      });
-      const all = response.data;
+      let all: SessionMessageInfo[] = [];
+      if (!aborted && !timedOut && !noFirstOutput) {
+        const response = await request("message.list", (signal) =>
+          this.client.message.list({ sessionID, order: "asc" }, { signal }),
+        );
+        all = response.data;
+      }
       const messages = all.filter(isAssistant);
 
       const transcript = messages
@@ -296,13 +394,8 @@ export class SessionExecutor implements Executor {
 
       const succeeded = !error && text.trim().length > 0;
       const tokens = mapTokens(info.tokens);
-      const reportedCost = info.cost ?? 0;
-      const costEstimated = reportedCost <= 0 && tokens !== undefined;
-      const cost = reportedCost > 0
-        ? reportedCost
-        : tokens
-          ? estimateCost(model, tokens)
-          : 0;
+      const resolvedCost = resolveCost(model, info.cost, tokens);
+      if (resolvedCost.warning) this.log(resolvedCost.warning);
       const result: StepExecution = {
         stepId: input.step.id,
         agent: input.step.agent,
@@ -312,8 +405,10 @@ export class SessionExecutor implements Executor {
         transcript,
         error: succeeded ? undefined : (error ?? "empty assistant response"),
         tokens,
-        cost,
-        costEstimated,
+        cost: resolvedCost.cost,
+        costEstimated: resolvedCost.costEstimated,
+        costKnown: resolvedCost.costKnown,
+        deliveryUnknown: promptDeliveryUnknown || undefined,
         startedAt,
         endedAt: new Date().toISOString(),
         durationMs: Date.now() - started,
@@ -321,7 +416,9 @@ export class SessionExecutor implements Executor {
       };
 
       if (succeeded && !this.options.keepSessions) {
-        await this.client.session.remove({ sessionID }).catch((removeError) => {
+        await cleanupRequest("session.remove", (signal) =>
+          this.client.session.remove({ sessionID }, { signal }),
+        ).catch((removeError) => {
           this.log(
             `session cleanup failed: ${
               removeError instanceof Error ? removeError.message : String(removeError)
@@ -332,36 +429,55 @@ export class SessionExecutor implements Executor {
 
       return result;
     } catch (error) {
+      if (error instanceof RequestTimeoutError) {
+        this.log(
+          `http ${error.operation} timed out after ${Math.round(error.elapsedMs)}ms ` +
+            `(deadline ${Math.round(error.deadlineMs)}ms; run ${input.runId}; ` +
+            `step ${input.step.id}; session ${sessionID || "none"})`,
+        );
+      }
+
       let tokens: TokenUsage | undefined;
       let cost: number | undefined;
       let costEstimated = false;
+      let costKnown = false;
 
       if (sessionID) {
-        try {
-          const info = await this.client.session.get({ sessionID });
-          tokens = mapTokens(info.tokens);
-          const reportedCost = info.cost ?? 0;
-          costEstimated = reportedCost <= 0 && tokens !== undefined;
-          cost = reportedCost > 0
-            ? reportedCost
-            : tokens
-              ? estimateCost(model, tokens)
-              : 0;
-        } catch {
-          // The session may already be gone; keep the error as is.
+        if (remainingMs(cleanupDeadline()) <= 0) {
+          this.log("session cleanup skipped: cleanup deadline exhausted");
+        } else {
+          try {
+            const info = await cleanupRequest("session.get(cleanup)", (signal) =>
+              this.client.session.get({ sessionID }, { signal }),
+            );
+            tokens = mapTokens(info.tokens);
+            const resolvedCost = resolveCost(model, info.cost, tokens);
+            cost = resolvedCost.cost;
+            costEstimated = resolvedCost.costEstimated;
+            costKnown = resolvedCost.costKnown;
+            if (resolvedCost.warning) this.log(resolvedCost.warning);
+          } catch {
+            // The session may already be gone; keep the error as is.
+          }
         }
       }
 
       if (sessionID) {
-        await this.client.session.interrupt({ sessionID }).catch((cleanupError) => {
-          this.log(
-            `session interrupt failed: ${
-              cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
-            }`,
-          );
-        });
-        if (!this.options.keepSessions) {
-          await this.client.session.remove({ sessionID }).catch((removeError) => {
+        if (remainingMs(cleanupDeadline()) > 0) {
+          await cleanupRequest("session.interrupt", (signal) =>
+            this.client.session.interrupt({ sessionID }, { signal }),
+          ).catch((cleanupError) => {
+            this.log(
+              `session interrupt failed: ${
+                cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
+              }`,
+            );
+          });
+        }
+        if (!this.options.keepSessions && remainingMs(cleanupDeadline()) > 0) {
+          await cleanupRequest("session.remove", (signal) =>
+            this.client.session.remove({ sessionID }, { signal }),
+          ).catch((removeError) => {
             this.log(
               `session cleanup failed: ${
                 removeError instanceof Error ? removeError.message : String(removeError)
@@ -378,10 +494,17 @@ export class SessionExecutor implements Executor {
         status: "failed",
         text: "",
         transcript: "",
-        error: error instanceof Error ? error.message : String(error),
+        error:
+          error instanceof RequestAbortedError && input.signal?.aborted
+            ? "run interrupted"
+            : error instanceof Error
+              ? error.message
+              : String(error),
         tokens,
         cost,
         costEstimated,
+        costKnown,
+        deliveryUnknown: promptDeliveryUnknown || undefined,
         startedAt,
         endedAt: new Date().toISOString(),
         durationMs: Date.now() - started,

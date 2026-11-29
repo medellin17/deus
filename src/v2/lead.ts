@@ -2,6 +2,7 @@ import type { BoardTask, Verification } from "./board.ts";
 import type { OpenCodeClient } from "./client.ts";
 import { SessionExecutor } from "./executor.ts";
 import type { PermissionPolicy } from "./permissions.ts";
+import { isCostKnown } from "./pricing.ts";
 import type { CheckResult, GateResult, PermissionRule } from "./types.ts";
 
 /** A note longer than this is not an instruction, it is a transcript. */
@@ -289,6 +290,7 @@ export interface LeadAdvisorOptions {
 export interface LeadVerdict {
   decision: LeadDecision;
   cost?: number;
+  costKnown?: boolean;
 }
 
 /** Signature of the advisor; the runner passes its own implementation in tests. */
@@ -335,10 +337,15 @@ export function createLeadAdvisor(
       return {
         decision: escalates(`advisor session failed: ${execution.error ?? "no answer"}`),
         cost: execution.cost,
+        costKnown: isCostKnown(execution),
       };
     }
 
-    return { decision: parseLeadDecision(execution.text), cost: execution.cost };
+    return {
+      decision: parseLeadDecision(execution.text),
+      cost: execution.cost,
+      costKnown: isCostKnown(execution),
+    };
   };
 }
 

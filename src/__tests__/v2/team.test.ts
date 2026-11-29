@@ -199,6 +199,104 @@ void describe("selectReadyTasks", () => {
 });
 
 void describe("runCodingTeam", () => {
+  void it("keeps unknown worker cost in the task and team aggregate", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "unknown cost");
+    const executor: Executor = {
+      async run(input) {
+        fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8");
+        return { ...ok(input), cost: undefined, costKnown: false };
+      },
+    };
+
+    const result = await runCodingTeam(
+      {} as OpenCodeClient,
+      board,
+      teamOptions(repo, teamId, "run-unknownworker", executor),
+    );
+    assert.equal(result.merged, 1);
+    assert.equal(result.tasks[0].costKnown, false);
+    assert.equal(result.costKnown, false);
+    assert.equal(result.leadCostKnown, true);
+    assert.equal(result.cost, 0);
+  });
+
+  void it("preserves review evidence when an unknown worker cost hits the cap", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "unknown capped cost");
+    const executor: Executor = {
+      async run(input) {
+        fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8");
+        return { ...ok(input), cost: undefined, costKnown: false };
+      },
+    };
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-unknowncapped", executor),
+      maxCost: 0.1,
+    });
+    assert.equal(result.costCapped, true);
+    assert.equal(result.review, 1);
+    assert.equal(result.tasks[0].costKnown, false);
+    assert.ok(result.tasks[0].branch);
+    assert.ok(result.tasks[0].workDir);
+    assert.equal(fs.existsSync(result.tasks[0].workDir as string), true);
+    assert.equal(fs.existsSync(path.join(result.tasks[0].workDir as string, "a.txt")), true);
+    assert.equal(board.getTask(taskId)?.status, "review");
+  });
+
+  void it("allows exact cap equality for the current task but skips the next", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "first");
+    addTask(board, teamId, "second");
+    const executor: Executor = {
+      async run(input) {
+        fs.writeFileSync(path.join(input.workDir, `${input.step.id}.txt`), "x\n", "utf-8");
+        return { ...ok(input), cost: 0.1, costKnown: true };
+      },
+    };
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-exactcap", executor),
+      maxParallel: 1,
+      maxCost: 0.1,
+    });
+    assert.equal(result.merged, 1);
+    assert.equal(result.skipped, 1);
+    assert.equal(result.costCapped, true);
+    assert.match(result.tasks.find((task) => task.status === "skipped")?.reason ?? "", /cost cap reached/);
+  });
+
+  void it("keeps unknown advisor cost in the team aggregate", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "unknown advisor");
+    const { executor } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "broken.txt"), "x\n", "utf-8"),
+    });
+    const advisor: LeadAdvisor = async () => ({
+      decision: { decision: "escalate", reason: "test: unknown advisor cost" },
+      cost: undefined,
+      costKnown: false,
+    });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-unknownlead", executor),
+      checks: NO_BROKEN,
+      autoLead: true,
+      maxRounds: 2,
+      maxCost: 0.1,
+      advisor,
+    });
+    assert.equal(result.review, 1);
+    assert.equal(result.leadCostKnown, false);
+    assert.equal(result.costKnown, false);
+    assert.equal(result.costCapped, true);
+  });
+
   void it("merges a task and marks it done", async () => {
     const repo = makeRepo();
     const { board, teamId } = makeBoard(repo);
@@ -644,6 +742,9 @@ void describe("runCodingTeam", () => {
     // 3 worker sessions at 0.001 plus 2 advisor calls at 0.0001.
     assert.ok(Math.abs(result.cost - 0.0032) < 1e-9, `cost ${result.cost}`);
     assert.ok(Math.abs(result.leadCost - 0.0002) < 1e-9, `leadCost ${result.leadCost}`);
+    assert.equal(result.costKnown, true);
+    assert.equal(result.leadCostKnown, true);
+    assert.ok(result.tasks.every((task) => task.costKnown === true));
     assert.equal(board.getTask(fixed)?.status, "done");
     assert.equal(board.getTask(hopeless)?.status, "review");
     // The failing task was tried twice; the escalated one only once.
@@ -690,28 +791,33 @@ void describe("runCodingTeam", () => {
     assert.equal(result.review, 1);
   });
 
-  void it("stops before the next round when the cost cap is reached", async () => {
+  void it("starts no team work for maxCost 0", async () => {
     const repo = makeRepo();
     const { board, teamId } = makeBoard(repo);
-    addTask(board, teamId, "expensive");
-    const { executor } = fakeExecutor({
+    const taskId = addTask(board, teamId, "expensive");
+    const { executor, calls } = fakeExecutor({
       run: (input) => fs.writeFileSync(path.join(input.workDir, "broken.txt"), "x\n", "utf-8"),
     });
-    const { advisor, calls } = fakeAdvisor(new Map());
+    const { advisor, calls: advisorCalls } = fakeAdvisor(new Map());
 
-    const result = await runCodingTeam({} as OpenCodeClient, board, {
-      ...teamOptions(repo, teamId, "run-cost", executor),
-      checks: NO_BROKEN,
-      autoLead: true,
-      maxRounds: 3,
-      maxCost: 0,
-      advisor,
-    });
-
-    assert.equal(calls.length, 0);
-    assert.equal(result.costCapped, true);
-    assert.equal(result.rounds, 1);
-    assert.equal(teamExitCode(result), 1);
+    await assert.rejects(
+      runCodingTeam({} as OpenCodeClient, board, {
+        ...teamOptions(repo, teamId, "run-cost", executor),
+        checks: NO_BROKEN,
+        autoLead: true,
+        maxRounds: 3,
+        maxCost: 0,
+        advisor,
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof TeamError);
+        assert.match(error.message, /--max-cost 0 starts no work/);
+        return true;
+      },
+    );
+    assert.deepEqual(calls, []);
+    assert.equal(advisorCalls.length, 0);
+    assert.equal(board.getTask(taskId)?.status, "backlog");
   });
 
   void it("hands the task to a human when the rework budget is spent", async () => {

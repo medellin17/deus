@@ -10,7 +10,7 @@ import Database from "better-sqlite3";
  * Both the board and the wake outbox live in this file because a status change
  * and the event it produces must be committed in one transaction.
  */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS teams (
@@ -105,6 +105,29 @@ CREATE TABLE IF NOT EXISTS wake_events (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_wake_dedup ON wake_events(dedup_key);
 CREATE INDEX IF NOT EXISTS idx_wake_pending ON wake_events(status, available_at);
+
+CREATE TABLE IF NOT EXISTS wake_batches (
+    batch_id        TEXT PRIMARY KEY,
+    prompt_id       TEXT NOT NULL UNIQUE,
+    recipient_json  TEXT NOT NULL,
+    prompt_text     TEXT NOT NULL,
+    cost_baseline   REAL,
+    tokens_baseline_json TEXT,
+    model_ref       TEXT,
+    cost_state      TEXT NOT NULL CHECK(cost_state IN ('pending', 'known', 'unknown')),
+    cost            REAL,
+    cost_error      TEXT,
+    created_at      TEXT NOT NULL,
+    delivered_at    TEXT,
+    CHECK (
+        (cost_state = 'pending' AND cost IS NULL AND cost_error IS NULL)
+        OR
+        (cost_state = 'known' AND cost IS NOT NULL AND cost >= 0 AND cost_error IS NULL)
+        OR
+        (cost_state = 'unknown' AND cost IS NULL AND cost_error IS NOT NULL AND length(cost_error) > 0)
+    )
+);
+CREATE INDEX IF NOT EXISTS idx_wake_batches_cost ON wake_batches(cost_state, created_at);
 `;
 
 function ensureWakeColumns(db: Database.Database): void {
@@ -118,6 +141,74 @@ function ensureWakeColumns(db: Database.Database): void {
   if (!names.has("tokens_baseline_json")) {
     db.exec(`ALTER TABLE wake_events ADD COLUMN tokens_baseline_json TEXT`);
   }
+}
+
+interface LegacyWakeBatch {
+  batch_id: string;
+  recipient_json: string;
+  cost_baseline: number | null;
+  tokens_baseline_json: string | null;
+  cost: number | null;
+  created_at: string;
+  delivered_at: string | null;
+}
+
+/** Adds one durable batch per legacy delivered message/batch without rewriting history. */
+function backfillWakeBatches(db: Database.Database): void {
+  const rows = db
+    .prepare(
+      `SELECT COALESCE(w.batch_id, w.wake_event_id) AS batch_id,
+              MIN(w.recipient_json) AS recipient_json,
+              MIN(w.cost_baseline) AS cost_baseline,
+              MIN(w.tokens_baseline_json) AS tokens_baseline_json,
+              MIN(w.cost) AS cost,
+              MIN(w.created_at) AS created_at,
+              MIN(w.delivered_at) AS delivered_at
+         FROM wake_events w
+        WHERE w.status = 'delivered'
+        GROUP BY COALESCE(w.batch_id, w.wake_event_id)`,
+    )
+    .all() as LegacyWakeBatch[];
+
+  const insert = db.prepare(
+    `INSERT OR IGNORE INTO wake_batches (
+       batch_id, prompt_id, recipient_json, prompt_text, cost_baseline,
+       tokens_baseline_json, model_ref, cost_state, cost, cost_error, created_at, delivered_at
+     ) VALUES (?, ?, ?, '', ?, ?, NULL, ?, ?, ?, ?, ?)`,
+  );
+
+  for (const row of rows) {
+    const known = typeof row.cost === "number" && Number.isFinite(row.cost) && row.cost >= 0;
+    const costState = known ? "known" : row.cost_baseline === null ? "unknown" : "pending";
+    const costError =
+      costState === "unknown"
+        ? row.cost !== null
+          ? "legacy delivered wake has invalid cost"
+          : "legacy delivered wake has no cost baseline"
+        : null;
+    insert.run(
+      row.batch_id,
+      `msg_legacy_${row.batch_id}`,
+      row.recipient_json,
+      row.cost_baseline,
+      row.tokens_baseline_json,
+      costState,
+      known ? row.cost : null,
+      costError,
+      row.created_at,
+      row.delivered_at ?? row.created_at,
+    );
+  }
+
+  // Older builds only assigned batch_id atomically with delivered status. A stale
+  // non-delivered reference therefore cannot be a valid delivery intent.
+  db.prepare(
+    `UPDATE wake_events SET batch_id = NULL
+      WHERE status != 'delivered' AND batch_id IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM wake_batches b WHERE b.batch_id = wake_events.batch_id
+        )`,
+  ).run();
 }
 
 function migrate(db: Database.Database): void {
@@ -135,6 +226,8 @@ function migrate(db: Database.Database): void {
     // the version bump would hide that forever. Intermediate builds of the wake
     // outbox predate `batch_id`.
     ensureWakeColumns(db);
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_wake_events_batch ON wake_events(batch_id)`);
+    backfillWakeBatches(db);
     if (version < 2) {
       // v1 made every non-archived name unique, so a closed team kept its name
       // forever and a fresh active `main` could not be seeded. Names are unique

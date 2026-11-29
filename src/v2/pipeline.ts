@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { applyBaseline, runGate } from "./gate.ts";
+import { isCostKnown, isStepCostKnown, preflightCostCap } from "./pricing.ts";
 import { generatePlan, planToSteps, type PlannerInput } from "./planner.ts";
 import type {
   CheckCommand,
@@ -108,6 +109,7 @@ function saveRunState(runDir: string, state: RunState): void {
   const tmp = `${file}.tmp`;
   state.updatedAt = new Date().toISOString();
   state.cost = totalCost(state);
+  state.costKnown = isRunCostKnown(state);
   fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, "utf-8");
   fs.renameSync(tmp, file);
 }
@@ -189,6 +191,26 @@ function totalCost(state: RunState): number {
   return steps + planner + resolution;
 }
 
+export function isRunCostKnown(state: RunState): boolean {
+  // Once an aggregate has observed unknown spend, a later known attempt must
+  // not erase it. New checkpoints still have to prove every component.
+  if (state.costKnown === false) return false;
+  return (
+    state.steps.every(isStepCostKnown) &&
+    (state.planner === undefined || isStepCostKnown(state.planner)) &&
+    (state.apply?.resolution === undefined || isCostKnown(state.apply.resolution))
+  );
+}
+
+function formatCostValue(cost: number | undefined, estimated: boolean, known: boolean): string {
+  if (!known || cost === undefined) return "unknown";
+  return `${estimated ? "~" : ""}$${cost.toFixed(4)}`;
+}
+
+function formatExecutionCost(result: StepExecution): string {
+  return formatCostValue(result.cost, result.costEstimated === true, isCostKnown(result));
+}
+
 function stepFileName(index: number, id: string): string {
   return `step-${String(index).padStart(2, "0")}-${id}.md`;
 }
@@ -222,7 +244,7 @@ function writeStepArtifact(
     result.attempt ? `- Attempt: ${result.attempt}` : undefined,
     `- Status: **${result.status}**`,
     `- Duration: ${formatDuration(result.durationMs)}`,
-    `- Cost: ${result.costEstimated ? "~" : ""}$${(result.cost ?? 0).toFixed(4)}`,
+    `- Cost: ${formatExecutionCost(result)}`,
     result.tokens
       ? `- Tokens: ${result.tokens.input} in / ${result.tokens.output} out / ${result.tokens.reasoning} reasoning`
       : undefined,
@@ -279,7 +301,7 @@ function writePlannerArtifact(runDir: string, result: StepExecution): void {
       result.attempt ? `- Attempt: ${result.attempt}` : "",
       `- Status: **${result.status}**`,
       `- Duration: ${formatDuration(result.durationMs)}`,
-      `- Cost: ${result.costEstimated ? "~" : ""}$${(result.cost ?? 0).toFixed(4)}`,
+      `- Cost: ${formatExecutionCost(result)}`,
       result.error ? `- Error: ${result.error}` : "",
       "",
       "## Output",
@@ -304,13 +326,17 @@ export function writeRunSummary(runDir: string, state: RunState): void {
     `- Worktree: ${state.worktree ? "yes" : "no"}`,
     state.baseCommit ? `- Base commit: \`${state.baseCommit.slice(0, 7)}\`` : undefined,
     state.baseline ? `- Baseline: **${state.baseline.status}**` : undefined,
-    `- Cost: $${totalCost(state).toFixed(4)}`,
+    `- Cost: ${formatCostValue(totalCost(state), true, isRunCostKnown(state))}`,
     state.planner
-      ? `- Planner: \`${state.planner.agent}\` (${formatDuration(state.planner.durationMs)}, $${((state.planner.cost ?? 0) + (state.planner.priorCost ?? 0)).toFixed(4)})`
+      ? `- Planner: \`${state.planner.agent}\` (${formatDuration(state.planner.durationMs)}, ${formatCostValue(
+          (state.planner.cost ?? 0) + (state.planner.priorCost ?? 0),
+          true,
+          isStepCostKnown(state.planner),
+        )})`
       : undefined,
     state.apply ? `- Apply: **${state.apply.status}**${state.apply.branch ? ` (${state.apply.branch})` : ""}` : undefined,
     state.apply?.resolution
-      ? `- Conflict resolution: **${state.apply.resolution.status}** (${formatDuration(state.apply.resolution.durationMs)}, $${(state.apply.resolution.cost ?? 0).toFixed(4)})`
+      ? `- Conflict resolution: **${state.apply.resolution.status}** (${formatDuration(state.apply.resolution.durationMs)}, ${formatExecutionCost(state.apply.resolution)})`
       : undefined,
     state.error ? `- Error: ${state.error}` : undefined,
     "",
@@ -363,6 +389,7 @@ function validateResume(state: RunState, steps: PipelineStepDef[]): void {
  * and retried with the failure output attached.
  */
 export async function runPipeline(options: RunPipelineOptions): Promise<PipelineResult> {
+  preflightCostCap(options.maxCost, [options.model], "pipeline");
   const runDir = runDirFor(options.projectDir, options.runId);
   fs.mkdirSync(runDir, { recursive: true });
 
@@ -414,12 +441,17 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
   if (!fs.existsSync(state.workDir)) {
     throw new Error(`work dir does not exist: ${state.workDir}`);
   }
+  if (options.maxCost !== undefined && !isRunCostKnown(state)) {
+    return finish("failed", "checkpoint cost is unknown; --max-cost cannot be enforced safely");
+  }
 
   if (options.planner && !state.plan) {
     const priorPlannerCost =
       options.resume && state.planner
         ? (state.planner.cost ?? 0) + (state.planner.priorCost ?? 0)
         : 0;
+    const priorPlannerCostKnown =
+      options.resume && state.planner ? isStepCostKnown(state.planner) : true;
 
     const outcome = await generatePlan(options.executor, {
       task: options.task,
@@ -429,12 +461,19 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
       runId: options.runId,
       timeoutMs: options.timeoutMs,
       maxAttempts: options.planner.maxAttempts,
+      priorCost: priorPlannerCost,
+      priorCostKnown: priorPlannerCostKnown,
+      maxCost: options.maxCost,
       signal: options.signal,
       onAttempt: (attempt) => options.onProgress?.({ type: "planner-start", attempt }),
+      onCheckpoint: (execution) => {
+        state.planner = execution;
+        writePlannerArtifact(runDir, execution);
+        saveRunState(runDir, state);
+      },
     });
 
     state.planner = outcome.execution;
-    state.planner.priorCost = (state.planner.priorCost ?? 0) + priorPlannerCost;
     options.onProgress?.({ type: "planner-end", result: outcome.execution, plan: outcome.plan?.steps });
     writePlannerArtifact(runDir, outcome.execution);
 
@@ -454,11 +493,16 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
     );
     saveRunState(runDir, state);
 
-    if (options.maxCost !== undefined && totalCost(state) > options.maxCost) {
-      return finish(
-        "failed",
-        `cost limit exceeded: $${totalCost(state).toFixed(4)} > $${options.maxCost.toFixed(4)}`,
-      );
+    if (options.maxCost !== undefined) {
+      if (!isRunCostKnown(state)) {
+        return finish("failed", "planner cost is unknown; --max-cost cannot be enforced safely");
+      }
+      if (totalCost(state) >= options.maxCost) {
+        return finish(
+          "failed",
+          `cost cap reached before pipeline steps: ~$${totalCost(state).toFixed(4)} >= $${options.maxCost.toFixed(4)}`,
+        );
+      }
     }
   }
 
@@ -522,11 +566,18 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
     prompt: string,
     initialFeedback: string,
     initialPriorCost: number,
+    initialPriorCostKnown: boolean,
   ): Promise<StepExecution> => {
     const gated = step.gate === true && checks.length > 0;
     const maxAttempts = gated ? Math.max(1, options.maxAttempts ?? 2) : 1;
     let priorCost = initialPriorCost;
+    let priorCostKnown = initialPriorCostKnown;
     let feedback = initialFeedback;
+    const spentWith = (cost: number | undefined): number => {
+      const stored = state.steps[index];
+      const storedCost = (stored?.cost ?? 0) + (stored?.priorCost ?? 0);
+      return totalCost(state) - storedCost + priorCost + (cost ?? 0);
+    };
 
     const preExisting =
       state.steps[index] !== undefined &&
@@ -549,12 +600,27 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
       });
 
       result.attempt = attempt;
+      result.costKnown = isCostKnown(result);
       result.priorCost = priorCost;
+      result.priorCostKnown = priorCostKnown;
 
       if (options.signal?.aborted) {
         result.status = "failed";
         result.error = "run interrupted";
         return result;
+      }
+      if (options.maxCost !== undefined) {
+        const spent = spentWith(result.cost);
+        if (!isStepCostKnown(result)) {
+          result.status = "failed";
+          result.error = "cost is unknown; --max-cost cannot be enforced safely";
+          return result;
+        }
+        if (spent > options.maxCost) {
+          result.status = "failed";
+          result.error = `cost limit exceeded: ~$${spent.toFixed(4)} > $${options.maxCost.toFixed(4)}`;
+          return result;
+        }
       }
       if (result.status !== "succeeded") return result;
 
@@ -590,11 +656,15 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
       }
       if (gate.status !== "failed") return result;
 
-      const spent =
-        totalCost(state) - initialPriorCost + priorCost + (result.cost ?? 0);
+      const spent = spentWith(result.cost);
       if (options.maxCost !== undefined && spent > options.maxCost) {
         result.status = "failed";
-        result.error = `cost limit exceeded: $${spent.toFixed(4)} > $${options.maxCost.toFixed(4)}`;
+        result.error = `cost limit exceeded: ~$${spent.toFixed(4)} > $${options.maxCost.toFixed(4)}`;
+        return result;
+      }
+      if (options.maxCost !== undefined && spent >= options.maxCost) {
+        result.status = "failed";
+        result.error = `cost cap reached; not retrying: ~$${spent.toFixed(4)} >= $${options.maxCost.toFixed(4)}`;
         return result;
       }
 
@@ -604,8 +674,11 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
         return result;
       }
 
+      state.steps[index] = result;
       writeStepArtifact(runDir, index, step, result, `-attempt-${attempt}`);
+      saveRunState(runDir, state);
       priorCost += result.cost ?? 0;
+      priorCostKnown = priorCostKnown && result.costKnown === true;
       feedback = formatGateFeedback(gate);
       options.onProgress?.({ type: "step-retry", index, step, attempt: attempt + 1, maxAttempts });
     }
@@ -619,6 +692,17 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
 
     if (options.signal?.aborted) {
       return finish("interrupted", "run interrupted");
+    }
+    if (options.maxCost !== undefined) {
+      if (!isRunCostKnown(state)) {
+        return finish("failed", "cost is unknown; --max-cost cannot be enforced safely");
+      }
+      if (totalCost(state) >= options.maxCost) {
+        return finish(
+          "failed",
+          `cost cap reached before step ${step.id}: ~$${totalCost(state).toFixed(4)} >= $${options.maxCost.toFixed(4)}`,
+        );
+      }
     }
 
     if (existing?.status === "succeeded") {
@@ -643,8 +727,16 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
     const carriedCost = existing
       ? (existing.cost ?? 0) + (existing.priorCost ?? 0)
       : 0;
+    const carriedCostKnown = existing ? isStepCostKnown(existing) : true;
 
-    const result = await runStep(index, step, prompt, initialFeedback, carriedCost);
+    const result = await runStep(
+      index,
+      step,
+      prompt,
+      initialFeedback,
+      carriedCost,
+      carriedCostKnown,
+    );
 
     state.steps[index] = result;
     options.onProgress?.({ type: "step-end", index, step, result });
@@ -662,11 +754,16 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
 
     previous = result.text;
 
-    if (options.maxCost !== undefined && totalCost(state) > options.maxCost) {
-      return finish(
-        "failed",
-        `cost limit exceeded: $${totalCost(state).toFixed(4)} > $${options.maxCost.toFixed(4)}`,
-      );
+    if (options.maxCost !== undefined) {
+      if (!isRunCostKnown(state)) {
+        return finish("failed", "cost is unknown; --max-cost cannot be enforced safely");
+      }
+      if (totalCost(state) > options.maxCost) {
+        return finish(
+          "failed",
+          `cost limit exceeded: ~$${totalCost(state).toFixed(4)} > $${options.maxCost.toFixed(4)}`,
+        );
+      }
     }
   }
 

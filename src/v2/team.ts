@@ -29,6 +29,7 @@ import {
   type LeadDecision,
 } from "./lead.ts";
 import { acquireProjectLock, clearCrashMarker, readCrashMarker } from "./lock.ts";
+import { isCostKnown, preflightCostCap } from "./pricing.ts";
 import { recordStepSession } from "./sessions.ts";
 import type { CheckCommand, Executor, GateResult } from "./types.ts";
 import { prepareWorkdir, removeWorkdir } from "./worktree.ts";
@@ -100,6 +101,7 @@ export interface TaskRunResult {
   gate?: GateResult;
   verification?: Verification;
   cost?: number;
+  costKnown?: boolean;
   reason?: string;
   /** How the auto-lead closed this task, when it ran. */
   lead?: { decision: LeadDecision["decision"]; reason: string };
@@ -132,6 +134,9 @@ export interface TeamRunResult {
   rounds: number;
   /** Part of `cost` spent on the advisor. */
   leadCost: number;
+  leadCostKnown: boolean;
+  /** Aggregate knowledge of worker and advisor spend. */
+  costKnown: boolean;
   /** The run stopped because it reached `maxCost`. */
   costCapped: boolean;
   cost: number;
@@ -280,6 +285,14 @@ async function pool<T>(
   );
 }
 
+interface TeamBudget {
+  cap?: number;
+  spent(): number;
+  known(): boolean;
+  stopped(): boolean;
+  stop(reason: string): void;
+}
+
 interface Deps {
   client: OpenCodeClient;
   board: Board;
@@ -290,6 +303,8 @@ interface Deps {
   executor: Executor;
   mergeLock: <T>(fn: () => Promise<T> | T) => Promise<T>;
   count: { value: number };
+  budget: TeamBudget;
+  preserveWorktrees: Set<string>;
 }
 
 /**
@@ -335,7 +350,7 @@ function attachAgentCommit(
 
 async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResult }): Promise<TaskRunResult> {
   const { board, options, actor, agent } = deps;
-  const base = { boardTaskId: task.boardTaskId, title: task.title };
+  const base = { boardTaskId: task.boardTaskId, title: task.title, costKnown: true };
   let claim: ReturnType<Board["claim"]>;
   try {
     claim = board.claim(task.boardTaskId, actor);
@@ -383,9 +398,11 @@ async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResul
   const branch = `deus/${worktreeId}`;
   let started = false;
   let workDir: string | undefined;
+  let baseCommit: string | undefined;
   let sessionID: string | undefined;
   let gate: GateResult | undefined;
   let cost = 0;
+  let costKnown = true;
 
   const fail = (reason: string, status: TaskRunResult["status"]): TaskRunResult => {
     const current = board.getTask(task.boardTaskId)?.status;
@@ -426,6 +443,51 @@ async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResul
       sessionID,
       gate,
       cost,
+      costKnown,
+      reason,
+    };
+  };
+
+  const stopForBudget = (reason: string): TaskRunResult => {
+    // Cost-stop is review evidence, not garbage: keep the diff, branch and
+    // worktree so a human can inspect or resume it.
+    if (!workDir) return fail("worktree is unavailable after cost budget stop", "blocked");
+    deps.preserveWorktrees.add(path.basename(workDir));
+    if (!baseCommit || !attachAgentCommit(options.projectDir, workDir, branch, baseCommit)) {
+      return fail("cannot attach a branch after cost budget stop", "blocked");
+    }
+    const kept = commitWorktree({
+      projectDir: options.projectDir,
+      workDir,
+      branch,
+      message: `deus: ${task.title} (attempt ${claim.attempt}, cost budget stopped)\n\nRun: ${options.runId}`,
+    });
+    const keptBranch =
+      kept.status === "committed" || kept.status === "existing" ? branch : undefined;
+    board.submit(
+      task.boardTaskId,
+      claim.claimToken,
+      verificationOf("failed", {
+        cost: {
+          amount: deps.budget.spent() + cost,
+          known: deps.budget.known() && costKnown,
+          cap: deps.budget.cap,
+        },
+      }),
+      {
+        summary: `cost budget stopped: ${reason}`,
+        artifacts: [...(keptBranch ? [keptBranch] : []), ...(sessionID ? [sessionID] : [])],
+      },
+    );
+    return {
+      ...base,
+      status: "review",
+      boardStatus: "review",
+      branch: keptBranch,
+      workDir,
+      sessionID,
+      cost,
+      costKnown,
       reason,
     };
   };
@@ -439,6 +501,7 @@ async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResul
         "--team-run needs a git repository with a checked-out branch",
       );
     }
+    baseCommit = prepared.baseCommit;
 
     board.start(task.boardTaskId, claim.claimToken, `${options.runId}/${task.boardTaskId}`);
     started = true;
@@ -468,6 +531,7 @@ async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResul
     });
     sessionID = execution.sessionID || undefined;
     cost = execution.cost ?? 0;
+    costKnown = isCostKnown(execution);
 
     // Even a failed session must be findable: messageTask and the board use it.
     if (sessionID) {
@@ -480,6 +544,20 @@ async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResul
 
     if (options.signal?.aborted) {
       return fail("run interrupted", "skipped");
+    }
+    if (deps.budget.cap !== undefined) {
+      const candidateKnown = deps.budget.known() && costKnown;
+      const candidateSpent = deps.budget.spent() + cost;
+      if (!candidateKnown) {
+        const reason = "cost is unknown; --max-cost cannot be enforced safely";
+        deps.budget.stop(reason);
+        return stopForBudget(reason);
+      }
+      if (candidateSpent > deps.budget.cap) {
+        const reason = `cost limit exceeded: ~$${candidateSpent.toFixed(4)} > $${deps.budget.cap.toFixed(4)}`;
+        deps.budget.stop(reason);
+        return stopForBudget(reason);
+      }
     }
     if (execution.status !== "succeeded") {
       return fail(`executor failed: ${execution.error ?? "no answer"}`, "blocked");
@@ -527,6 +605,7 @@ async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResul
         sessionID,
         gate,
         cost,
+        costKnown,
         reason: gate.error,
       };
     }
@@ -560,6 +639,7 @@ async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResul
         sessionID,
         gate,
         cost,
+        costKnown,
         reason: "no changes",
       };
     }
@@ -659,6 +739,7 @@ async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResul
           sessionID,
           gate,
           cost,
+          costKnown,
         };
       }
 
@@ -685,6 +766,7 @@ async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResul
         sessionID,
         gate,
         cost,
+        costKnown,
         reason: merge.reason ?? merge.status,
       };
     });
@@ -738,6 +820,7 @@ function recoverRunningTasks(
         title: task.title,
         status: "blocked",
         boardStatus: "blocked",
+        costKnown: true,
         reason,
         branch: branches[0],
       });
@@ -752,6 +835,7 @@ function recoverRunningTasks(
           title: task.title,
           status: "error",
           boardStatus: "running",
+          costKnown: true,
           reason: `cannot recover a task left running: ${message}`,
         });
         onProgress?.(
@@ -778,6 +862,11 @@ export async function runCodingTeam(
       "a coding team cannot mark work done without checks; add \"checks\" to deus.json",
     );
   }
+  try {
+    preflightCostCap(options.maxCost, [options.model], "team");
+  } catch (error) {
+    throw new TeamError("invalid_input", error instanceof Error ? error.message : String(error));
+  }
 
   const parallel = Math.min(
     MAX_PARALLEL,
@@ -789,6 +878,7 @@ export async function runCodingTeam(
   let leadDir: string | undefined;
   let shortRunId: string | undefined;
   let recovered: TaskRunResult[] = [];
+  const preserveWorktrees = new Set<string>();
   try {
     // Recovery comes before any other check: a run killed inside `git merge`
     // leaves a dirty tree, and the dirty check would otherwise hide the task
@@ -879,6 +969,32 @@ export async function runCodingTeam(
       return run;
     };
 
+    let workCost = 0;
+    let workCostKnown = true;
+    let leadCost = 0;
+    let leadCostKnown = true;
+    let budgetStopped = false;
+    let budgetReason: string | undefined;
+    const costNow = () => workCost + leadCost;
+    const cap = options.maxCost;
+    const budget: TeamBudget = {
+      cap,
+      spent: costNow,
+      known: () => workCostKnown && leadCostKnown,
+      stopped: () => budgetStopped,
+      stop: (reason) => {
+        budgetStopped = true;
+        budgetReason ??= reason;
+        options.onProgress?.(`cost budget stopped: ${reason}`);
+      },
+    };
+    const blockedReason = (): string | undefined => {
+      if (budgetStopped) return budgetReason ?? "cost budget stopped";
+      if (cap === undefined) return undefined;
+      if (!budget.known()) return "cost is unknown; --max-cost cannot be enforced safely";
+      if (costNow() >= cap) return `cost cap reached (~$${costNow().toFixed(4)}), stopping`;
+      return undefined;
+    };
     const baselineBox = { value: baseline };
     const deps: Deps = {
       client,
@@ -889,6 +1005,8 @@ export async function runCodingTeam(
       executor,
       mergeLock,
       count: { value: 0 },
+      budget,
+      preserveWorktrees,
     };
 
     const maxAttempts = Math.max(1, Math.trunc(options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS));
@@ -932,22 +1050,19 @@ export async function runCodingTeam(
     );
     const attempted = new Set<string>();
     const adjudicated = new Set<string>();
-    let workCost = 0;
-    let leadCost = 0;
     let rounds = 0;
-    let costCapped = false;
     let mergedThisRound = 0;
-    const costNow = () => workCost + leadCost;
-    const cap = options.maxCost;
 
     for (let round = 1; round <= maxRounds; round++) {
       // On the first round an abort still lets the pool mark every ready task
       // as skipped; the run did not touch the board, and the summary says so.
       if (round > 1 && options.signal?.aborted) break;
-      if (round > 1 && cap !== undefined && costNow() >= cap) {
-        costCapped = true;
-        options.onProgress?.(`cost cap reached (~$${costNow().toFixed(4)}), stopping`);
-        break;
+      if (round > 1) {
+        const blocked = blockedReason();
+        if (blocked) {
+          budget.stop(blocked);
+          break;
+        }
       }
 
       const ready = selectReadyTasks(board, options.teamId, options.taskIds);
@@ -964,20 +1079,23 @@ export async function runCodingTeam(
             title: task.title,
             status: "skipped",
             boardStatus: task.status,
+            costKnown: true,
             reason: "interrupted",
             lead: previous?.lead,
           });
           return;
         }
 
-        if (cap !== undefined && costNow() >= cap) {
-          costCapped = true;
+        const blocked = blockedReason();
+        if (blocked) {
+          budget.stop(blocked);
           results.set(task.boardTaskId, {
             boardTaskId: task.boardTaskId,
             title: task.title,
             status: "skipped",
             boardStatus: task.status,
-            reason: "stopped by the cost cap",
+            costKnown: true,
+            reason: blocked,
             lead: results.get(task.boardTaskId)?.lead,
           });
           return;
@@ -990,11 +1108,18 @@ export async function runCodingTeam(
         const previous = results.get(task.boardTaskId);
         results.set(task.boardTaskId, { ...result, lead: previous?.lead ?? result.lead });
         workCost += result.cost ?? 0;
+        if (result.costKnown === false) workCostKnown = false;
         if (result.status === "merged") mergedThisRound += 1;
         options.onProgress?.(
           `task ${task.boardTaskId}: ${result.status}${result.reason ? ` (${result.reason})` : ""}`,
         );
       });
+
+      if (cap !== undefined && !budget.known()) {
+        budget.stop("cost is unknown; --max-cost cannot be enforced safely");
+      } else if (cap !== undefined && costNow() > cap) {
+        budget.stop(`cost limit exceeded: ~$${costNow().toFixed(4)} > $${cap.toFixed(4)}`);
+      }
 
       // The last round has nothing to feed: a rework there would never run.
       if (!advisor || round >= maxRounds) break;
@@ -1011,9 +1136,9 @@ export async function runCodingTeam(
       let reworked = 0;
       for (const task of reviews) {
         if (options.signal?.aborted) break;
-        if (cap !== undefined && costNow() >= cap) {
-          costCapped = true;
-          options.onProgress?.(`cost cap reached (~$${costNow().toFixed(4)}), stopping`);
+        const blocked = blockedReason();
+        if (blocked) {
+          budget.stop(blocked);
           break;
         }
 
@@ -1042,7 +1167,18 @@ export async function runCodingTeam(
             deps.count.value++,
           );
           leadCost += verdict.cost ?? 0;
+          const verdictCostKnown = verdict.costKnown ?? isCostKnown({ cost: verdict.cost });
+          if (!verdictCostKnown) leadCostKnown = false;
           decision = verdict.decision;
+          if (cap !== undefined && !budget.known()) {
+            const reason = "cost is unknown; --max-cost cannot be enforced safely";
+            budget.stop(reason);
+            decision = { decision: "escalate", reason };
+          } else if (cap !== undefined && costNow() >= cap) {
+            const reason = `cost cap reached after advisor (~$${costNow().toFixed(4)} >= $${cap.toFixed(4)})`;
+            budget.stop(reason);
+            decision = { decision: "escalate", reason };
+          }
 
           const note = typeof decision.note === "string" ? decision.note.trim() : "";
           if (decision.decision === "rework" && note.length === 0) {
@@ -1144,12 +1280,14 @@ export async function runCodingTeam(
       rounds,
       cost: costNow(),
       leadCost,
-      costCapped,
+      leadCostKnown,
+      costKnown: workCostKnown && leadCostKnown,
+      costCapped: budgetStopped,
     };
   } finally {
     try {
       if (!options.keepWorktrees && shortRunId !== undefined) {
-        sweepWorktrees(projectDir, shortRunId);
+        sweepWorktrees(projectDir, shortRunId, preserveWorktrees);
       }
       if (leadDir !== undefined) fs.rmSync(leadDir, { recursive: true, force: true });
     } finally {
@@ -1174,11 +1312,11 @@ function ownWorktree(name: string, short: string): boolean {
  * deleting them could destroy someone's uncommitted work, and nobody asked for
  * a garbage collector here.
  */
-function sweepWorktrees(projectDir: string, short: string): void {
+function sweepWorktrees(projectDir: string, short: string, preserve: Set<string>): void {
   const dir = path.join(projectDir, ".deus", "worktrees");
   if (!fs.existsSync(dir)) return;
   for (const entry of fs.readdirSync(dir)) {
-    if (!ownWorktree(entry, short)) continue;
+    if (!ownWorktree(entry, short) || preserve.has(entry)) continue;
     try {
       removeWorkdir(projectDir, path.join(dir, entry));
     } catch {

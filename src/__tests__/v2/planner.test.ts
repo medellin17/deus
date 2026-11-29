@@ -157,4 +157,56 @@ void describe("generatePlan", () => {
     assert.match(outcome.error ?? "", /planner failed after 2 attempt/);
     assert.equal(outcome.execution.status, "failed");
   });
+
+  void it("does not retry the planner at exact cap equality", async () => {
+    const executor = new FakeExecutor(["not json", JSON.stringify(validPlan())]);
+    const outcome = await generatePlan(executor, { ...base, maxCost: 0.001 });
+    assert.equal(outcome.plan, undefined);
+    assert.equal(executor.calls, 1);
+    assert.match(outcome.error ?? "", /cost cap reached; not retrying planner/);
+  });
+
+  void it("stops a capped planner after an unknown-cost attempt", async () => {
+    let calls = 0;
+    const executor: Executor = {
+      async run(input) {
+        calls++;
+        return { ...execution(input, "not json"), cost: undefined, costKnown: false };
+      },
+    };
+    const outcome = await generatePlan(executor, { ...base, maxCost: 0.1 });
+    assert.equal(outcome.plan, undefined);
+    assert.equal(calls, 1);
+    assert.match(outcome.error ?? "", /cost is unknown/);
+  });
+
+  void it("keeps an unknown first attempt through a known retry and checkpoints both", async () => {
+    const replies: StepExecution[] = [];
+    const executor: Executor = {
+      async run(input) {
+        const result = execution(input, replies.length === 0 ? "not json" : JSON.stringify(validPlan()));
+        if (replies.length === 0) {
+          result.cost = undefined;
+          result.costKnown = false;
+        } else {
+          result.cost = 0.2;
+          result.costKnown = true;
+        }
+        replies.push(result);
+        return result;
+      },
+    };
+    const checkpoints: StepExecution[] = [];
+
+    const outcome = await generatePlan(executor, {
+      ...base,
+      onCheckpoint: (execution) => checkpoints.push(execution),
+    });
+    assert.ok(outcome.plan);
+    assert.equal(checkpoints.length, 2);
+    assert.equal(checkpoints[0].priorCostKnown, true);
+    assert.equal(checkpoints[1].priorCostKnown, false);
+    assert.equal(outcome.execution.priorCostKnown, false);
+    assert.equal(outcome.execution.costKnown, true);
+  });
 });

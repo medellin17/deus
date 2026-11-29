@@ -569,6 +569,16 @@ interface PlanNode {
 
 ### 10.1. Кирпич 0. Runtime P1
 
+**Статус:** завершён в рабочем дереве 2026-11-29; typecheck и 496 тестов зелёные,
+`v2:smoke` ok, live team smoke на `hungerg-free` — 2/2 done без lock. Коммит не создан.
+Артефакты: `tasks/2026-11-28-deus-runtime-p1/`.
+
+**Runtime P1b:** завершён в рабочем дереве 2026-11-29. Outbox schema v4, durable batch intent,
+same-id prompt retry и `pending/known/unknown` cost states закрыты; 510 тестов, typecheck,
+`v2:smoke` и live same-id probe зелёные. Коммит не создан. Артефакты:
+`tasks/2026-11-29-deus-runtime-p1b/`. Оптимизация followUp polling осталась отдельным
+performance follow-up.
+
 **DoD:**
 
 - медленный check (10 с) + две параллельные задачи: ни одна не получает ложный `step timed out`;

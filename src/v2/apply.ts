@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { applyBaseline, runGate } from "./gate.ts";
+import { isCostKnown } from "./pricing.ts";
+import { isRunCostKnown } from "./pipeline.ts";
 import {
   attemptMerge,
   branchExists,
@@ -158,15 +160,22 @@ async function resolveConflicts(
     return { ok: false, resolution, reason: "run interrupted after conflict resolution" };
   }
 
-  if (
-    resolver.maxCost !== undefined &&
-    (state.cost ?? 0) + (resolution.cost ?? 0) > resolver.maxCost
-  ) {
-    return {
-      ok: false,
-      resolution,
-      reason: `cost limit exceeded during conflict resolution: $${((state.cost ?? 0) + (resolution.cost ?? 0)).toFixed(4)} > $${resolver.maxCost.toFixed(4)}`,
-    };
+  if (resolver.maxCost !== undefined) {
+    const spent = (state.cost ?? 0) + (resolution.cost ?? 0);
+    if (!isRunCostKnown(state) || !isCostKnown(resolution)) {
+      return {
+        ok: false,
+        resolution,
+        reason: "cost is unknown; --max-cost cannot be enforced safely during conflict resolution",
+      };
+    }
+    if (spent > resolver.maxCost) {
+      return {
+        ok: false,
+        resolution,
+        reason: `cost limit exceeded during conflict resolution: ~$${spent.toFixed(4)} > $${resolver.maxCost.toFixed(4)}`,
+      };
+    }
   }
 
   const outside = modifiedFiles(projectDir).filter((file) => !conflicts.includes(file));
@@ -286,6 +295,10 @@ async function resolveConflicts(
  */
 export async function applyRun(options: ApplyOptions): Promise<ApplyResult> {
   const { projectDir, workDir, state } = options;
+
+  if (options.resolve?.maxCost === 0) {
+    return { status: "skipped", reason: "conflict resolution: --max-cost 0 starts no work" };
+  }
 
   if (!state.worktree) {
     return { status: "skipped", reason: "run did not use a worktree" };
@@ -451,6 +464,10 @@ export async function applyRun(options: ApplyOptions): Promise<ApplyResult> {
       mergeCommand,
       aborted: true,
     };
+  }
+
+  if (options.resolve?.maxCost !== undefined && !isRunCostKnown(state)) {
+    return branchResult("checkpoint cost is unknown; --max-cost cannot be enforced safely");
   }
 
   const headBeforeMerge = revParse(projectDir, "HEAD");

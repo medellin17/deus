@@ -2,6 +2,13 @@ import fs from "node:fs";
 
 import type { OpenCodeClient } from "./client.ts";
 import type { Board } from "./board.ts";
+import {
+  DEFAULT_HTTP_TIMEOUT_MS,
+  RequestAbortedError,
+  RequestTimeoutError,
+  sleepWithDeadline,
+  withRequestDeadline,
+} from "./http.ts";
 import { estimateCost } from "./pricing.ts";
 import { runDirFor } from "./pipeline.ts";
 import type { TokenUsage } from "./types.ts";
@@ -22,6 +29,8 @@ export interface SessionAddress {
 export interface FollowUpInput {
   sessionID: string;
   text: string;
+  /** Stable service message id. Reusing it makes prompt admission idempotent. */
+  id?: string;
   /** Default 120 s. Non-finite or non-positive values fall back to the default. */
   timeoutMs?: number;
   /** Default 60 s after our message is admitted. */
@@ -31,6 +40,10 @@ export interface FollowUpInput {
   /** Needed to price a turn when the provider reports no cost. */
   model?: string;
   signal?: AbortSignal;
+  /** Per-call HTTP deadline, clamped to the absolute follow-up deadline. */
+  httpTimeoutMs?: number;
+  /** Optional earlier absolute deadline, e.g. the remaining wake-wave budget. */
+  deadlineAt?: number;
 }
 
 export interface FollowUpResult {
@@ -48,6 +61,10 @@ export interface FollowUpResult {
   sessionID: string;
   /** True once the service accepted the message, even if the answer timed out. */
   delivered?: boolean;
+  /** The prompt was started, but timeout/abort left its acceptance unknown. */
+  deliveryUnknown?: boolean;
+  /** Stable id when supplied, otherwise the id returned by the service. */
+  promptId?: string;
   /** What the service actually did: steer or queue. */
   delivery?: "steer" | "queue";
   /** Set when a board event was requested. */
@@ -78,8 +95,10 @@ interface Snapshot extends Baseline {
   ids: Set<string>;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+interface RequestContext {
+  signal?: AbortSignal;
+  deadlineAt: number;
+  httpTimeoutMs: number;
 }
 
 function normalizeMs(value: number | undefined, fallback: number): number {
@@ -154,14 +173,31 @@ function deltaTokens(
 async function listMessages(
   client: OpenCodeClient,
   sessionID: string,
+  context: RequestContext,
 ): Promise<MessageLike[]> {
-  const response = await client.message.list({ sessionID, order: "asc" });
+  const response = await withRequestDeadline(
+    context.signal,
+    context.deadlineAt,
+    context.httpTimeoutMs,
+    "message.list",
+    (signal) => client.message.list({ sessionID, order: "asc" }, { signal }),
+  );
   return (response.data as unknown[]).filter(isMessage);
 }
 
-async function snapshot(client: OpenCodeClient, sessionID: string): Promise<Snapshot> {
-  const info = await client.session.get({ sessionID });
-  const messages = await listMessages(client, sessionID);
+async function snapshot(
+  client: OpenCodeClient,
+  sessionID: string,
+  context: RequestContext,
+): Promise<Snapshot> {
+  const info = await withRequestDeadline(
+    context.signal,
+    context.deadlineAt,
+    context.httpTimeoutMs,
+    "session.get(snapshot)",
+    (signal) => client.session.get({ sessionID }, { signal }),
+  );
+  const messages = await listMessages(client, sessionID, context);
   return {
     cost: info.cost ?? 0,
     tokens: info.tokens ? toTokens(info.tokens) : undefined,
@@ -265,20 +301,22 @@ async function finish(
   model: string | undefined,
   delivered: boolean,
   delivery: "steer" | "queue" | undefined,
+  context: RequestContext,
 ): Promise<FollowUpResult> {
   let cost: number | undefined;
   let tokens: TokenUsage | undefined;
 
   try {
-    const after = await client.session.get({ sessionID });
+    const after = await withRequestDeadline(
+      context.signal,
+      context.deadlineAt,
+      context.httpTimeoutMs,
+      "session.get(finish)",
+      (signal) => client.session.get({ sessionID }, { signal }),
+    );
     tokens = deltaTokens(after.tokens ? toTokens(after.tokens) : undefined, baseline.tokens);
     const reported = Math.max(0, (after.cost ?? 0) - baseline.cost);
-    cost =
-      reported > 0
-        ? reported
-        : model && tokens
-          ? estimateCost(model, tokens)
-          : 0;
+    cost = reported > 0 ? reported : model && tokens ? estimateCost(model, tokens) : undefined;
   } catch {
     // The answer arrived; a failed metadata read must not discard it.
   }
@@ -309,17 +347,31 @@ export async function followUp(
     return { status: "failed", sessionID, error: "aborted before sending" };
   }
 
+  const started = Date.now();
   const timeoutMs = normalizeMs(input.timeoutMs, DEFAULT_FOLLOWUP_TIMEOUT_MS);
   const firstOutputMs = normalizeMs(input.firstOutputMs, DEFAULT_FIRST_OUTPUT_MS);
+  const requestedDeadline = Number.isFinite(input.deadlineAt)
+    ? (input.deadlineAt as number)
+    : started + timeoutMs;
+  const deadlineAt = Math.min(requestedDeadline, started + timeoutMs);
+  const context: RequestContext = {
+    signal: input.signal,
+    deadlineAt,
+    httpTimeoutMs: input.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS,
+  };
 
   let before: Snapshot;
   try {
-    before = await snapshot(client, sessionID);
+    before = await snapshot(client, sessionID, context);
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
     return {
       status: "failed",
       sessionID,
-      error: `session not found or unreadable: ${error instanceof Error ? error.message : String(error)}`,
+      error:
+        error instanceof RequestTimeoutError
+          ? `follow-up timed out before sending: ${message}`
+          : `session not found or unreadable: ${message}`,
     };
   }
 
@@ -327,16 +379,27 @@ export async function followUp(
     | { id?: string; delivery?: "steer" | "queue"; time?: { created?: number } }
     | undefined;
   try {
-    inbox = (await client.session.prompt({
-      sessionID,
-      text: input.text,
-      delivery: "queue",
-    })) as { id?: string; delivery?: "steer" | "queue"; time?: { created?: number } };
+    inbox = (await withRequestDeadline(
+      input.signal,
+      deadlineAt,
+      context.httpTimeoutMs,
+      "session.prompt",
+      (signal) =>
+        client.session.prompt(
+          { sessionID, id: input.id, text: input.text, delivery: "queue" },
+          { signal },
+        ),
+    )) as { id?: string; delivery?: "steer" | "queue"; time?: { created?: number } };
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const deliveryUnknown =
+      error instanceof RequestTimeoutError || error instanceof RequestAbortedError;
     return {
       status: "failed",
       sessionID,
-      error: error instanceof Error ? error.message : String(error),
+      error: deliveryUnknown ? `prompt delivery unknown: ${message}` : message,
+      deliveryUnknown: deliveryUnknown || undefined,
+      promptId: input.id,
     };
   }
 
@@ -344,10 +407,15 @@ export async function followUp(
   const delivery = inbox?.delivery;
 
   if (input.wait === false) {
-    return { status: "queued", sessionID, delivered, delivery };
+    return {
+      status: "queued",
+      sessionID,
+      delivered,
+      delivery,
+      promptId: input.id ?? inbox?.id,
+    };
   }
 
-  const started = Date.now();
   let boundary = -1;
   let boundaryAt = 0;
   // Cost/tokens as of the boundary: the previous turn's spending must not be
@@ -355,7 +423,7 @@ export async function followUp(
   let baseline: Baseline = { cost: before.cost, tokens: before.tokens };
   let consecutiveErrors = 0;
 
-  while (Date.now() - started < timeoutMs) {
+  while (Date.now() < deadlineAt) {
     if (input.signal?.aborted) {
       return {
         status: "failed",
@@ -368,25 +436,64 @@ export async function followUp(
 
     let messages: MessageLike[];
     try {
-      messages = await listMessages(client, sessionID);
+      messages = await listMessages(client, sessionID, context);
       consecutiveErrors = 0;
     } catch (error) {
+      if (error instanceof RequestAbortedError) {
+        return {
+          status: "failed",
+          sessionID,
+          delivered,
+          delivery,
+          error: "aborted while waiting; the message was already delivered",
+        };
+      }
+      if (error instanceof RequestTimeoutError && Date.now() >= deadlineAt) break;
+
       consecutiveErrors++;
       if (consecutiveErrors >= MAX_CONSECUTIVE_LIST_ERRORS) {
         try {
-          await client.session.get({ sessionID });
+          await withRequestDeadline(
+            input.signal,
+            deadlineAt,
+            context.httpTimeoutMs,
+            "session.get(probe)",
+            (signal) => client.session.get({ sessionID }, { signal }),
+          );
           consecutiveErrors = 0;
-        } catch {
+        } catch (probeError) {
+          if (probeError instanceof RequestAbortedError) {
+            return {
+              status: "failed",
+              sessionID,
+              delivered,
+              delivery,
+              error: "aborted while waiting; the message was already delivered",
+            };
+          }
+          if (probeError instanceof RequestTimeoutError && Date.now() >= deadlineAt) break;
           return {
             status: "failed",
             sessionID,
             delivered,
             delivery,
-            error: `session not found: ${error instanceof Error ? error.message : String(error)}`,
+            error: `session not found: ${
+              probeError instanceof Error ? probeError.message : String(probeError)
+            }`,
           };
         }
       }
-      await sleep(POLL_MS);
+      try {
+        await sleepWithDeadline(POLL_MS, input.signal, deadlineAt, "follow-up poll");
+      } catch {
+        return {
+          status: "failed",
+          sessionID,
+          delivered,
+          delivery,
+          error: "aborted while waiting; the message was already delivered",
+        };
+      }
       continue;
     }
 
@@ -395,12 +502,27 @@ export async function followUp(
       if (boundary >= 0) {
         boundaryAt = Date.now();
         try {
-          const info = await client.session.get({ sessionID });
+          const info = await withRequestDeadline(
+            input.signal,
+            deadlineAt,
+            context.httpTimeoutMs,
+            "session.get(boundary)",
+            (signal) => client.session.get({ sessionID }, { signal }),
+          );
           baseline = {
             cost: info.cost ?? before.cost,
             tokens: info.tokens ? toTokens(info.tokens) : before.tokens,
           };
-        } catch {
+        } catch (error) {
+          if (error instanceof RequestAbortedError) {
+            return {
+              status: "failed",
+              sessionID,
+              delivered,
+              delivery,
+              error: "aborted while waiting; the message was already delivered",
+            };
+          }
           // Keep the pre-turn baseline; the delta is then slightly wide, but the
           // answer itself is unaffected.
         }
@@ -408,7 +530,17 @@ export async function followUp(
     }
 
     if (boundary === -1) {
-      await sleep(POLL_MS);
+      try {
+        await sleepWithDeadline(POLL_MS, input.signal, deadlineAt, "follow-up poll");
+      } catch {
+        return {
+          status: "failed",
+          sessionID,
+          delivered,
+          delivery,
+          error: "aborted while waiting; the message was already delivered",
+        };
+      }
       continue;
     }
 
@@ -450,20 +582,36 @@ export async function followUp(
           error: "empty assistant response",
         };
       }
-      return finish(client, sessionID, baseline, text, input.model, delivered, delivery);
+      return finish(client, sessionID, baseline, text, input.model, delivered, delivery, context);
     }
 
+    if (Date.now() >= deadlineAt) break;
     if (Date.now() - boundaryAt > firstOutputMs) {
       let grew = false;
       try {
-        const info = await client.session.get({ sessionID });
+        const info = await withRequestDeadline(
+          input.signal,
+          deadlineAt,
+          context.httpTimeoutMs,
+          "session.get(progress)",
+          (signal) => client.session.get({ sessionID }, { signal }),
+        );
         const current = info.tokens ? toTokens(info.tokens) : undefined;
         grew = tokenTotal(current) > tokenTotal(baseline.tokens);
-      } catch {
+      } catch (error) {
+        if (error instanceof RequestAbortedError) {
+          return {
+            status: "failed",
+            sessionID,
+            delivered,
+            delivery,
+            error: "aborted while waiting; the message was already delivered",
+          };
+        }
         grew = false;
       }
       // Either a fresh assistant message or token growth counts as progress.
-      if (!grew && answers.length === 0) {
+      if (!grew && answers.length === 0 && Date.now() < deadlineAt) {
         return {
           status: "failed",
           sessionID,
@@ -474,7 +622,17 @@ export async function followUp(
       }
     }
 
-    await sleep(POLL_MS);
+    try {
+      await sleepWithDeadline(POLL_MS, input.signal, deadlineAt, "follow-up poll");
+    } catch {
+      return {
+        status: "failed",
+        sessionID,
+        delivered,
+        delivery,
+        error: "aborted while waiting; the message was already delivered",
+      };
+    }
   }
 
   return {
@@ -482,7 +640,7 @@ export async function followUp(
     sessionID,
     delivered,
     delivery,
-    error: `follow-up timed out after ${formatWindow(timeoutMs)}; the message may still be queued`,
+    error: `follow-up timed out after ${formatWindow(Math.max(1, deadlineAt - started))}; the message may still be queued`,
   };
 }
 
@@ -598,6 +756,8 @@ export interface MessageTaskInput {
   firstOutputMs?: number;
   model?: string;
   signal?: AbortSignal;
+  httpTimeoutMs?: number;
+  deadlineAt?: number;
   /** Optional board: a delivered message is recorded as `task/message`. */
   board?: Board;
   /** Required together with `board`; without it the event is skipped loudly. */
@@ -631,6 +791,8 @@ export async function messageTask(
     firstOutputMs: input.firstOutputMs,
     model: input.model,
     signal: input.signal,
+    httpTimeoutMs: input.httpTimeoutMs,
+    deadlineAt: input.deadlineAt,
   });
 
   if (input.board && result.delivered) {

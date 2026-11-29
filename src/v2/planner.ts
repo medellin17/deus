@@ -1,4 +1,5 @@
 import { READ_ONLY_RULES } from "./pipelines.ts";
+import { isCostKnown, preflightCostCap } from "./pricing.ts";
 import type { Executor, PipelineStepDef, PlanStep, StepExecution } from "./types.ts";
 
 export const PLANNER_STEP_ID = "planner";
@@ -26,8 +27,13 @@ export interface PlannerOptions {
   runId: string;
   timeoutMs: number;
   maxAttempts?: number;
+  priorCost?: number;
+  priorCostKnown?: boolean;
+  maxCost?: number;
   signal?: AbortSignal;
   onAttempt?: (attempt: number) => void;
+  /** Persist each paid attempt before a retry can start. */
+  onCheckpoint?: (execution: StepExecution) => void;
 }
 
 export interface PlannerInput {
@@ -201,11 +207,21 @@ export async function generatePlan(
   };
 
   const maxAttempts = Math.max(1, options.maxAttempts ?? 2);
-  let priorCost = 0;
+  let priorCost = options.priorCost ?? 0;
+  let priorCostKnown = options.priorCostKnown ?? true;
   let feedback = "";
   let last: StepExecution | undefined;
+  preflightCostCap(options.maxCost, [], "planner");
+  if (options.maxCost !== undefined && !priorCostKnown) {
+    throw new Error("planner: prior cost is unknown; --max-cost cannot be enforced safely");
+  }
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (options.maxCost !== undefined && priorCost >= options.maxCost && last) {
+      last.status = "failed";
+      last.error = `cost cap reached; not retrying planner: ~$${priorCost.toFixed(4)} >= $${options.maxCost.toFixed(4)}`;
+      return { execution: last, error: last.error };
+    }
     options.onAttempt?.(attempt);
 
     const execution = await executor.run({
@@ -221,8 +237,25 @@ export async function generatePlan(
     });
 
     execution.attempt = attempt;
+    execution.costKnown = isCostKnown(execution);
     execution.priorCost = priorCost;
+    execution.priorCostKnown = priorCostKnown;
     last = execution;
+    options.onCheckpoint?.(execution);
+
+    if (options.maxCost !== undefined) {
+      const spent = priorCost + (execution.cost ?? 0);
+      if (!execution.costKnown) {
+        execution.status = "failed";
+        execution.error = "cost is unknown; --max-cost cannot be enforced safely";
+        return { execution, error: execution.error };
+      }
+      if (spent > options.maxCost) {
+        execution.status = "failed";
+        execution.error = `cost limit exceeded: ~$${spent.toFixed(4)} > $${options.maxCost.toFixed(4)}`;
+        return { execution, error: execution.error };
+      }
+    }
 
     if (execution.status !== "succeeded") {
       return { execution, error: execution.error ?? "planner step failed" };
@@ -234,6 +267,7 @@ export async function generatePlan(
     } catch (error) {
       feedback = error instanceof Error ? error.message : String(error);
       priorCost += execution.cost ?? 0;
+      priorCostKnown = priorCostKnown && execution.costKnown === true;
     }
   }
 

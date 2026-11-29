@@ -1,7 +1,7 @@
 # SPEC: Deus V2 — пятиролевой pipeline, model routing, teams и bounded swarm
 
 > Task: 2026-11-29-deus-orchestration
-> Status: draft — queued behind Runtime P1 (R2–R4)
+> Status: draft — queued behind Runtime P1/P1b commit decision
 > Дата: 2026-11-29
 > Проект: deus V2 runner (`src/v2`)
 
@@ -23,8 +23,8 @@ checkpoints и coding teams, но не реализует рабочий про�
 - swarm отсутствует; peer-to-peer swarm явно вынесен в non-goals предыдущей дорожной карты;
 - team-run не применяет custom permission policy и не поддерживает resume.
 
-Runtime P1 сейчас активен и частично завершён. R2–R4 обязательны до включения
-долгих team/swarm-прогонов.
+Runtime P1 и P1b реализованы и верифицированы в рабочем дереве. Они являются базой для
+долгих team/swarm-прогонов; коммит остаётся отдельным решением пользователя.
 
 ## 2. Пользователи и сценарии
 
@@ -175,7 +175,7 @@ evidence: [...]
 ## 6. Ограничения
 
 - TypeScript, Node.js 20+, OpenCode V2.
-- Runtime P1 R2–R4 должны быть закрыты до production team/swarm.
+- Runtime P1 и P1b должны быть приняты/закоммичены до production team/swarm.
 - Новые зависимости не добавляются без отдельного обоснования.
 - По умолчанию поведение существующих pipeline и team-run сохраняется.
 - Permission policy остаётся предохранителем, а не sandbox.
@@ -234,7 +234,7 @@ evidence: [...]
   конфликтующие файлы должны сериализоваться.
 - **SPEC approval в non-interactive runner:** нужен checkpoint/resume, а не
   блокирующее ожидание внутри модели.
-- **Runtime P1 dependency:** до R2–R4 team/swarm считаются экспериментальными.
+- **Runtime dependency:** до принятия P1/P1b team/swarm считаются экспериментальными.
 
 Открытых вопросов по целевому поведению нет. Точные поля конфига и схема verdict
 будут зафиксированы в PLAN.md после активации SPEC.
@@ -251,6 +251,6 @@ evidence: [...]
 
 ## 11. Активация
 
-SPEC активируется после завершения Runtime P1 R2–R4. Тогда файл переносится в
-корень `deus/SPEC.md`, Runtime P1 архивируется со статусом `done`, а для этой
-задачи создаётся `PLAN.md` и независимое plan review.
+SPEC активируется после решения по коммиту Runtime P1/P1b. Тогда файл переносится в
+корень `deus/SPEC.md`, а для этой задачи создаётся `PLAN.md` и plan review. Runtime P1/P1b
+уже архивированы со статусом `done` в `tasks/`.

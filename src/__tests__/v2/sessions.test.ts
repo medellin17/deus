@@ -84,15 +84,16 @@ function fakeClient(options: FakeOptions = {}) {
   const tokenSeq = options.tokenSeq ?? [10, 60, 110];
   const costSeq = options.costSeq ?? [0.1, 0.15, 0.25];
 
-  const calls = { prompt: [] as string[], list: 0, get: 0 };
+  const calls = { prompt: [] as string[], promptIds: [] as string[], list: 0, get: 0 };
   let sent = false;
 
   const client = {
     session: {
-      prompt: async (input: { text: string }) => {
+      prompt: async (input: { id?: string; text: string }) => {
         if (options.promptError) throw new Error(options.promptError);
         sent = true;
         calls.prompt.push(input.text);
+        calls.promptIds.push(input.id ?? "");
         return inbox ?? undefined;
       },
       get: async () => {
@@ -284,6 +285,21 @@ void describe("followUp", () => {
     assert.equal(result.delivery, "queue");
     assert.deepEqual(calls.prompt, ["later"]);
     assert.equal(calls.list, 1);
+  });
+
+  void it("passes a stable prompt id to the service and returns it", async () => {
+    const { client, calls } = fakeClient();
+
+    const result = await followUp(client, {
+      sessionID: "ses-1",
+      id: "msg_stable_123",
+      text: "later",
+      wait: false,
+    });
+
+    assert.equal(result.status, "queued");
+    assert.equal(result.promptId, "msg_stable_123");
+    assert.deepEqual(calls.promptIds, ["msg_stable_123"]);
   });
 
   void it("reports a silent provider after the first-output window", async () => {
@@ -624,6 +640,154 @@ void describe("followUp", () => {
 
   void it("has a sane default timeout", () => {
     assert.equal(DEFAULT_FOLLOWUP_TIMEOUT_MS, 120_000);
+  });
+
+  void it("starts the absolute deadline before the snapshot", async () => {
+    let prompts = 0;
+    const client = {
+      session: {
+        get: () => new Promise<never>(() => undefined),
+        prompt: async () => {
+          prompts++;
+          return undefined;
+        },
+      },
+      message: { list: async () => ({ data: [] }) },
+    } as unknown as OpenCodeClient;
+
+    const started = Date.now();
+    const result = await followUp(client, {
+      sessionID: "ses-slow",
+      text: "hi",
+      timeoutMs: 50,
+      httpTimeoutMs: 1_000,
+    });
+    assert.ok(Date.now() - started < 400);
+    assert.equal(result.status, "failed");
+    assert.match(result.error ?? "", /timed out before sending/);
+    assert.equal(prompts, 0);
+    assert.equal(result.deliveryUnknown, undefined);
+  });
+
+  void it("marks a prompt timeout as delivery unknown", async () => {
+    const client = {
+      session: {
+        get: async () => ({ cost: 0, tokens: tokens(0) }),
+        prompt: () => new Promise<never>(() => undefined),
+      },
+      message: { list: async () => ({ data: [] }) },
+    } as unknown as OpenCodeClient;
+
+    const started = Date.now();
+    const result = await followUp(client, {
+      sessionID: "ses-prompt",
+      text: "hi",
+      timeoutMs: 50,
+      httpTimeoutMs: 1_000,
+    });
+    assert.ok(Date.now() - started < 400);
+    assert.equal(result.status, "failed");
+    assert.equal(result.deliveryUnknown, true);
+    assert.equal(result.delivered, undefined);
+    assert.match(result.error ?? "", /prompt delivery unknown/);
+  });
+
+  void it("bounds the final metadata read without discarding an answer", async () => {
+    let gets = 0;
+    let lists = 0;
+    const client = {
+      session: {
+        prompt: async () => ({ id: "u2", delivery: "queue", time: { created: 2 } }),
+        get: async () => {
+          gets++;
+          if (gets === 3) return new Promise<never>(() => undefined);
+          return { cost: 0, tokens: tokens(gets) };
+        },
+      },
+      message: {
+        list: async () => ({
+          data:
+            lists++ === 0
+              ? [user("u1", "one")]
+              : [user("u1", "one"), user("u2", "say two", 2), assistant("a2", "two")],
+        }),
+      },
+    } as unknown as OpenCodeClient;
+
+    const started = Date.now();
+    const result = await followUp(client, {
+      sessionID: "ses-finish",
+      text: "say two",
+      timeoutMs: 80,
+      httpTimeoutMs: 1_000,
+    });
+    assert.ok(Date.now() - started < 400);
+    assert.equal(result.status, "completed");
+    assert.equal(result.text, "two");
+    assert.equal(result.cost, undefined);
+  });
+
+  void it("honours abort during the boundary metadata read", async () => {
+    let gets = 0;
+    let lists = 0;
+    const client = {
+      session: {
+        prompt: async () => ({ id: "u2", delivery: "queue", time: { created: 2 } }),
+        get: async () => {
+          gets++;
+          if (gets === 2) return new Promise<never>(() => undefined);
+          return { cost: 0, tokens: tokens(0) };
+        },
+      },
+      message: {
+        list: async () => ({
+          data:
+            lists++ === 0
+              ? [user("u1", "one")]
+              : [user("u1", "one"), user("u2", "say two", 2), assistant("a2", "two")],
+        }),
+      },
+    } as unknown as OpenCodeClient;
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 20);
+
+    const result = await followUp(client, {
+      sessionID: "ses-boundary-abort",
+      text: "say two",
+      timeoutMs: 1_000,
+      signal: controller.signal,
+    });
+    assert.equal(result.status, "failed");
+    assert.equal(result.delivered, true);
+    assert.match(result.error ?? "", /aborted while waiting/);
+  });
+
+  void it("keeps a delivered prompt distinct from a timed-out prompt call", async () => {
+    let lists = 0;
+    const client = {
+      session: {
+        prompt: async () => ({ id: "u2", delivery: "queue", time: { created: 2 } }),
+        get: async () => ({ cost: 0, tokens: tokens(0) }),
+      },
+      message: {
+        list: async () => {
+          lists++;
+          if (lists > 1) return new Promise<never>(() => undefined);
+          return { data: [user("u1", "one")] };
+        },
+      },
+    } as unknown as OpenCodeClient;
+
+    const result = await followUp(client, {
+      sessionID: "ses-poll",
+      text: "say two",
+      timeoutMs: 50,
+      httpTimeoutMs: 1_000,
+    });
+    assert.equal(result.status, "failed");
+    assert.equal(result.delivered, true);
+    assert.equal(result.deliveryUnknown, undefined);
+    assert.match(result.error ?? "", /timed out/);
   });
 });
 

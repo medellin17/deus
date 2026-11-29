@@ -78,10 +78,16 @@ export interface StepExecution {
   tokens?: TokenUsage;
   cost?: number;
   costEstimated?: boolean;
+  /** False when provider data and model price cannot establish this attempt's cost. */
+  costKnown?: boolean;
   /** 1-based attempt number when the step runs behind a gate. */
   attempt?: number;
   /** Cost of the failed attempts that preceded this one. */
   priorCost?: number;
+  /** Aggregate knowledge of all attempts carried into this one. */
+  priorCostKnown?: boolean;
+  /** The prompt call was started but its acceptance could not be confirmed. */
+  deliveryUnknown?: boolean;
   /** Project checks that ran after this step. */
   gate?: GateResult;
   startedAt: string;
@@ -128,6 +134,8 @@ export interface RunState {
   status: "running" | "succeeded" | "failed" | "interrupted";
   error?: string;
   cost?: number;
+  /** Aggregate cost knowledge across steps, planner and conflict resolution. */
+  costKnown?: boolean;
   /** Checks on the untouched worktree, used to ignore pre-existing failures. */
   baseline?: GateResult;
   /** Plan produced by the planner; also used to rebuild steps on resume. */

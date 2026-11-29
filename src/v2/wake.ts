@@ -5,7 +5,14 @@ import path from "node:path";
 import type Database from "better-sqlite3";
 
 import type { OpenCodeClient } from "./client.ts";
-import { estimateCost } from "./pricing.ts";
+import {
+  DEFAULT_CLEANUP_TIMEOUT_MS,
+  DEFAULT_HTTP_TIMEOUT_MS,
+  remainingMs,
+  sleepWithDeadline,
+  withRequestDeadline,
+} from "./http.ts";
+import { estimateCost, hasModelPrice, isFreeModel } from "./pricing.ts";
 import type { TokenUsage } from "./types.ts";
 import { followUp, type SessionAddress } from "./sessions.ts";
 import { openStore, openStoreReadonly } from "./store.ts";
@@ -16,6 +23,10 @@ const MAX_LEASE_MS = 600_000;
 const MAX_ATTEMPTS = 5;
 const BACKOFF_BASE_MS = 60_000;
 const DEFER_MS = 60_000;
+const OUTBOX_COMMIT_TIMEOUT_MS = DEFAULT_CLEANUP_TIMEOUT_MS;
+const LEASE_MARGIN_MS = 1_000;
+// sessionBaseline + followUp snapshot (get/list) + prompt.
+const HTTP_CALLS_PER_DELIVERY = 4;
 
 export const DEFAULT_MAX_COST = 1;
 export const DEFAULT_MAX_STEPS = 20;
@@ -25,6 +36,7 @@ const MAX_BATCH = 10;
 
 export type WakeStatus = "pending" | "delivered" | "failed" | "expired" | "cancelled";
 export type WakeEventType = "task/review-ready" | "task/blocked";
+export type WakeCostState = "pending" | "known" | "unknown";
 
 export interface WakeEvent {
   wakeEventId: string;
@@ -39,12 +51,37 @@ export interface WakeEvent {
   availableAt: string;
   deadlineAt: string;
   batchId?: string;
+  promptId?: string;
+  model?: string;
+  costState?: WakeCostState;
   costBaseline?: number;
   cost?: number;
   lastError?: string;
   outcome?: string;
   createdAt: string;
   deliveredAt?: string;
+}
+
+export interface WakeBaseline {
+  cost: number;
+  tokens?: TokenUsage;
+  model?: string;
+}
+
+export interface WakeDelivery {
+  batchId: string;
+  promptId: string;
+  recipient: SessionAddress;
+  text: string;
+  baseline?: WakeBaseline;
+}
+
+export interface PrepareDeliveryInput {
+  eventIds: string[];
+  claimToken: string;
+  recipient: SessionAddress;
+  text: string;
+  baseline?: WakeBaseline;
 }
 
 export interface EnqueueInput {
@@ -68,6 +105,15 @@ export interface ClaimOptions {
 export interface Claim {
   events: WakeEvent[];
   claimToken: string;
+  /** Present when this claim resumes a batch prepared before a crash. */
+  delivery?: WakeDelivery;
+}
+
+export interface WakeCostSummary {
+  state: WakeCostState;
+  cost: number;
+  pendingBatches: number;
+  unknownBatches: number;
 }
 
 export interface WakeStats {
@@ -78,6 +124,10 @@ export interface WakeStats {
   cancelled: number;
   /** Lifetime reconciled cost; use `costOf` for a specific wave. */
   knownCost: number;
+  /** Delivered batches whose cost is not known yet. */
+  pendingCostBatches: number;
+  /** Delivered batches whose cost could not be established. */
+  unknownCostBatches: number;
   nextAt?: string;
 }
 
@@ -85,13 +135,12 @@ export interface WakeQueue {
   readonly projectDir: string;
   enqueue(input: EnqueueInput): WakeEvent;
   claim(options?: ClaimOptions): Claim | null;
-  complete(
-    eventIds: string[],
-    claimToken: string,
-    costBaseline?: number,
-    tokensBaseline?: TokenUsage,
-  ): void;
+  /** Persists the exact prompt before the first network side effect. */
+  prepareDelivery(input: PrepareDeliveryInput): WakeDelivery;
+  complete(eventIds: string[], claimToken: string): void;
   fail(eventIds: string[], claimToken: string, error: string): void;
+  /** Extends a live claim while delivery/outbox finalization is in progress. */
+  renew(eventIds: string[], claimToken: string, leaseMs: number): void;
   /** Releases the claim and retries later without spending an attempt. */
   defer(eventIds: string[], claimToken: string, reason: string, delayMs?: number): void;
   /** Rewrites the recipient of a not-yet-delivered event (e.g. lead registered late). */
@@ -99,9 +148,16 @@ export interface WakeQueue {
   /** Points every pending event without a recipient at it, making them deliverable now. */
   retargetUnaddressed(recipient: SessionAddress): number;
   /** Fills `cost` once per batch, from the session cost since the baseline. */
-  reconcileCosts(client: OpenCodeClient, limit?: number, eventIds?: string[]): Promise<number>;
+  reconcileCosts(
+    client: OpenCodeClient,
+    limit?: number,
+    eventIds?: string[],
+    options?: WakeRequestOptions,
+  ): Promise<number>;
   /** Sum of reconciled cost for the given events. */
   costOf(eventIds: string[]): number;
+  /** Cost state and known subtotal for the given events. */
+  costSummaryOf(eventIds: string[]): WakeCostSummary;
   stats(): WakeStats;
   list(filter?: { status?: WakeStatus; limit?: number }): WakeEvent[];
   close(): void;
@@ -131,6 +187,47 @@ interface WakeRow {
   delivered_at: string | null;
 }
 
+export interface WakeBatchRow {
+  batch_id: string;
+  prompt_id: string;
+  recipient_json: string;
+  prompt_text: string;
+  cost_baseline: number | null;
+  tokens_baseline_json: string | null;
+  model_ref: string | null;
+  cost_state: WakeCostState;
+  cost: number | null;
+  cost_error: string | null;
+  created_at: string;
+  delivered_at: string | null;
+}
+
+interface WakeListRow extends WakeRow {
+  prompt_id?: string | null;
+  model_ref?: string | null;
+  cost_state?: WakeCostState | null;
+  batch_cost?: number | null;
+}
+
+function legacyCostState(row: WakeRow): WakeCostState | undefined {
+  if (row.status !== "delivered") return undefined;
+  if (row.cost !== null) return "known";
+  return row.cost_baseline === null ? "unknown" : "pending";
+}
+
+export class WakeClaimLostError extends Error {
+  constructor(eventId: string) {
+    super(`wake: claim token does not own ${eventId}`);
+    this.name = "WakeClaimLostError";
+  }
+}
+
+interface WakeRequestOptions {
+  signal?: AbortSignal;
+  deadlineAt?: number;
+  httpTimeoutMs?: number;
+}
+
 export interface WaveOptions {
   /**
    * Soft limit: stops a wave when the reconciled cost of the events it already
@@ -144,6 +241,7 @@ export interface WaveOptions {
   reconcileLimit?: number;
   coalesceMs?: number;
   signal?: AbortSignal;
+  httpTimeoutMs?: number;
   /** Report what would be delivered without sending anything. */
   dryRun?: boolean;
 }
@@ -156,10 +254,16 @@ export interface WaveResult {
   failed: number;
   expired: number;
   skipped: number;
-  /** Reconciled cost of the events this wave delivered. */
+  /** Known reconciled cost subtotal of the events this wave delivered. */
   cost: number;
+  /** Whether this wave's delivered cost is fully known. */
+  costState: WakeCostState;
+  /** Non-fatal diagnostics, including unknown cost. */
+  warnings: string[];
   outcome: "done" | "budget_exhausted" | "disabled" | "aborted";
   pendingLeft: number;
+  /** Why a wave stopped early, e.g. an outbox commit could not be confirmed. */
+  error?: string;
 }
 
 function nowIso(): string {
@@ -188,7 +292,7 @@ function toAddress(value: string): SessionAddress {
   };
 }
 
-function toEvent(row: WakeRow): WakeEvent {
+function toEvent(row: WakeListRow): WakeEvent {
   return {
     wakeEventId: row.wake_event_id,
     dedupKey: row.dedup_key,
@@ -202,8 +306,11 @@ function toEvent(row: WakeRow): WakeEvent {
     availableAt: row.available_at,
     deadlineAt: row.deadline_at,
     batchId: row.batch_id ?? undefined,
+    promptId: row.prompt_id ?? undefined,
+    model: row.model_ref ?? undefined,
+    costState: row.cost_state ?? legacyCostState(row),
     costBaseline: row.cost_baseline ?? undefined,
-    cost: row.cost ?? undefined,
+    cost: row.batch_cost ?? row.cost ?? undefined,
     lastError: row.last_error ?? undefined,
     outcome: row.outcome ?? undefined,
     createdAt: row.created_at,
@@ -253,9 +360,55 @@ function modelRef(model: { providerID: string; id: string; variant?: string } | 
   return `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}`;
 }
 
-interface BaselineSnapshot {
-  cost: number;
-  tokens?: TokenUsage;
+type BaselineSnapshot = WakeBaseline;
+
+function validTokens(tokens: TokenUsage | undefined): tokens is TokenUsage {
+  return (
+    tokens !== undefined &&
+    tokens !== null &&
+    typeof tokens === "object" &&
+    tokens.cache !== undefined &&
+    tokens.cache !== null &&
+    typeof tokens.cache === "object" &&
+    Number.isFinite(tokens.input) &&
+    tokens.input >= 0 &&
+    Number.isFinite(tokens.output) &&
+    tokens.output >= 0 &&
+    Number.isFinite(tokens.reasoning) &&
+    tokens.reasoning >= 0 &&
+    Number.isFinite(tokens.cache.read) &&
+    tokens.cache.read >= 0 &&
+    Number.isFinite(tokens.cache.write) &&
+    tokens.cache.write >= 0
+  );
+}
+
+function tokensFromJson(value: string | null): TokenUsage | undefined {
+  if (!value) return undefined;
+  try {
+    const parsed = JSON.parse(value) as TokenUsage;
+    return validTokens(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function toDelivery(row: WakeBatchRow): WakeDelivery {
+  const baseline =
+    row.cost_baseline !== null && Number.isFinite(row.cost_baseline) && row.cost_baseline >= 0
+      ? {
+          cost: row.cost_baseline,
+          tokens: tokensFromJson(row.tokens_baseline_json),
+          model: row.model_ref ?? undefined,
+        }
+      : undefined;
+  return {
+    batchId: row.batch_id,
+    promptId: row.prompt_id,
+    recipient: toAddress(row.recipient_json),
+    text: row.prompt_text,
+    baseline,
+  };
 }
 
 function backoffMs(attempts: number): number {
@@ -308,6 +461,17 @@ export function isWakeDisabled(projectDir: string): boolean {
   const env = process.env.DEUS_WAKE;
   if (env === "0" || env === "false" || env === "off") return true;
   return fs.existsSync(path.join(projectDir, ".deus", "wake.disabled"));
+}
+
+/** Stops future claims after a delivery/outbox outcome cannot be made safe. */
+export function disableWake(projectDir: string, reason: string): void {
+  const dir = path.join(projectDir, ".deus");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "wake.disabled"),
+    `${new Date().toISOString()} ${reason}\n`,
+    "utf-8",
+  );
 }
 
 export interface TransitionWakeInput {
@@ -393,10 +557,30 @@ class SqliteWake implements WakeQueue {
   constructor(
     private readonly db: Database.Database,
     readonly projectDir: string,
+    private readonly legacy = false,
   ) {}
 
   private write<T>(fn: () => T): T {
     return this.db.transaction(fn).immediate();
+  }
+
+  private ownedRow(eventId: string, claimToken: string): WakeRow {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM wake_events
+          WHERE wake_event_id = ? AND claim_token = ? AND status = 'pending'`,
+      )
+      .get(eventId, claimToken) as WakeRow | undefined;
+    if (!row) throw new WakeClaimLostError(eventId);
+    return row;
+  }
+
+  private mustBatch(batchId: string): WakeBatchRow {
+    const row = this.db
+      .prepare(`SELECT * FROM wake_batches WHERE batch_id = ?`)
+      .get(batchId) as WakeBatchRow | undefined;
+    if (!row) throw new Error(`wake: batch not found: ${batchId}`);
+    return row;
   }
 
   enqueue(input: EnqueueInput): WakeEvent {
@@ -432,6 +616,7 @@ class SqliteWake implements WakeQueue {
   }
 
   claim(options: ClaimOptions = {}): Claim | null {
+    if (isWakeDisabled(this.projectDir)) return null;
     const lease = Math.min(Math.max(options.leaseMs ?? DEFAULT_LEASE_MS, 1_000), MAX_LEASE_MS);
     const coalesceMs = Math.max(0, options.coalesceMs ?? 0);
     const limit = Math.max(1, Math.min(options.limit ?? MAX_BATCH, MAX_BATCH));
@@ -504,6 +689,35 @@ class SqliteWake implements WakeQueue {
 
       const events = [toEvent(this.mustRow(first.wake_event_id))];
 
+      if (first.batch_id) {
+        // Resume the exact persisted batch. New events must not change its text
+        // or prompt id after a crash.
+        const batch = this.mustBatch(first.batch_id);
+        if (!batch.prompt_text) throw new Error(`wake: prepared batch has empty prompt: ${batch.batch_id}`);
+        const candidates = this.db
+          .prepare(
+            `SELECT * FROM wake_events
+              WHERE status = 'pending' AND batch_id = ? AND available_at <= ?
+                AND (lease_until IS NULL OR lease_until < ?)
+                AND wake_event_id != ?
+              ORDER BY created_at ASC, wake_event_id ASC
+              LIMIT ?`,
+          )
+          .all(first.batch_id, now, now, first.wake_event_id, limit - 1) as WakeRow[];
+        for (const candidate of candidates) {
+          const row = this.db
+            .prepare(
+              `UPDATE wake_events
+                  SET claim_token = ?, lease_until = ?
+                WHERE wake_event_id = ? AND status = 'pending' AND batch_id = ?
+                  AND (lease_until IS NULL OR lease_until < ?)`,
+            )
+            .run(claimToken, leaseUntil, candidate.wake_event_id, first.batch_id, now);
+          if (row.changes === 1) events.push(toEvent(this.mustRow(candidate.wake_event_id)));
+        }
+        return { events, claimToken, delivery: toDelivery(batch) };
+      }
+
       if (coalesceMs > 0 && limit > 1) {
         // Both bounds matter: without the upper one an hour-old event joins a
         // fresh batch and the "30 s window" is a lie.
@@ -539,39 +753,120 @@ class SqliteWake implements WakeQueue {
     });
   }
 
-  complete(
-    eventIds: string[],
-    claimToken: string,
-    costBaseline?: number,
-    tokensBaseline?: TokenUsage,
-  ): void {
-    this.write(() => {
-      const now = nowIso();
-      // One batch id per message: the cost of a coalesced message is counted
-      // once, not once per event.
+  prepareDelivery(input: PrepareDeliveryInput): WakeDelivery {
+    if (input.eventIds.length === 0) throw new Error("wake: cannot prepare an empty batch");
+    if (input.text.trim().length === 0) throw new Error("wake: prompt text must not be empty");
+    if (!input.recipient.sessionID) throw new Error("wake: recipient session must not be empty");
+    if (
+      input.baseline &&
+      (!Number.isFinite(input.baseline.cost) ||
+        input.baseline.cost < 0 ||
+        (input.baseline.tokens !== undefined && !validTokens(input.baseline.tokens)))
+    ) {
+      throw new Error("wake: invalid delivery baseline");
+    }
+
+    return this.write(() => {
+      const rows = [...new Set(input.eventIds)].map((eventId) =>
+        this.ownedRow(eventId, input.claimToken),
+      );
+      const batchIds = new Set(rows.map((row) => row.batch_id).filter((id): id is string => id !== null));
+      if (batchIds.size > 1 || (batchIds.size === 1 && rows.some((row) => row.batch_id === null))) {
+        throw new Error("wake: events do not belong to one prepared batch");
+      }
+
+      if (batchIds.size === 1) {
+        const batch = this.mustBatch([...batchIds][0]);
+        const delivery = toDelivery(batch);
+        if (delivery.text !== input.text || delivery.recipient.sessionID !== input.recipient.sessionID) {
+          throw new Error("wake: prepared delivery intent does not match the claim");
+        }
+        return delivery;
+      }
+
       const batchId = makeId("wbatch");
-      for (const eventId of eventIds) {
+      const promptId = `msg_${crypto.randomBytes(12).toString("hex")}`;
+      const now = nowIso();
+      this.db
+        .prepare(
+          `INSERT INTO wake_batches (
+             batch_id, prompt_id, recipient_json, prompt_text, cost_baseline,
+             tokens_baseline_json, model_ref, cost_state, cost, cost_error, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+        )
+        .run(
+          batchId,
+          promptId,
+          JSON.stringify(input.recipient),
+          input.text,
+          input.baseline?.cost ?? null,
+          input.baseline?.tokens ? JSON.stringify(input.baseline.tokens) : null,
+          input.baseline?.model ?? null,
+          input.baseline ? "pending" : "unknown",
+          input.baseline ? null : "delivery baseline is unavailable",
+          now,
+        );
+
+      const update = this.db.prepare(
+        `UPDATE wake_events SET batch_id = ?, recipient_json = ?
+          WHERE wake_event_id = ? AND claim_token = ? AND status = 'pending'`,
+      );
+      for (const row of rows) {
+        const updated = update.run(batchId, JSON.stringify(input.recipient), row.wake_event_id, input.claimToken);
+        if (updated.changes !== 1) throw new WakeClaimLostError(row.wake_event_id);
+      }
+      return toDelivery(this.mustBatch(batchId));
+    });
+  }
+
+  complete(eventIds: string[], claimToken: string): void {
+    this.write(() => {
+      if (eventIds.length === 0) throw new Error("wake: cannot complete an empty batch");
+      const now = nowIso();
+      const rows = [...new Set(eventIds)].map((eventId) => this.ownedRow(eventId, claimToken));
+      const batchIds = new Set(rows.map((row) => row.batch_id).filter((id): id is string => id !== null));
+      if (batchIds.size > 1 || (batchIds.size === 1 && rows.some((row) => row.batch_id === null))) {
+        throw new Error("wake: events do not belong to one prepared batch");
+      }
+
+      let batchId = rows[0].batch_id;
+      if (!batchId) {
+        // Compatibility for direct queue callers/tests. Production delivery always
+        // calls prepareDelivery() before prompt, so this path has no retryable intent.
+        batchId = makeId("wbatch");
+        this.db
+          .prepare(
+            `INSERT INTO wake_batches (
+               batch_id, prompt_id, recipient_json, prompt_text, cost_state,
+               cost, cost_error, created_at
+             ) VALUES (?, ?, ?, '', 'unknown', NULL, ?, ?)`,
+          )
+          .run(
+            batchId,
+            `msg_${crypto.randomBytes(12).toString("hex")}`,
+            rows[0].recipient_json,
+            "delivery completed without a prepared baseline",
+            now,
+          );
+      } else {
+        this.mustBatch(batchId);
+      }
+
+      this.db
+        .prepare(`UPDATE wake_batches SET delivered_at = COALESCE(delivered_at, ?) WHERE batch_id = ?`)
+        .run(now, batchId);
+
+      for (const row of rows) {
         const updated = this.db
           .prepare(
             `UPDATE wake_events
                 SET status = 'delivered', delivered_at = ?, claim_token = NULL,
-                    lease_until = NULL, batch_id = ?, cost_baseline = ?,
-                    tokens_baseline_json = ?, last_error = NULL
-              WHERE wake_event_id = ? AND claim_token = ?`,
+                    lease_until = NULL, batch_id = ?, last_error = NULL
+              WHERE wake_event_id = ? AND claim_token = ? AND status = 'pending'`,
           )
-          .run(
-            now,
-            batchId,
-            costBaseline ?? null,
-            tokensBaseline ? JSON.stringify(tokensBaseline) : null,
-            eventId,
-            claimToken,
-          );
-        if (updated.changes !== 1) {
-          throw new Error(`wake: claim token does not own ${eventId}`);
-        }
+          .run(now, batchId, row.wake_event_id, claimToken);
+        if (updated.changes !== 1) throw new WakeClaimLostError(row.wake_event_id);
 
-        const row = this.mustRow(eventId);
         if (row.board_task_id) {
           const eventIdNew = makeId("evt");
           this.db
@@ -592,13 +887,7 @@ class SqliteWake implements WakeQueue {
   fail(eventIds: string[], claimToken: string, error: string): void {
     this.write(() => {
       for (const eventId of eventIds) {
-        const row = this.db
-          .prepare(
-            `SELECT * FROM wake_events WHERE wake_event_id = ? AND claim_token = ?`,
-          )
-          .get(eventId, claimToken) as WakeRow | undefined;
-        if (!row) throw new Error(`wake: claim token does not own ${eventId}`);
-
+        const row = this.ownedRow(eventId, claimToken);
         const attempts = row.attempts + 1;
         const exhausted = attempts >= MAX_ATTEMPTS;
         const availableAt = exhausted
@@ -624,6 +913,24 @@ class SqliteWake implements WakeQueue {
     });
   }
 
+  renew(eventIds: string[], claimToken: string, leaseMs: number): void {
+    const lease = Math.min(Math.max(leaseMs, 1_000), MAX_LEASE_MS);
+    const leaseUntil = new Date(Date.now() + lease).toISOString();
+    this.write(() => {
+      for (const eventId of eventIds) {
+        const updated = this.db
+          .prepare(
+            `UPDATE wake_events SET lease_until = ?
+              WHERE wake_event_id = ? AND claim_token = ? AND status = 'pending'`,
+          )
+          .run(leaseUntil, eventId, claimToken);
+        if (updated.changes !== 1) {
+          throw new WakeClaimLostError(eventId);
+        }
+      }
+    });
+  }
+
   defer(eventIds: string[], claimToken: string, reason: string, delayMs = DEFER_MS): void {
     this.write(() => {
       const availableAt = new Date(Date.now() + Math.max(1_000, delayMs)).toISOString();
@@ -636,7 +943,7 @@ class SqliteWake implements WakeQueue {
           )
           .run(availableAt, reason, eventId, claimToken);
         if (updated.changes !== 1) {
-          throw new Error(`wake: claim token does not own ${eventId}`);
+          throw new WakeClaimLostError(eventId);
         }
       }
     });
@@ -654,7 +961,7 @@ class SqliteWake implements WakeQueue {
           )
           .run(JSON.stringify(recipient), eventId, claimToken);
         if (updated.changes !== 1) {
-          throw new Error(`wake: claim token does not own ${eventId}`);
+          throw new WakeClaimLostError(eventId);
         }
       }
     });
@@ -677,91 +984,210 @@ class SqliteWake implements WakeQueue {
     });
   }
 
-  async reconcileCosts(client: OpenCodeClient, limit = 20, eventIds?: string[]): Promise<number> {
+  private setBatchCost(
+    batchId: string,
+    state: "known" | "unknown",
+    cost?: number,
+    error?: string,
+    model?: string,
+  ): boolean {
+    if (state === "known" && (cost === undefined || !Number.isFinite(cost) || cost < 0)) {
+      throw new Error("wake: known batch cost must be finite and non-negative");
+    }
+    if (state === "unknown" && !error) throw new Error("wake: unknown batch cost requires a reason");
+    const updated = this.db
+      .prepare(
+        `UPDATE wake_batches
+            SET cost_state = ?, cost = ?, cost_error = ?, model_ref = COALESCE(model_ref, ?)
+          WHERE batch_id = ? AND cost_state IN ('pending', 'unknown')`,
+      )
+      .run(
+        state,
+        state === "known" ? cost : null,
+        state === "unknown" ? error : null,
+        model ?? null,
+        batchId,
+      );
+    return updated.changes === 1;
+  }
+
+  async reconcileCosts(
+    client: OpenCodeClient,
+    limit = 20,
+    eventIds?: string[],
+    options: WakeRequestOptions = {},
+  ): Promise<number> {
+    if (this.legacy) return 0;
     const params: unknown[] = [];
-    let scope = "";
+    let eventScope = "";
     if (eventIds !== undefined) {
       if (eventIds.length === 0) return 0;
-      scope = ` AND wake_event_id IN (${eventIds.map(() => "?").join(",")})`;
+      eventScope = ` AND e.wake_event_id IN (${eventIds.map(() => "?").join(",")})`;
       params.push(...eventIds);
     }
 
-    const groups = this.db
+    const batches = this.db
       .prepare(
-        `SELECT COALESCE(w.batch_id, w.wake_event_id) AS grp,
-                MIN(w.wake_event_id) AS first_id,
-                MIN(w.cost_baseline) AS baseline,
-                MIN(w.tokens_baseline_json) AS tokens_baseline,
-                MIN(w.recipient_json) AS recipient
-           FROM wake_events w
-          WHERE w.status = 'delivered' AND w.cost IS NULL AND w.cost_baseline IS NOT NULL${scope}
-            AND NOT EXISTS (
-              SELECT 1 FROM wake_events x
-               WHERE COALESCE(x.batch_id, x.wake_event_id) = COALESCE(w.batch_id, w.wake_event_id)
-                 AND x.cost IS NOT NULL
+        `SELECT b.* FROM wake_batches b
+          WHERE b.cost_state IN ('pending', 'unknown')
+            AND EXISTS (
+              SELECT 1 FROM wake_events e
+               WHERE e.batch_id = b.batch_id AND e.status = 'delivered'${eventScope}
             )
-          GROUP BY grp
+          ORDER BY b.created_at ASC, b.batch_id ASC
           LIMIT ?`,
       )
-      .all(...params, Math.max(0, Math.trunc(limit))) as Array<{
-      grp: string;
-      first_id: string;
-      baseline: number;
-      tokens_baseline: string | null;
-      recipient: string;
-    }>;
+      .all(...params, Math.max(0, Math.trunc(limit))) as WakeBatchRow[];
 
+    const deadlineAt = options.deadlineAt ?? Number.POSITIVE_INFINITY;
+    const httpTimeoutMs = options.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
     let reconciled = 0;
-    for (const group of groups) {
-      const sessionID = toAddress(group.recipient).sessionID;
-      if (!sessionID) continue;
+    for (const batch of batches) {
+      if (options.signal?.aborted || Date.now() >= deadlineAt) break;
+      const sessionID = toAddress(batch.recipient_json).sessionID;
+      if (!sessionID) {
+        this.setBatchCost(batch.batch_id, "unknown", undefined, "recipient session is unavailable");
+        continue;
+      }
+      if (batch.cost_baseline === null || !Number.isFinite(batch.cost_baseline) || batch.cost_baseline < 0) {
+        this.setBatchCost(batch.batch_id, "unknown", undefined, "delivery baseline is unavailable");
+        continue;
+      }
 
       try {
-        const info = await client.session.get({ sessionID });
-        let delta = Math.max(0, (info.cost ?? 0) - group.baseline);
-
-        if (delta <= 0) {
-          // Some providers report cost 0 even for a paid model. Token growth is
-          // still real, so price the delta with the session's own model.
-          const before = group.tokens_baseline
-            ? (JSON.parse(group.tokens_baseline) as TokenUsage)
-            : undefined;
-          const grown = deltaTokens(info.tokens ? toTokens(info.tokens) : undefined, before);
-          const model = modelRef(info.model);
-          if (model && tokenTotal(grown) > 0 && grown) {
-            delta = estimateCost(model, grown);
-          }
+        const info = await withRequestDeadline(
+          options.signal,
+          deadlineAt,
+          httpTimeoutMs,
+          "session.get(reconcile)",
+          (signal) => client.session.get({ sessionID }, { signal }),
+        );
+        const reported = info.cost ?? 0;
+        if (!Number.isFinite(reported) || reported < 0) {
+          this.setBatchCost(batch.batch_id, "unknown", undefined, "invalid reported session cost");
+          continue;
+        }
+        if (reported < batch.cost_baseline) {
+          this.setBatchCost(batch.batch_id, "unknown", undefined, "session cost moved backwards");
+          continue;
+        }
+        const delta = reported - batch.cost_baseline;
+        const model = batch.model_ref ?? modelRef(info.model);
+        if (!batch.model_ref && model) {
+          this.db.prepare(`UPDATE wake_batches SET model_ref = ? WHERE batch_id = ?`).run(model, batch.batch_id);
+        }
+        if (delta > 0) {
+          if (this.setBatchCost(batch.batch_id, "known", delta, undefined, model)) reconciled++;
+          continue;
+        }
+        if (model && isFreeModel(model)) {
+          if (this.setBatchCost(batch.batch_id, "known", 0, undefined, model)) reconciled++;
+          continue;
         }
 
-        // Nothing spent yet (the message may still be queued): leave the cost
-        // unknown so a later pass can see the real spend instead of freezing 0.
-        if (delta <= 0) continue;
+        const afterTokens = info.tokens ? toTokens(info.tokens) : undefined;
+        if (afterTokens !== undefined && !validTokens(afterTokens)) {
+          this.setBatchCost(batch.batch_id, "unknown", undefined, "invalid session token usage", model);
+          continue;
+        }
+        if (afterTokens === undefined) {
+          this.setBatchCost(batch.batch_id, "unknown", undefined, "session token usage is unavailable", model);
+          continue;
+        }
+        const beforeTokens = tokensFromJson(batch.tokens_baseline_json);
+        if (!beforeTokens) {
+          this.setBatchCost(batch.batch_id, "unknown", undefined, "token baseline is unavailable", model);
+          continue;
+        }
+        const grown = deltaTokens(afterTokens, beforeTokens);
+        if (grown && tokenTotal(grown) > 0) {
+          const estimated = model ? estimateCost(model, grown) : undefined;
+          if (estimated !== undefined) {
+            if (this.setBatchCost(batch.batch_id, "known", estimated, undefined, model)) reconciled++;
+          } else {
+            this.setBatchCost(
+              batch.batch_id,
+              "unknown",
+              undefined,
+              model ? `cost is unknown for model ${model}` : "session model is unavailable",
+              model,
+            );
+          }
+          continue;
+        }
 
-        const updated = this.db
-          .prepare(
-            `UPDATE wake_events SET cost = ?
-              WHERE wake_event_id = ? AND cost IS NULL`,
-          )
-          .run(delta, group.first_id);
-        if (updated.changes === 1) reconciled++;
-      } catch {
-        // Session gone or unreadable: leave the cost unknown rather than invent it.
+        // No reported or token spend yet: the queued turn may still be running.
+        if (!model || !hasModelPrice(model)) {
+          this.setBatchCost(
+            batch.batch_id,
+            "unknown",
+            undefined,
+            model ? `cost is unknown for model ${model}` : "session model is unavailable",
+            model,
+          );
+        }
+      } catch (caught) {
+        if (options.signal?.aborted || Date.now() >= deadlineAt) continue;
+        this.setBatchCost(
+          batch.batch_id,
+          "unknown",
+          undefined,
+          `cost reconcile failed: ${caught instanceof Error ? caught.message : String(caught)}`,
+        );
       }
     }
 
     return reconciled;
   }
 
-  costOf(eventIds: string[]): number {
-    if (eventIds.length === 0) return 0;
+  costSummaryOf(eventIds: string[]): WakeCostSummary {
+    if (eventIds.length === 0) {
+      return { state: "known", cost: 0, pendingBatches: 0, unknownBatches: 0 };
+    }
     const placeholders = eventIds.map(() => "?").join(",");
-    const row = this.db
-      .prepare(
-        `SELECT COALESCE(SUM(cost), 0) AS total FROM wake_events
-          WHERE wake_event_id IN (${placeholders})`,
-      )
-      .get(...eventIds) as { total: number };
-    return row.total;
+    const rows = this.legacy
+      ? (this.db
+          .prepare(`SELECT * FROM wake_events WHERE wake_event_id IN (${placeholders})`)
+          .all(...eventIds) as WakeListRow[])
+      : (this.db
+          .prepare(
+            `SELECT w.*, b.prompt_id, b.model_ref, b.cost_state, b.cost AS batch_cost
+               FROM wake_events w
+               LEFT JOIN wake_batches b ON b.batch_id = w.batch_id
+              WHERE w.wake_event_id IN (${placeholders})`,
+          )
+          .all(...eventIds) as WakeListRow[]);
+
+    const groups = new Map<string, WakeListRow>();
+    for (const row of rows) {
+      const key = row.batch_id ?? row.wake_event_id;
+      if (!groups.has(key)) groups.set(key, row);
+    }
+    let cost = 0;
+    let pendingBatches = 0;
+    let unknownBatches = 0;
+    for (const row of groups.values()) {
+      const state = row.cost_state ?? legacyCostState(row) ?? "pending";
+      const value = row.batch_cost ?? row.cost;
+      if (state === "known") {
+        if (typeof value === "number" && Number.isFinite(value) && value >= 0) cost += value;
+        else unknownBatches++;
+      } else if (state === "unknown") {
+        unknownBatches++;
+      } else {
+        pendingBatches++;
+      }
+    }
+    return {
+      state: unknownBatches > 0 ? "unknown" : pendingBatches > 0 ? "pending" : "known",
+      cost,
+      pendingBatches,
+      unknownBatches,
+    };
+  }
+
+  costOf(eventIds: string[]): number {
+    return this.costSummaryOf(eventIds).cost;
   }
 
   stats(): WakeStats {
@@ -770,9 +1196,50 @@ class SqliteWake implements WakeQueue {
       .all() as Array<{ status: WakeStatus; total: number }>;
     const counts = new Map(rows.map((row) => [row.status, row.total]));
 
-    const cost = this.db
-      .prepare(`SELECT COALESCE(SUM(cost), 0) AS total FROM wake_events`)
-      .get() as { total: number };
+    let knownCost = 0;
+    let pendingCostBatches = 0;
+    let unknownCostBatches = 0;
+    if (this.legacy) {
+      const costRows = this.db
+        .prepare(
+          `SELECT COALESCE(batch_id, wake_event_id) AS grp,
+                  MAX(cost) AS cost,
+                  MAX(cost_baseline) AS baseline
+             FROM wake_events
+            WHERE status = 'delivered'
+            GROUP BY COALESCE(batch_id, wake_event_id)`,
+        )
+        .all() as Array<{ grp: string; cost: number | null; baseline: number | null }>;
+      for (const row of costRows) {
+        if (typeof row.cost === "number" && Number.isFinite(row.cost) && row.cost >= 0) knownCost += row.cost;
+        else if (row.baseline === null) unknownCostBatches++;
+        else pendingCostBatches++;
+      }
+    } else {
+      const costRows = this.db
+        .prepare(
+          `SELECT b.cost_state, b.cost FROM wake_batches b
+            WHERE EXISTS (
+              SELECT 1 FROM wake_events e
+               WHERE e.batch_id = b.batch_id AND e.status = 'delivered'
+            )`,
+        )
+        .all() as Array<{ cost_state: WakeCostState; cost: number | null }>;
+      for (const row of costRows) {
+        if (row.cost_state === "known") {
+          if (typeof row.cost === "number" && Number.isFinite(row.cost) && row.cost >= 0) {
+            knownCost += row.cost;
+          } else {
+            unknownCostBatches++;
+          }
+        } else if (row.cost_state === "unknown") {
+          unknownCostBatches++;
+        } else {
+          pendingCostBatches++;
+        }
+      }
+    }
+
     const next = this.db
       .prepare(`SELECT MIN(available_at) AS at FROM wake_events WHERE status = 'pending'`)
       .get() as { at: string | null };
@@ -783,7 +1250,9 @@ class SqliteWake implements WakeQueue {
       failed: counts.get("failed") ?? 0,
       expired: counts.get("expired") ?? 0,
       cancelled: counts.get("cancelled") ?? 0,
-      knownCost: cost.total,
+      knownCost,
+      pendingCostBatches,
+      unknownCostBatches,
       nextAt: next.at ?? undefined,
     };
   }
@@ -792,16 +1261,26 @@ class SqliteWake implements WakeQueue {
     const conditions: string[] = [];
     const params: unknown[] = [];
     if (filter.status !== undefined) {
-      conditions.push("status = ?");
+      conditions.push(this.legacy ? "status = ?" : "w.status = ?");
       params.push(filter.status);
     }
     const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const requested = filter.limit ?? 100;
     const limit = Number.isFinite(requested) ? Math.max(0, Math.trunc(requested)) : 100;
 
-    const rows = this.db
-      .prepare(`SELECT * FROM wake_events ${where} ORDER BY created_at DESC LIMIT ?`)
-      .all(...params, limit) as WakeRow[];
+    const rows = this.legacy
+      ? (this.db
+          .prepare(`SELECT * FROM wake_events ${where} ORDER BY created_at DESC LIMIT ?`)
+          .all(...params, limit) as WakeListRow[])
+      : (this.db
+          .prepare(
+            `SELECT w.*, b.prompt_id, b.model_ref, b.cost_state, b.cost AS batch_cost
+               FROM wake_events w
+               LEFT JOIN wake_batches b ON b.batch_id = w.batch_id
+              ${where}
+              ORDER BY w.created_at DESC LIMIT ?`,
+          )
+          .all(...params, limit) as WakeListRow[]);
     return rows.map(toEvent);
   }
 
@@ -846,7 +1325,10 @@ export function openWakeReadonly(projectDir: string): WakeQueue | undefined {
     db.close();
     return undefined;
   }
-  return new SqliteWake(db, projectDir);
+  const batches = db
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'wake_batches'`)
+    .get() as { name: string } | undefined;
+  return new SqliteWake(db, projectDir, batches === undefined);
 }
 
 function payloadField(payload: unknown, key: string): string | undefined {
@@ -887,15 +1369,72 @@ function renderWake(events: WakeEvent[]): string {
   return lines.join("\n");
 }
 
+type WakeFinalizeAction = "complete" | "fail";
+
+async function finalizeWakeClaim(
+  queue: WakeQueue,
+  eventIds: string[],
+  claimToken: string,
+  action: WakeFinalizeAction,
+  error: string | undefined,
+  deadlineAt: number,
+  leaseMs: number,
+  signal: AbortSignal | undefined,
+): Promise<{ ok: boolean; claimLost?: boolean; error?: string }> {
+  const finalizeDeadline = Math.min(deadlineAt, Date.now() + OUTBOX_COMMIT_TIMEOUT_MS);
+  let lastError = "outbox finalization failed";
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    if (Date.now() >= finalizeDeadline) break;
+    try {
+      queue.renew(eventIds, claimToken, leaseMs);
+      if (action === "complete") {
+        queue.complete(eventIds, claimToken);
+      } else {
+        queue.fail(eventIds, claimToken, error ?? "message was not accepted");
+      }
+      return { ok: true };
+    } catch (caught) {
+      if (caught instanceof WakeClaimLostError) {
+        return { ok: false, claimLost: true, error: caught.message };
+      }
+      lastError = caught instanceof Error ? caught.message : String(caught);
+      if (attempt < 3) {
+        await sleepWithDeadline(
+          25 * attempt,
+          signal,
+          finalizeDeadline,
+          "wake outbox retry",
+        ).catch(() => undefined);
+      }
+    }
+  }
+
+  return { ok: false, error: lastError };
+}
+
 async function sessionBaseline(
   client: OpenCodeClient,
   sessionID: string,
+  options: WakeRequestOptions,
 ): Promise<BaselineSnapshot | undefined> {
   try {
-    const info = await client.session.get({ sessionID });
+    const info = await withRequestDeadline(
+      options.signal,
+      options.deadlineAt ?? Date.now() + DEFAULT_HTTP_TIMEOUT_MS,
+      options.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS,
+      "session.get(baseline)",
+      (signal) => client.session.get({ sessionID }, { signal }),
+    );
+    const cost = info.cost ?? 0;
+    const tokens = info.tokens ? toTokens(info.tokens) : undefined;
+    if (!Number.isFinite(cost) || cost < 0 || (tokens !== undefined && !validTokens(tokens))) {
+      return undefined;
+    }
     return {
-      cost: info.cost ?? 0,
-      tokens: info.tokens ? toTokens(info.tokens) : undefined,
+      cost,
+      tokens,
+      model: modelRef(info.model),
     };
   } catch {
     return undefined;
@@ -917,9 +1456,17 @@ export async function runWave(
 ): Promise<WaveResult> {
   const maxCost = options.maxCost ?? DEFAULT_MAX_COST;
   const maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
-  const maxWallMs = options.maxWallMs ?? DEFAULT_MAX_WALL_MS;
+  const maxWallMs =
+    Number.isFinite(options.maxWallMs) && (options.maxWallMs ?? 0) > 0
+      ? (options.maxWallMs as number)
+      : DEFAULT_MAX_WALL_MS;
   const coalesceMs = options.coalesceMs ?? DEFAULT_COALESCE_MS;
+  const httpTimeoutMs =
+    Number.isFinite(options.httpTimeoutMs) && (options.httpTimeoutMs ?? 0) > 0
+      ? (options.httpTimeoutMs as number)
+      : DEFAULT_HTTP_TIMEOUT_MS;
   const started = Date.now();
+  const deadlineAt = started + maxWallMs;
   const expiredBefore = queue.stats().expired;
 
   const result: WaveResult = {
@@ -929,6 +1476,8 @@ export async function runWave(
     expired: 0,
     skipped: 0,
     cost: 0,
+    costState: "known",
+    warnings: [],
     outcome: "done",
     pendingLeft: 0,
   };
@@ -944,9 +1493,43 @@ export async function runWave(
     result.pendingLeft = queue.stats().pending;
     return result;
   }
+  if (options.signal?.aborted) {
+    result.outcome = "aborted";
+    result.pendingLeft = queue.stats().pending;
+    return result;
+  }
 
   const deliveredIds: string[] = [];
   let waveCost = 0;
+  let costWarningAdded = false;
+  const refreshWaveCost = async (): Promise<void> => {
+    if (deliveredIds.length === 0) return;
+    await queue.reconcileCosts(client, deliveredIds.length, deliveredIds, {
+      signal: options.signal,
+      deadlineAt,
+      httpTimeoutMs,
+    });
+    const summary = queue.costSummaryOf(deliveredIds);
+    waveCost = summary.cost;
+    result.costState = summary.state;
+    if (summary.state === "unknown" && !costWarningAdded) {
+      costWarningAdded = true;
+      result.warnings.push(
+        `wake cost is unknown for ${summary.unknownBatches} batch(es); continuing with known subtotal ~$${summary.cost.toFixed(4)}`,
+      );
+    }
+  };
+  const stopForUnsafeOutbox = (reason: string): void => {
+    result.error = reason;
+    try {
+      disableWake(queue.projectDir, reason);
+    } catch (error) {
+      result.error = `${reason}; could not write wake.disabled: ${
+        error instanceof Error ? error.message : String(error)
+      }`;
+    }
+    result.outcome = "disabled";
+  };
 
   // A lead registered after the events were written must not wait for the
   // defer delay.
@@ -969,15 +1552,16 @@ export async function runWave(
       result.outcome = "aborted";
       break;
     }
+    if (Date.now() >= deadlineAt) {
+      result.outcome = queue.stats().pending > 0 ? "budget_exhausted" : "done";
+      break;
+    }
 
     // Reconcile only the events this wave delivered: their turns may already
     // have answered, and their cost belongs to this wave's soft budget.
-    if (deliveredIds.length > 0) {
-      await queue.reconcileCosts(client, deliveredIds.length, deliveredIds);
-      waveCost = queue.costOf(deliveredIds);
-    }
+    await refreshWaveCost();
 
-    if (result.messages >= maxSteps || Date.now() - started >= maxWallMs) {
+    if (result.messages >= maxSteps || Date.now() >= deadlineAt) {
       result.outcome = queue.stats().pending > 0 ? "budget_exhausted" : "done";
       break;
     }
@@ -986,13 +1570,35 @@ export async function runWave(
       break;
     }
 
-    const claim = queue.claim({ coalesceMs });
-    if (!claim) break;
+    // A claim must outlive the worst-case baseline + snapshot + prompt and the
+    // bounded outbox commit. The delivery itself gets the same explicit budget.
+    const maxDeliveryMs = Math.max(
+      1_000,
+      MAX_LEASE_MS - OUTBOX_COMMIT_TIMEOUT_MS - LEASE_MARGIN_MS,
+    );
+    const deliveryBudgetMs = Math.max(
+      1_000,
+      Math.min(
+        httpTimeoutMs * HTTP_CALLS_PER_DELIVERY + LEASE_MARGIN_MS,
+        remainingMs(deadlineAt),
+        maxDeliveryMs,
+      ),
+    );
+    const leaseMs = Math.min(
+      MAX_LEASE_MS,
+      deliveryBudgetMs + OUTBOX_COMMIT_TIMEOUT_MS + LEASE_MARGIN_MS,
+    );
+    const claim = queue.claim({ coalesceMs, leaseMs });
+    if (!claim) {
+      if (isWakeDisabled(queue.projectDir)) result.outcome = "disabled";
+      break;
+    }
 
     const ids = claim.events.map((event) => event.wakeEventId);
-    let address = claim.events[0].recipient;
+    let delivery = claim.delivery;
+    let address = delivery?.recipient ?? claim.events[0].recipient;
 
-    if (!address.sessionID) {
+    if (!delivery && !address.sessionID) {
       const lead = readLeadSession(queue.projectDir);
       if (!lead) {
         // Not a delivery failure: the lead was not registered yet. Keep the
@@ -1015,49 +1621,151 @@ export async function runWave(
       address = lead;
     }
 
-    const baseline = await sessionBaseline(client, address.sessionID);
+    const deliveryDeadlineAt = Math.min(deadlineAt, Date.now() + deliveryBudgetMs);
+    if (!delivery) {
+      const baseline = await sessionBaseline(client, address.sessionID, {
+        signal: options.signal,
+        deadlineAt: deliveryDeadlineAt,
+        httpTimeoutMs,
+      });
+      try {
+        delivery = queue.prepareDelivery({
+          eventIds: ids,
+          claimToken: claim.claimToken,
+          recipient: address,
+          text: renderWake(claim.events),
+          baseline,
+        });
+      } catch (caught) {
+        if (caught instanceof WakeClaimLostError) {
+          result.skipped += ids.length;
+          continue;
+        }
+        result.skipped += ids.length;
+        result.error = `could not prepare wake delivery: ${
+          caught instanceof Error ? caught.message : String(caught)
+        }`;
+        result.outcome = options.signal?.aborted ? "aborted" : "budget_exhausted";
+        break;
+      }
+    }
+
+    address = delivery.recipient;
     let delivered = false;
+    let deliveryUnknown = false;
     let error: string | undefined;
 
     try {
       const response = await followUp(client, {
         sessionID: address.sessionID,
-        text: renderWake(claim.events),
+        id: delivery.promptId,
+        text: delivery.text,
         wait: false,
         signal: options.signal,
+        deadlineAt: deliveryDeadlineAt,
+        httpTimeoutMs,
       });
       delivered = response.delivered === true;
+      deliveryUnknown = response.deliveryUnknown === true;
       error = response.error;
     } catch (caught) {
       error = caught instanceof Error ? caught.message : String(caught);
     }
 
-    // A lost lease (slow delivery) must not kill the wave: the message may have
-    // been delivered, and the other wave owns the accounting.
+    if (!delivered && !deliveryUnknown && options.signal?.aborted) {
+      // No prompt was accepted. Leave the prepared claim to expire rather than
+      // writing a new outbox transition after the operator stopped the wave.
+      result.outcome = "aborted";
+      break;
+    }
+
+    if (deliveryUnknown) {
+      const finalized = await finalizeWakeClaim(
+        queue,
+        ids,
+        claim.claimToken,
+        "fail",
+        error ?? "prompt delivery unknown",
+        deadlineAt,
+        leaseMs,
+        options.signal,
+      );
+      if (finalized.ok) {
+        result.failed += ids.length;
+      } else if (finalized.claimLost) {
+        result.skipped += ids.length;
+      } else {
+        result.skipped += ids.length;
+        stopForUnsafeOutbox(
+          `delivery unknown, retry outbox transition failed: ${finalized.error ?? "unknown error"}`,
+        );
+        break;
+      }
+      continue;
+    }
+
     if (delivered) {
-      // The message left the building even if the lease was taken over; count
-      // it, but do not claim ownership of events we no longer hold.
       result.messages += 1;
-      try {
-        queue.complete(ids, claim.claimToken, baseline?.cost, baseline?.tokens);
+      const finalized = await finalizeWakeClaim(
+        queue,
+        ids,
+        claim.claimToken,
+        "complete",
+        undefined,
+        deadlineAt,
+        leaseMs,
+        options.signal,
+      );
+      if (finalized.ok) {
         result.delivered += ids.length;
         deliveredIds.push(...ids);
-      } catch {
+      } else if (finalized.claimLost) {
         result.skipped += ids.length;
+      } else {
+        result.skipped += ids.length;
+        stopForUnsafeOutbox(
+          `delivery may have happened, outbox commit failed: ${finalized.error ?? "unknown error"}`,
+        );
+        break;
       }
     } else {
-      try {
-        queue.fail(ids, claim.claimToken, error ?? "message was not accepted");
+      const finalized = await finalizeWakeClaim(
+        queue,
+        ids,
+        claim.claimToken,
+        "fail",
+        error ?? "message was not accepted",
+        deadlineAt,
+        leaseMs,
+        options.signal,
+      );
+      if (finalized.ok) {
         result.failed += ids.length;
-      } catch {
+      } else if (finalized.claimLost) {
         result.skipped += ids.length;
+      } else {
+        // No accepted prompt here, so retry is safe. Leave the event pending
+        // rather than disabling the whole queue on an ordinary wave timeout.
+        result.skipped += ids.length;
+        result.error = `outbox failure transition failed: ${finalized.error ?? "unknown error"}`;
+        result.outcome = options.signal?.aborted ? "aborted" : "budget_exhausted";
+        break;
       }
     }
   }
 
-  if (deliveredIds.length > 0) {
-    await queue.reconcileCosts(client, deliveredIds.length, deliveredIds);
-    waveCost = queue.costOf(deliveredIds);
+  if (deliveredIds.length > 0 && Date.now() < deadlineAt && !options.signal?.aborted) {
+    await refreshWaveCost();
+  } else if (deliveredIds.length > 0) {
+    const summary = queue.costSummaryOf(deliveredIds);
+    waveCost = summary.cost;
+    result.costState = summary.state;
+    if (summary.state === "unknown" && !costWarningAdded) {
+      costWarningAdded = true;
+      result.warnings.push(
+        `wake cost is unknown for ${summary.unknownBatches} batch(es); continuing with known subtotal ~$${summary.cost.toFixed(4)}`,
+      );
+    }
   }
 
   const stats = queue.stats();

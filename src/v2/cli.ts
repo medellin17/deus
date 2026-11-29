@@ -11,8 +11,11 @@ import { BoardError, openBoard, type Board } from "./board.ts";
 import { createOpenCodeClient } from "./client.ts";
 import { loadConfig, resolveChecks, type DeusConfig } from "./config.ts";
 import { SessionExecutor } from "./executor.ts";
+import { DEFAULT_HTTP_TIMEOUT_MS, withRequestDeadline } from "./http.ts";
 import { loadPolicy } from "./permissions.ts";
+import { isCostKnown, isStepCostKnown, preflightCostCap } from "./pricing.ts";
 import {
+  isRunCostKnown,
   loadRunState,
   makeRunId,
   persistRunState,
@@ -50,6 +53,7 @@ export interface CliOptions {
   timeoutExplicit: boolean;
   maxCost?: number;
   maxCostExplicit: boolean;
+  noMaxCost: boolean;
   worktree: boolean;
   worktreeExplicit: boolean;
   merge: boolean;
@@ -152,8 +156,8 @@ Options:
   --wake-coalesce-ms <ms> Coalesce events per recipient (0 disables, default: 30000)
   --model <ref>        provider/model#variant (default: ${DEFAULT_MODEL})
   --timeout <seconds>  Per-step timeout (default: ${DEFAULT_TIMEOUT_SECONDS})
-  --max-cost <usd>     Abort after the total cost exceeds this value (a team
-                       run stops between rounds and before the next task)
+  --max-cost <usd>     Stop before new work at the cap; fail if known spend exceeds it
+  --no-max-cost        Explicitly disable maxCost from deus.json or --max-cost
   --policy <file>      JSON permission policy
   --no-worktree        Run in the project directory instead of a git worktree
   --worktree           Force a git worktree even if deus.json disables it
@@ -179,6 +183,7 @@ function parseArgs(argv: string[]): CliOptions {
     timeoutSeconds: DEFAULT_TIMEOUT_SECONDS,
     timeoutExplicit: false,
     maxCostExplicit: false,
+    noMaxCost: false,
     worktree: true,
     worktreeExplicit: false,
     merge: true,
@@ -243,6 +248,9 @@ function parseArgs(argv: string[]): CliOptions {
           throw new CliInputError("--max-cost must be a non-negative number");
         }
         options.maxCostExplicit = true;
+        break;
+      case "--no-max-cost":
+        options.noMaxCost = true;
         break;
       case "--policy":
         options.policy = path.resolve(next());
@@ -543,8 +551,17 @@ function log(message: string): void {
   console.error(message);
 }
 
-function formatCost(cost?: number, estimated?: boolean): string {
-  return `${estimated ? "~" : ""}$${(cost ?? 0).toFixed(4)}`;
+function configuredMaxCost(
+  options: Pick<CliOptions, "noMaxCost" | "maxCostExplicit" | "maxCost">,
+  config: DeusConfig,
+): number | undefined {
+  if (options.noMaxCost) return undefined;
+  return options.maxCostExplicit ? options.maxCost : config.maxCost;
+}
+
+export function formatCost(cost?: number, estimated?: boolean, known?: boolean): string {
+  if (known === false || cost === undefined) return "unknown";
+  return `${estimated ? "~" : ""}$${cost.toFixed(4)}`;
 }
 
 function formatDuration(ms: number): string {
@@ -571,7 +588,7 @@ function printProgress(event: PipelineProgress): void {
           ? `${plan?.length ?? 0} step(s)`
           : `failed: ${result.error}`;
       log(
-        `[planner] ${status} (${formatDuration(result.durationMs)}, ${formatCost(result.cost, result.costEstimated)})`,
+        `[planner] ${status} (${formatDuration(result.durationMs)}, ${formatCost(result.cost, result.costEstimated, isCostKnown(result))})`,
       );
       break;
     }
@@ -600,7 +617,7 @@ function printProgress(event: PipelineProgress): void {
       const { result } = event;
       const status = result.status === "succeeded" ? "ok" : `failed: ${result.error}`;
       log(
-        `[${event.index + 1}] ${event.step.id} — ${status} (${formatDuration(result.durationMs)}, ${formatCost(result.cost, result.costEstimated)})`,
+        `[${event.index + 1}] ${event.step.id} — ${status} (${formatDuration(result.durationMs)}, ${formatCost(result.cost, result.costEstimated, isCostKnown(result))})`,
       );
       break;
     }
@@ -636,7 +653,7 @@ function printHumanResult(result: { runDir: string; state: RunState }): void {
   log(`pipeline: ${state.pipeline}`);
   log(`model:    ${state.model}`);
   log(`workdir:  ${state.workDir}`);
-  log(`cost:     ~$${(state.cost ?? 0).toFixed(4)}`);
+  log(`cost:     ${formatCost(state.cost, true, isRunCostKnown(state))}`);
   if (state.baseline) log(`baseline: ${state.baseline.status}`);
   log(`artifacts: ${result.runDir}`);
   if (state.apply) printApply(state.apply);
@@ -702,7 +719,7 @@ function readPlanFile(file: string): unknown {
 
 async function runSmoke(options: CliOptions, signal: AbortSignal): Promise<number> {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "deus-v2-smoke-"));
-  const client = await createOpenCodeClient();
+  const client = await createOpenCodeClient(signal);
   const executor = new SessionExecutor(client, {
     model: options.model,
     policy: loadPolicy(options.policy),
@@ -753,20 +770,29 @@ async function runPlanOnly(
   warnAboutDirtyTree(projectDir);
 
   const runId = makeRunId();
-  // The planner runs an agent in the project directory, so it takes the same
-  // project lock as a real run.
-  const runLock = acquireProjectLock(projectDir, runId, "pipeline");
-  process.once("exit", () => runLock.release());
   const model = options.modelExplicit
     ? options.model
     : (config.model ?? DEFAULT_MODEL);
   const timeoutSeconds = options.timeoutExplicit
     ? options.timeoutSeconds
     : (config.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS);
-  const maxCost = options.maxCostExplicit ? options.maxCost : config.maxCost;
-
-  const client = await createOpenCodeClient();
+  const maxCost = configuredMaxCost(options, config);
   const registry = loadRegistry(projectDir);
+  preflightCostCap(
+    maxCost,
+    options.modelExplicit
+      ? [model]
+      : [model, ...registry.list().flatMap((agent) => (agent.model ? [agent.model] : []))],
+    "plan-only",
+  );
+
+  // Discovery/ensure can block on a broken local service, so it must finish
+  // before this run takes the project lock.
+  const client = await createOpenCodeClient(signal);
+  // The planner runs an agent in the project directory, so it takes the same
+  // project lock as a real run.
+  const runLock = acquireProjectLock(projectDir, runId, "pipeline");
+  process.once("exit", () => runLock.release());
   const executor = new SessionExecutor(client, {
     model,
     modelFor: options.modelExplicit
@@ -777,19 +803,24 @@ async function runPlanOnly(
     onLog: log,
   });
 
-  const agents = await loadAgents(client, projectDir);
+  const agents = await loadAgents(client, projectDir, { signal });
   const outcome = await generatePlan(executor, {
     task: options.task,
     agents,
     workDir: projectDir,
     runId,
     timeoutMs: timeoutSeconds * 1000,
+    maxCost,
     signal,
     onAttempt: (attempt) => log(`[planner] attempt ${attempt} ...`),
   });
 
   log(
-    `[planner] ${outcome.plan ? `${outcome.plan.steps.length} step(s)` : "failed"} (${formatDuration(outcome.execution.durationMs)}, ${formatCost(outcome.execution.cost, outcome.execution.costEstimated)})`,
+    `[planner] ${outcome.plan ? `${outcome.plan.steps.length} step(s)` : "failed"} (${formatDuration(outcome.execution.durationMs)}, ${formatCost(
+          outcome.execution.cost,
+          outcome.execution.costEstimated,
+          isCostKnown(outcome.execution),
+        )})`,
   );
 
   if (!outcome.plan) {
@@ -798,6 +829,10 @@ async function runPlanOnly(
   }
 
   const spent = (outcome.execution.cost ?? 0) + (outcome.execution.priorCost ?? 0);
+  if (maxCost !== undefined && !isStepCostKnown(outcome.execution)) {
+    log("error: cost is unknown; --max-cost cannot be enforced safely");
+    return 1;
+  }
   if (maxCost !== undefined && spent > maxCost) {
     log(`error: cost limit exceeded: $${spent.toFixed(4)} > $${maxCost.toFixed(4)}`);
     return 1;
@@ -866,9 +901,15 @@ async function runWake(
   // silence it.
   if (options.wakeRegister !== undefined) {
     const sessionID = options.wakeRegister;
-    const client = await createOpenCodeClient();
+    const client = await createOpenCodeClient(signal);
     try {
-      await client.session.get({ sessionID });
+      await withRequestDeadline(
+        signal,
+        Date.now() + DEFAULT_HTTP_TIMEOUT_MS,
+        DEFAULT_HTTP_TIMEOUT_MS,
+        "session.get(wake-register)",
+        (requestSignal) => client.session.get({ sessionID }, { signal: requestSignal }),
+      );
     } catch (error) {
       log(
         `wake: session is not readable: ${error instanceof Error ? error.message : String(error)}`,
@@ -900,7 +941,7 @@ async function runWake(
 
   const queue = openWake(projectDir);
   try {
-    const client = await createOpenCodeClient();
+    const client = await createOpenCodeClient(signal);
     const result = await runWave(client, queue, {
       maxCost: options.wakeMaxCost,
       maxSteps: options.wakeMaxSteps,
@@ -911,9 +952,12 @@ async function runWake(
     console.log(
       `wake: ${result.outcome} delivered=${result.delivered} messages=${result.messages} ` +
         `failed=${result.failed} expired=${result.expired} skipped=${result.skipped} ` +
-        `pending=${result.pendingLeft} wavecost=~$${result.cost.toFixed(4)}`,
+        `pending=${result.pendingLeft} wavecost=~$${result.cost.toFixed(4)} ` +
+        `coststate=${result.costState}`,
     );
-    return result.failed > 0 ? 1 : 0;
+    for (const warning of result.warnings) log(`wake: warning: ${warning}`);
+    if (result.error) log(`wake: error: ${result.error}`);
+    return result.error || result.failed > 0 ? 1 : 0;
   } finally {
     queue.close();
   }
@@ -935,7 +979,8 @@ function showWakeStatus(projectDir: string): number {
     const stats = queue.stats();
     console.log(
       `wake: pending=${stats.pending} delivered=${stats.delivered} failed=${stats.failed} ` +
-        `expired=${stats.expired} cancelled=${stats.cancelled} totalcost=~$${stats.knownCost.toFixed(4)}`,
+        `expired=${stats.expired} cancelled=${stats.cancelled} totalcost=~$${stats.knownCost.toFixed(4)} ` +
+        `pending_cost_batches=${stats.pendingCostBatches} unknown_cost_batches=${stats.unknownCostBatches}`,
     );
     if (stats.nextAt) console.log(`next_at: ${stats.nextAt}`);
     for (const event of queue.list({ limit: 20 })) {
@@ -1151,6 +1196,7 @@ type TeamFlagInput = Pick<
   | "teamMaxRounds"
   | "maxCostExplicit"
   | "maxCost"
+  | "noMaxCost"
   | "teamParallel"
   | "teamMaxAttempts"
   | "teamKeepWorktrees"
@@ -1163,7 +1209,7 @@ export function teamRunFlags(options: TeamFlagInput, config: DeusConfig): TeamRu
   return {
     autoLead: options.teamAutoLead,
     maxRounds: options.teamMaxRounds,
-    maxCost: options.maxCostExplicit ? options.maxCost : config.maxCost,
+    maxCost: configuredMaxCost(options, config),
     maxParallel: options.teamParallel,
     maxAttempts: options.teamMaxAttempts,
     keepWorktrees: options.teamKeepWorktrees,
@@ -1194,7 +1240,9 @@ async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number
       throw new TeamError("not_found", `team not found: ${teamName}`);
     }
 
-    const client = await createOpenCodeClient();
+    const flags = teamRunFlags(options, config);
+    preflightCostCap(flags.maxCost, [options.model], "team");
+    const client = await createOpenCodeClient(signal);
     // Two runs started in the same millisecond would share a directory, a
     // worktree and a branch. Make the id unique before anything uses it.
     let runId = makeRunId();
@@ -1210,7 +1258,7 @@ async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number
       timeoutMs: options.timeoutSeconds * 1_000,
       signal,
       onProgress: (line) => log(`team: ${line}`),
-      ...teamRunFlags(options, config),
+      ...flags,
     });
 
     for (const task of result.tasks) {
@@ -1223,15 +1271,17 @@ async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number
         task.gate ? `gate: ${task.gate.status}` : undefined,
         task.reason ? `reason: ${oneLine(task.reason)}` : undefined,
         task.lead ? `lead: ${task.lead.decision} (${oneLine(task.lead.reason)})` : undefined,
-        task.cost !== undefined ? `cost=~$${task.cost.toFixed(4)}` : undefined,
+        task.cost !== undefined || task.costKnown === false
+          ? `cost=${formatCost(task.cost, false, task.costKnown)}`
+          : undefined,
       ].filter(Boolean);
       console.log(details.join(" "));
     }
     console.log(
       `team: merged=${result.merged} review=${result.review} blocked=${result.blocked} ` +
         `errors=${result.errors} skipped=${result.skipped} waiting=${result.waiting} ` +
-        `rounds=${result.rounds} cost=~$${result.cost.toFixed(4)} ` +
-        `lead=~$${result.leadCost.toFixed(4)}` +
+        `rounds=${result.rounds} cost=${formatCost(result.cost, true, result.costKnown)} ` +
+        `lead=${formatCost(result.leadCost, true, result.leadCostKnown)}` +
         `${result.costCapped ? " stopped-by-cost" : ""} run=${result.runId}`,
     );
 
@@ -1345,7 +1395,11 @@ async function main(): Promise<void> {
   const timeoutSeconds = options.timeoutExplicit
     ? options.timeoutSeconds
     : (config.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS);
-  const maxCost = options.maxCostExplicit ? options.maxCost : config.maxCost;
+  const maxCost = configuredMaxCost(options, config);
+  preflightCostCap(maxCost, [model], "pipeline");
+  if (state && maxCost !== undefined && !isRunCostKnown(state)) {
+    throw new Error("pipeline: checkpoint cost is unknown; --max-cost cannot be enforced safely");
+  }
   const useWorktree = options.worktreeExplicit
     ? options.worktree
     : (config.worktree ?? true);
@@ -1360,6 +1414,10 @@ async function main(): Promise<void> {
       "warning: no checks configured; the gate is disabled. Add checks to deus.json to verify runs.",
     );
   }
+
+  // Service discovery/ensure is bounded and happens before the project lock,
+  // so a silent local service cannot leave a live runner holding that lock.
+  const client = await createOpenCodeClient(controller.signal);
 
   // A pipeline writes the same project worktree, `.deus/worktrees` and git
   // index as a team run, so it takes the same project lock. An exception here
@@ -1409,11 +1467,17 @@ async function main(): Promise<void> {
     steps = getPipeline(pipelineName);
   }
 
-  const client = await createOpenCodeClient();
   // An explicit --model is the only thing that disables per-agent models. A
   // resumed run keeps using the agent model: `state.model` is derived, not a
   // choice, so remaining steps must behave like they would on a fresh run.
   const registry = loadRegistry(workDir);
+  preflightCostCap(
+    maxCost,
+    options.modelExplicit
+      ? [model]
+      : [model, ...registry.list().flatMap((agent) => (agent.model ? [agent.model] : []))],
+    "pipeline agents",
+  );
   const modelFor = options.modelExplicit
     ? undefined
     : (agent: string) => agentModel(registry, agent, model);
@@ -1426,7 +1490,7 @@ async function main(): Promise<void> {
   });
 
   if (options.fromPlan) {
-    const agents = await loadAgents(client, workDir);
+    const agents = await loadAgents(client, workDir, { signal: controller.signal });
     const plan = validatePlan(readPlanFile(options.fromPlan), agents);
     steps = planToSteps(plan.steps);
     initialPlan = plan.steps;
@@ -1435,7 +1499,7 @@ async function main(): Promise<void> {
 
   const planner =
     pipelineName === "auto" && !state?.plan
-      ? { agents: await loadAgents(client, workDir) }
+      ? { agents: await loadAgents(client, workDir, { signal: controller.signal }) }
       : undefined;
 
   if (!state && steps.length === 0 && !planner) {
@@ -1497,7 +1561,11 @@ async function main(): Promise<void> {
         "",
         `- Session: \`${applied.resolution.sessionID || "none"}\``,
         `- Status: **${applied.resolution.status}**`,
-        `- Cost: ${formatCost(applied.resolution.cost, applied.resolution.costEstimated)}`,
+        `- Cost: ${formatCost(
+            applied.resolution.cost,
+            applied.resolution.costEstimated,
+            isCostKnown(applied.resolution),
+          )}`,
         applied.resolution.error ? `- Error: ${applied.resolution.error}` : "",
         "",
         "## Output",

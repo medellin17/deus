@@ -6,7 +6,7 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { teamRunFlags } from "../../v2/cli.ts";
+import { formatCost, teamRunFlags } from "../../v2/cli.ts";
 import { teamExitCode, type TeamRunResult } from "../../v2/team.ts";
 
 const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
@@ -26,6 +26,7 @@ function cli(args: string[]): { code: number; stdout: string; stderr: string } {
   const result = spawnSync(process.execPath, ["--import", "tsx", "src/v2/cli.ts", ...args], {
     cwd: repoRoot,
     encoding: "utf-8",
+    timeout: 10_000,
   });
   return {
     code: result.status ?? 1,
@@ -61,6 +62,8 @@ function summary(overrides: Partial<TeamRunResult>): TeamRunResult {
     waiting: 0,
     rounds: 0,
     leadCost: 0,
+    leadCostKnown: true,
+    costKnown: true,
     costCapped: false,
     cost: 0,
     ...overrides,
@@ -98,12 +101,23 @@ void describe("teamExitCode", () => {
   });
 });
 
+void describe("formatCost", () => {
+  void it("prints unknown instead of a fabricated zero", () => {
+    assert.equal(formatCost(undefined, false, false), "unknown");
+    assert.equal(formatCost(0, false, false), "unknown");
+    assert.equal(formatCost(undefined, false, true), "unknown");
+    assert.equal(formatCost(0, false, true), "$0.0000");
+    assert.equal(formatCost(0.1, true, true), "~$0.1000");
+  });
+});
+
 void describe("teamRunFlags", () => {
   const base = {
     teamAutoLead: true,
     teamMaxRounds: 4,
     maxCostExplicit: false,
     maxCost: undefined,
+    noMaxCost: false,
     teamParallel: 2,
     teamMaxAttempts: 5,
     teamKeepWorktrees: true,
@@ -131,8 +145,55 @@ void describe("teamRunFlags", () => {
     assert.equal(flags.maxCost, 0.25);
   });
 
+  void it("lets --no-max-cost override both CLI and deus.json caps", () => {
+    const flags = teamRunFlags(
+      { ...base, noMaxCost: true, maxCostExplicit: true, maxCost: 0 },
+      { maxCost: 9 },
+    );
+    assert.equal(flags.maxCost, undefined);
+  });
+
   void it("leaves the task list undefined when the flag is absent", () => {
     assert.equal(teamRunFlags({ ...base, teamTasks: undefined }, {}).taskIds, undefined);
+  });
+});
+
+void describe("cost cap CLI preflight", () => {
+  void it("rejects an unknown model before service discovery or a session", () => {
+    const result = cli([
+      "--cwd",
+      tempDir(),
+      "--model",
+      "unknown/model",
+      "--max-cost",
+      "0.1",
+      "--no-worktree",
+      "task",
+    ]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /cost is unknown for model unknown\/model/);
+    assert.doesNotMatch(result.stderr, /service|session/i);
+  });
+
+  void it("starts no work for --max-cost 0 even with a free model", () => {
+    const result = cli([
+      "--cwd",
+      tempDir(),
+      "--model",
+      "opencode-go/hungerg-free",
+      "--max-cost",
+      "0",
+      "--no-worktree",
+      "task",
+    ]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /--max-cost 0 starts no work/);
+  });
+
+  void it("documents --no-max-cost", () => {
+    const result = cli(["--help"]);
+    assert.equal(result.code, 0);
+    assert.match(result.stdout, /--no-max-cost/);
   });
 });
 

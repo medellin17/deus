@@ -89,4 +89,15 @@ void describe("loadAgents", () => {
     assert.deepEqual(calls, ["scoped", "default"]);
     assert.equal(plannerCalled, false);
   });
+
+  void it("bounds a silent agent list call", async () => {
+    const client = {
+      agent: { list: () => new Promise<never>(() => undefined) },
+    } as unknown as OpenCodeClient;
+
+    await assert.rejects(
+      loadAgents(client, "/tmp/slow", { httpTimeoutMs: 20 }),
+      /agent\.list\(scoped\) timed out/,
+    );
+  });
 });
