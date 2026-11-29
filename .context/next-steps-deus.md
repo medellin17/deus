@@ -1,6 +1,6 @@
 # deus: что дальше (состояние на 2026-11-29)
 
-> Точка входа для продолжения работы. Baseline commit: `f7cab87` (C0–C6 запушены);
+> Точка входа для продолжения работы. Baseline commit: `320dd9c` (C0–C7 запушены);
 > Runtime P1/P1b — `6e71206`. Текущие тесты: 607, `typecheck` 0, `v2:smoke` ok,
 > live same-id probe OpenCode 2.4.2 — один durable admission.
 
@@ -23,7 +23,7 @@
 | Orchestration C4 | done, `497dcc9`; planner/plan review/rework |
 | Orchestration C5 | done, `eddbd3c`; cards/gate/verify/close |
 | Orchestration C6 | done, `f7cab87`; CLI/artifacts/safe apply, live Hy4 + DeepSeek |
-| Orchestration C7 | done, не закоммичена; schema v5 task model, agent/policy routing |
+| Orchestration C7 | done, `320dd9c`; schema v5 task model, agent/policy routing |
 
 Аудит: `.context/deep-audit-report.md` (4 направления, TOP-3 угрозы).
 Планы P1: `.context/plan-06…09-*.md`. Дорожная карта:
