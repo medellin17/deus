@@ -12,6 +12,13 @@ import { createOpenCodeClient } from "./client.ts";
 import { loadConfig, resolveChecks, type DeusConfig } from "./config.ts";
 import { SessionExecutor } from "./executor.ts";
 import { DEFAULT_HTTP_TIMEOUT_MS, withRequestDeadline } from "./http.ts";
+import {
+  applyModelProfile,
+  assertModelRef,
+  DEFAULT_MODEL_PROFILE,
+  resolveStepModel,
+  validateStepModels,
+} from "./model.ts";
 import { loadPolicy } from "./permissions.ts";
 import { isCostKnown, isStepCostKnown, preflightCostCap } from "./pricing.ts";
 import {
@@ -773,6 +780,7 @@ async function runPlanOnly(
   const model = options.modelExplicit
     ? options.model
     : (config.model ?? DEFAULT_MODEL);
+  assertModelRef(model, options.modelExplicit ? "--model" : "run model");
   const timeoutSeconds = options.timeoutExplicit
     ? options.timeoutSeconds
     : (config.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS);
@@ -795,9 +803,14 @@ async function runPlanOnly(
   process.once("exit", () => runLock.release());
   const executor = new SessionExecutor(client, {
     model,
-    modelFor: options.modelExplicit
-      ? undefined
-      : (agent: string) => agentModel(registry, agent, model),
+    modelFor: (step) =>
+      options.modelExplicit
+        ? model
+        : resolveStepModel({
+            step,
+            registry,
+            fallback: model,
+          }),
     policy: loadPolicy(resolvePolicyPath(options, config, projectDir)),
     keepSessions: false,
     onLog: log,
@@ -1392,11 +1405,58 @@ async function main(): Promise<void> {
   const model = options.modelExplicit
     ? options.model
     : (state?.model ?? config.model ?? DEFAULT_MODEL);
+  assertModelRef(model, options.modelExplicit ? "--model" : "run model");
   const timeoutSeconds = options.timeoutExplicit
     ? options.timeoutSeconds
     : (config.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS);
   const maxCost = configuredMaxCost(options, config);
-  preflightCostCap(maxCost, [model], "pipeline");
+  const modelProfile = config.modelProfile ?? DEFAULT_MODEL_PROFILE;
+
+  // Static step ids are known before service discovery. Validate stepModels and
+  // their prices here so a typo cannot create a session or worktree first.
+  let staticSteps: PipelineStepDef[] | undefined;
+  if (state?.plan?.length || pipelineName === "auto" || pipelineName === "plan") {
+    staticSteps = undefined;
+  } else if (pipelineName === "direct") {
+    staticSteps = [
+      {
+        id: "direct",
+        agent: options.agent ?? state?.steps[0]?.agent ?? "build",
+        task: "{task}",
+        gate: true,
+      },
+    ];
+  } else {
+    staticSteps = getPipeline(pipelineName);
+  }
+
+  if (config.stepModels !== undefined) {
+    if (staticSteps === undefined) {
+      throw new Error(`stepModels is not supported for pipeline "${pipelineName}"`);
+    }
+    validateStepModels(config.stepModels, staticSteps, pipelineName);
+  }
+
+  if (staticSteps !== undefined) {
+    const profiled = applyModelProfile(staticSteps, modelProfile);
+    preflightCostCap(
+      maxCost,
+      options.modelExplicit
+        ? [model]
+        : profiled.map((step) =>
+            resolveStepModel({
+              step,
+              stepModels: config.stepModels,
+              profile: modelProfile,
+              fallback: model,
+            }),
+          ),
+      "pipeline steps",
+    );
+  } else {
+    preflightCostCap(maxCost, [model], "pipeline");
+  }
+
   if (state && maxCost !== undefined && !isRunCostKnown(state)) {
     throw new Error("pipeline: checkpoint cost is unknown; --max-cost cannot be enforced safely");
   }
@@ -1450,37 +1510,42 @@ async function main(): Promise<void> {
 
   let steps: PipelineStepDef[];
   let initialPlan: PlanStep[] | undefined;
-  if (state?.plan?.length) {
+  if (staticSteps !== undefined) {
+    steps = staticSteps;
+  } else if (state?.plan?.length) {
     steps = planToSteps(state.plan);
-  } else if (pipelineName === "direct") {
-    steps = [
-      {
-        id: "direct",
-        agent: options.agent ?? state?.steps[0]?.agent ?? "build",
-        task: "{task}",
-        gate: true,
-      },
-    ];
-  } else if (pipelineName === "auto" || pipelineName === "plan") {
-    steps = [];
   } else {
-    steps = getPipeline(pipelineName);
+    steps = [];
   }
 
-  // An explicit --model is the only thing that disables per-agent models. A
-  // resumed run keeps using the agent model: `state.model` is derived, not a
-  // choice, so remaining steps must behave like they would on a fresh run.
+  // A resumed run keeps using role/agent models: `state.model` is the fallback,
+  // not a new explicit choice. Profile and frontmatter are resolved per step.
   const registry = loadRegistry(workDir);
+  if (staticSteps !== undefined) {
+    steps = applyModelProfile(steps, modelProfile, registry);
+  }
+  const activeStepModels = staticSteps === undefined ? undefined : config.stepModels;
+  const activeProfile = staticSteps === undefined ? undefined : modelProfile;
+  const modelFor = (step: PipelineStepDef): string =>
+    resolveStepModel({
+      step,
+      explicitModel: options.modelExplicit ? model : undefined,
+      stepModels: activeStepModels,
+      profile: activeProfile,
+      registry,
+      fallback: model,
+    });
   preflightCostCap(
     maxCost,
     options.modelExplicit
       ? [model]
-      : [model, ...registry.list().flatMap((agent) => (agent.model ? [agent.model] : []))],
+      : [
+          model,
+          ...registry.list().flatMap((agent) => (agent.model ? [agent.model] : [])),
+          ...steps.map(modelFor),
+        ],
     "pipeline agents",
   );
-  const modelFor = options.modelExplicit
-    ? undefined
-    : (agent: string) => agentModel(registry, agent, model);
   const executor = new SessionExecutor(client, {
     model,
     modelFor,
@@ -1495,6 +1560,11 @@ async function main(): Promise<void> {
     steps = planToSteps(plan.steps);
     initialPlan = plan.steps;
     if (!task) task = plan.goal;
+    preflightCostCap(
+      maxCost,
+      options.modelExplicit ? [model] : steps.map(modelFor),
+      "from-plan steps",
+    );
   }
 
   const planner =

@@ -295,8 +295,8 @@ describe("per-agent model", () => {
 
     const executor = new SessionExecutor(client, {
       model: "tokenharbor/deepseek-v4.1-flash:free",
-      modelFor: (agent) =>
-        agent === "builder" ? "opencode-go/deepseek-v4.1-flash#high" : undefined,
+      modelFor: (step) =>
+        step.agent === "builder" ? "opencode-go/deepseek-v4.1-flash#high" : undefined,
       keepSessions: true,
       onLog: (message) => logs.push(message),
     });
@@ -311,6 +311,7 @@ describe("per-agent model", () => {
     });
 
     assert.equal(result.status, "succeeded");
+    assert.equal(result.model, "opencode-go/deepseek-v4.1-flash#high");
     assert.deepEqual(created, [
       { providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: "high" },
     ]);
@@ -318,7 +319,7 @@ describe("per-agent model", () => {
     assert.equal(result.cost, 0.15);
     assert.equal(result.costEstimated, true);
     assert.ok(
-      logs.some((line) => line.includes("agent model opencode-go/deepseek-v4.1-flash#high")),
+      logs.some((line) => line.includes("model opencode-go/deepseek-v4.1-flash#high")),
       "the override should be logged so artifacts are not misleading",
     );
   });

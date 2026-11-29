@@ -29,6 +29,8 @@ void describe("loadConfig", () => {
       path.join(dir, "deus.json"),
       JSON.stringify({
         model: "opencode-go/deepseek-v4.1-flash#max",
+        modelProfile: "local",
+        stepModels: { implement: "bonsai/bonsai#xhigh" },
         timeoutSeconds: 600,
         maxCost: 0.1,
         pipeline: "fix",
@@ -47,6 +49,8 @@ void describe("loadConfig", () => {
     const config = loadConfig(dir);
 
     assert.equal(config.model, "opencode-go/deepseek-v4.1-flash#max");
+    assert.equal(config.modelProfile, "local");
+    assert.deepEqual(config.stepModels, { implement: "bonsai/bonsai#xhigh" });
     assert.equal(config.timeoutSeconds, 600);
     assert.equal(config.maxCost, 0.1);
     assert.equal(config.pipeline, "fix");
@@ -58,6 +62,21 @@ void describe("loadConfig", () => {
       { name: "test", command: "npm test" },
       { name: "lint", command: "npm run lint && npm run typecheck" },
     ]);
+  });
+
+  void it("validates model policy fields", () => {
+    const dir = tempDir();
+    fs.writeFileSync(path.join(dir, "deus.json"), JSON.stringify({ modelProfile: "cloud" }));
+    assert.throws(() => loadConfig(dir), /modelProfile/);
+
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ stepModels: { implement: "bad-model" } }),
+    );
+    assert.throws(() => loadConfig(dir), /stepModels\.implement/);
+
+    fs.writeFileSync(path.join(dir, "deus.json"), JSON.stringify({ model: "bad-model" }));
+    assert.throws(() => loadConfig(dir), /"model"/);
   });
 
   void it("rejects broken JSON", () => {

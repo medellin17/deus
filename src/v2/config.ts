@@ -1,12 +1,16 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { isModelRef, type ModelProfile } from "./model.ts";
 import type { CheckCommand } from "./types.ts";
 
 export const CONFIG_FILE = "deus.json";
 
 export interface DeusConfig {
   model?: string;
+  modelProfile?: ModelProfile;
+  /** Per-step model overrides for static pipelines, keyed by step id. */
+  stepModels?: Record<string, string>;
   timeoutSeconds?: number;
   maxCost?: number;
   pipeline?: string;
@@ -64,6 +68,34 @@ function optionalBoolean(file: string, key: string, value: unknown): boolean | u
   return value;
 }
 
+function parseModelProfile(file: string, value: unknown): ModelProfile | undefined {
+  if (value === undefined) return undefined;
+  if (value !== "default" && value !== "local") {
+    throw new Error(`${file}: "modelProfile" must be "default" or "local"`);
+  }
+  return value;
+}
+
+function parseStepModels(file: string, value: unknown): Record<string, string> | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) {
+    throw new Error(`${file}: "stepModels" must be an object of step id → model`);
+  }
+
+  const entries: Array<[string, string]> = [];
+  for (const [stepId, raw] of Object.entries(value)) {
+    if (stepId.trim().length === 0) {
+      throw new Error(`${file}: "stepModels" keys must be non-empty step ids`);
+    }
+    const model = requiredString(file, `stepModels.${stepId}`, raw);
+    if (!isModelRef(model)) {
+      throw new Error(`${file}: "stepModels.${stepId}" has an invalid model reference`);
+    }
+    entries.push([stepId, model]);
+  }
+  return Object.fromEntries(entries);
+}
+
 function parseChecks(file: string, value: unknown): CheckCommand[] | undefined {
   if (value === undefined) return undefined;
   if (!isRecord(value)) {
@@ -108,8 +140,15 @@ export function loadConfig(projectDir: string): DeusConfig {
     throw new Error(`${CONFIG_FILE}: expected a JSON object`);
   }
 
+  const model = optionalString(CONFIG_FILE, "model", raw.model);
+  if (model !== undefined && !isModelRef(model)) {
+    throw new Error(`${CONFIG_FILE}: "model" has an invalid model reference`);
+  }
+
   return {
-    model: optionalString(CONFIG_FILE, "model", raw.model),
+    model,
+    modelProfile: parseModelProfile(CONFIG_FILE, raw.modelProfile),
+    stepModels: parseStepModels(CONFIG_FILE, raw.stepModels),
     timeoutSeconds: optionalPositiveNumber(CONFIG_FILE, "timeoutSeconds", raw.timeoutSeconds),
     maxCost: optionalNumber(CONFIG_FILE, "maxCost", raw.maxCost),
     pipeline: optionalString(CONFIG_FILE, "pipeline", raw.pipeline),

@@ -74,3 +74,42 @@
 - **Rule:** Schema v4 migration/backfill is atomic and idempotent; read-only v3 status does not migrate; prune removes orphan batches.
   **Why:** Existing boards must remain readable and batch rows must not accumulate without events.
   **Check:** `wake.test.ts` migration/read-only/prune tests.
+
+## Orchestration C0 — model policy
+
+- **Rule:** Effective step model has one priority: explicit `--model` → `stepModels[step.id]` → built-in/profile model → agent frontmatter → run-level fallback.
+  **Why:** Multiple independent overrides make cost attribution and resume nondeterministic.
+  **Check:** `src/__tests__/v2/model.test.ts` and `executor.test.ts`.
+- **Rule:** Unknown `stepModels` step ids and invalid model references fail before the first session; capped runs preflight every effective static-step model.
+  **Why:** A typo must not start paid work or be discovered after side effects.
+  **Check:** `src/__tests__/v2/cli-model.test.ts`, `config.test.ts`.
+- **Rule:** `stepModels` and model profiles are not applied to dynamic `auto`/`--from-plan` steps in this stage; frontmatter and run fallback remain.
+  **Why:** Dynamic step ids are not known before the first session, and the SPEC defers per-step models for these modes.
+  **Check:** `model.test.ts` and `cli-model.test.ts`.
+- **Rule:** Every real `StepExecution` records the actual model used, and artifacts/summary render it.
+  **Why:** Cost and session evidence must identify the model that actually ran, not only the run fallback.
+  **Check:** `executor.test.ts` and `pipeline.test.ts` artifact assertions.
+
+## Orchestration C1 — stack roles
+
+- **Rule:** Stack uses exactly `architect`, `planner`, `reviewer`, `implementer`, `verifier`; live agent id is resolved before execution and optional local `role` metadata must match.
+  **Why:** A phase must not silently run under the wrong role or an unavailable agent.
+  **Check:** `src/__tests__/v2/roles.test.ts` and `registry.test.ts`.
+- **Rule:** Every stack phase except implementer/close receives the read-only overlay; reviewer/verifier cannot edit, shell or spawn subagents.
+  **Why:** Review independence and read-only investigation must be enforced by the runner, not only prompt text.
+  **Check:** `roles.test.ts`; stack integration tests in C3–C5.
+- **Rule:** Role instructions live in `.opencode/agents/*.md`, not in TypeScript prompt constants.
+  **Why:** One definition is shared by stack and future pipeline mappings.
+  **Check:** repository agent files and `src/v2/roles.ts`.
+
+## Orchestration C2 — structured verdicts
+
+- **Rule:** Reviewer/verifier output is accepted only as one JSON object (clean or one fenced block) with a validated verdict, findings and evidence.
+  **Why:** Prose, duplicated verdict keys or partial JSON must never authorize a transition.
+  **Check:** `src/__tests__/v2/verdict.test.ts`.
+- **Rule:** `pass` has no findings; `changes_requested` has at least one actionable finding; `blocked` has a finding or evidence.
+  **Why:** The state machine needs an unambiguous, actionable result.
+  **Check:** `verdict.test.ts` consistency matrix.
+- **Rule:** Invalid verdict is a failed phase, never an implicit pass.
+  **Why:** Fail-closed behavior is required before implementation or merge.
+  **Check:** parser tests and stack transition tests in C4–C5.

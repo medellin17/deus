@@ -1,7 +1,7 @@
 # SPEC: Deus V2 — пятиролевой pipeline, model routing, teams и bounded swarm
 
 > Task: 2026-11-29-deus-orchestration
-> Status: draft — queued behind Runtime P1/P1b commit decision
+> Status: active
 > Дата: 2026-11-29
 > Проект: deus V2 runner (`src/v2`)
 
@@ -23,8 +23,8 @@ checkpoints и coding teams, но не реализует рабочий про�
 - swarm отсутствует; peer-to-peer swarm явно вынесен в non-goals предыдущей дорожной карты;
 - team-run не применяет custom permission policy и не поддерживает resume.
 
-Runtime P1 и P1b реализованы и верифицированы в рабочем дереве. Они являются базой для
-долгих team/swarm-прогонов; коммит остаётся отдельным решением пользователя.
+Runtime P1 и P1b реализованы, верифицированы и закоммичены в `6e71206`. Они являются
+базой для долгих team/swarm-прогонов.
 
 ## 2. Пользователи и сценарии
 
@@ -161,6 +161,20 @@ evidence: [...]
 - swarm не пишет код, не коммитит, не мержит и не меняет board.
 - swarm используется для investigation/review, не для реализации.
 
+### FR-7. Общие роли и совместимость текущих пайплайнов
+
+- Определения `architect`, `planner`, `reviewer`, `implementer` и `verifier`
+  переиспользуются stack pipeline и текущими `build/fix/audit`; промпты ролей не
+  дублируются в коде.
+- Шаги пайплайна привязываются к роли через `agent` id. Review/verify-шаги могут
+  использовать `reviewer`/`verifier` без изменения step id, checkpoint и artifact
+  формата.
+- Переход существующих пайплайнов постепенный: сначала включается обработка
+  structured verdicts, затем built-in шаги переводятся на новые роли. До явного
+  включения профиля сохраняется прежнее поведение.
+- Универсальный config-driven конструктор произвольных пайплайнов в первый этап не
+  входит; добавляются готовые stack-шаблоны и точечные привязки ролей.
+
 ## 5. Non-goals
 
 - Legacy V1 orchestrator.
@@ -171,6 +185,9 @@ evidence: [...]
 - Модели в `--from-plan` и `--pipeline auto` на первом этапе.
 - Изменение формата существующих run artifacts без миграции.
 - Автоматический commit/push без явной команды пользователя.
+- Применение `workspace.path` и `budget` агента в этой задаче; `role` используется
+  для маршрутизации, а read-only роли закрепляются permission overlay. `reports_to`
+  остаётся валидируемой метадатой. Эти ограничения — follow-up.
 
 ## 6. Ограничения
 
@@ -251,6 +268,6 @@ evidence: [...]
 
 ## 11. Активация
 
-SPEC активируется после решения по коммиту Runtime P1/P1b. Тогда файл переносится в
-корень `deus/SPEC.md`, а для этой задачи создаётся `PLAN.md` и plan review. Runtime P1/P1b
-уже архивированы со статусом `done` в `tasks/`.
+SPEC активирован в корне `deus/SPEC.md` после коммита Runtime P1/P1b `6e71206`.
+Для задачи создан `PLAN.md`; plan review завершён без `[Critical]`/`[Major]`.
+Runtime P1/P1b архивированы со статусом `done` в `tasks/`.

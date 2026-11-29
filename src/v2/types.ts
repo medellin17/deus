@@ -11,6 +11,8 @@ export interface PipelineStepDef {
   id: string;
   /** OpenCode agent id, e.g. "build", "plan", "reviewer". */
   agent: string;
+  /** Built-in/per-step model override, below CLI and deus.json stepModels. */
+  model?: string;
   /** Prompt template. Supports {task}, {prev}, {diff}. */
   task: string;
   /** Optional session-level permission overlay. */
@@ -70,6 +72,8 @@ export interface GateResult {
 export interface StepExecution {
   stepId: string;
   agent: string;
+  /** Actual model used for this attempt. */
+  model?: string;
   sessionID: string;
   status: "succeeded" | "failed";
   text: string;

@@ -36,6 +36,10 @@ npm run v2 -- --cwd /path/to/project --pipeline build "Добавь multiply(a, 
 ```json
 {
   "model": "opencode-go/hy4-flash-free#high",
+  "modelProfile": "default",
+  "stepModels": {
+    "implement": "opencode-go/deepseek-v4.1-flash#high"
+  },
   "timeoutSeconds": 900,
   "maxCost": 0.2,
   "pipeline": "build",
@@ -53,6 +57,21 @@ npm run v2 -- --cwd /path/to/project --pipeline build "Добавь multiply(a, 
 Все поля необязательны. `checks` — именованные команды проверки; массив команд
 склеивается через `&&`. Если `checks` нет, раннер ищет `test` в `package.json`.
 Файл конфига должен быть закоммичен: `.deus/` целиком в `.gitignore`.
+
+`modelProfile` принимает `default` или `local`. Профиль задаёт модели для ролей
+`architect`, `planner`, `reviewer`, `implementer`, `verifier`; обычные `plan`/`build`
+без role metadata сохраняют прежнюю модель. `stepModels` переопределяет модель
+конкретного шага статического `build/fix/audit/direct`. Для `auto` и `--from-plan`
+он пока отклоняется, а не игнорируется.
+
+Приоритет модели шага:
+
+```text
+--model → stepModels[step.id] → built-in/profile model → frontmatter агента → run model
+```
+
+Неизвестный step id и невалидная model reference отклоняются до первой сессии.
+Фактическая модель каждого шага пишется в `run.json`, step artifact и `run.md`.
 
 ## Пайплайны
 
@@ -348,16 +367,26 @@ git -C <project> diff <baseCommit>..deus/<runId>
 Все четыре необязательны. Битое поле, незакрытый блок или битый YAML — падение до первой
 сессии, с именем файла.
 
-**Что уже действует:** `model` из шапки — раннер берёт его для шага, если не задан явный
-`--model` (явный флаг старше шапки, шапка старше `deus.json`); это работает и на `--resume`.
+**Что уже действует:** `model` из шапки используется как fallback после `--model`,
+`stepModels` и profile/built-in model. `role` участвует в выборе profile-модели. Это
+работает и на `--resume`.
 
-**Что пока только данные:** `role`, `reports_to`, `workspace`, `budget` читаются и
-валидируются, но прогон ещё не ограничивают — их потребители появятся в следующих кирпичах.
+**Что пока только данные:** `reports_to`, `workspace`, `budget` читаются и валидируются,
+но прогон ещё не ограничивают — их потребители появятся в следующих кирпичах.
 `tools` — нативное поле: его соблюдает сам сервер OpenCode по тому же файлу, раннер лишь
 проверяет форму.
 
 Сервер OpenCode лишние ключи в шапке принимает (проверено живым прогоном), но `agent.list`
 их не отдаёт, поэтому реестр читает файлы сам.
+
+### Пять ролей stack
+
+В `.opencode/agents/` добавлены `architect`, `planner`, `reviewer`, `implementer`,
+`verifier`. Они переиспользуют модель `gemini-skills`, но адаптированы для deus:
+runner сохраняет SPEC/PLAN, а reviewer/verifier получают read-only overlay.
+Глобальные agent definitions тоже допустимы — локальные копии не обязательны.
+Сам stack runner появится в следующих карточках; старые пайплайны пока не меняют
+агентов.
 
 ## Доска задач
 

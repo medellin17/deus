@@ -240,6 +240,7 @@ function writeStepArtifact(
     `# Step ${String(index).padStart(2, "0")} — ${step.id}`,
     "",
     `- Agent: \`${result.agent}\``,
+    `- Model: \`${result.model ?? "unknown"}\``,
     `- Session: \`${result.sessionID || "none"}\``,
     result.attempt ? `- Attempt: ${result.attempt}` : undefined,
     `- Status: **${result.status}**`,
@@ -297,6 +298,7 @@ function writePlannerArtifact(runDir: string, result: StepExecution): void {
       "# Planner",
       "",
       `- Agent: \`${result.agent}\``,
+      `- Model: \`${result.model ?? "unknown"}\``,
       `- Session: \`${result.sessionID || "none"}\``,
       result.attempt ? `- Attempt: ${result.attempt}` : "",
       `- Status: **${result.status}**`,
@@ -356,11 +358,11 @@ export function writeRunSummary(runDir: string, state: RunState): void {
     "",
     "## Steps",
     "",
-    "| # | Step | Agent | Checks | Status | Duration |",
-    "|---|---|---|---|---|---|",
+    "| # | Step | Agent | Model | Checks | Status | Duration |",
+    "|---|---|---|---|---|---|---|",
     ...state.steps.map(
       (step, index) =>
-        `| ${index} | [${step.stepId}](${stepFileName(index, step.stepId)}) | ${step.agent} | ${step.gate?.status ?? "—"} | ${step.status} | ${formatDuration(step.durationMs)} |`,
+        `| ${index} | [${step.stepId}](${stepFileName(index, step.stepId)}) | ${step.agent} | ${step.model ?? "unknown"} | ${step.gate?.status ?? "—"} | ${step.status} | ${formatDuration(step.durationMs)} |`,
     ),
   );
 

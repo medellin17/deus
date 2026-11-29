@@ -1,8 +1,8 @@
 # deus: что дальше (состояние на 2026-11-29)
 
-> Точка входа для продолжения работы. Baseline commit: `0422c7e`; Runtime P1 и P1b
-> реализованы в рабочем дереве и не закоммичены. Тесты: 510, `typecheck` 0,
-> `v2:smoke` ok, live same-id probe OpenCode 2.4.2 — один durable admission.
+> Точка входа для продолжения работы. Baseline commit: `6e71206`; Runtime P1 и P1b
+> закоммичены и архивированы. Текущие тесты: 538, `typecheck` 0, `v2:smoke` ok, live same-id
+> probe OpenCode 2.4.2 — один durable admission.
 
 ## Где мы сейчас
 
@@ -16,8 +16,8 @@
 | Цикл доработки (rework → новая попытка → gate) | `a0041c0` |
 | Авто-лид (советник без инструментов) | `3814168` |
 | Целостность состояния (лок, восстановление, откат) | `0422c7e` |
-| Runtime P1 | реализован/верифицирован, коммит pending |
-| Runtime P1b | реализован/верифицирован, коммит pending |
+| Runtime P1 | done, `6e71206` |
+| Runtime P1b | done, `6e71206` |
 
 Аудит: `.context/deep-audit-report.md` (4 направления, TOP-3 угрозы).
 Планы P1: `.context/plan-06…09-*.md`. Дорожная карта:
@@ -51,11 +51,16 @@
 - read-only v3 status, миграция/backfill и prune orphan batches;
 - claim-lost race не включает kill-switch.
 
-## Следующая активная задача
+## Активная задача
 
-`tasks/2026-11-29-deus-orchestration/SPEC.md`: пятиролевый pipeline, model routing, teams и
-bounded swarm. Перед активацией нужен PLAN и review; Runtime P1/P1b архивированы как `done`.
-Коммит Runtime P1/P1b остаётся отдельным решением пользователя.
+`SPEC.md + PLAN.md`: пятиролевый pipeline, model routing, teams и
+bounded swarm. SPEC активирован, PLAN готов после ручного review без `[Critical]`/`[Major]`;
+отчёт `.context/plan-review-report.md`. C0 (единая model policy) завершён и верифицирован:
+527 тестов, typecheck и smoke зелёные. C1 (пять ролей и permission overlay) тоже
+завершён: 532 теста, typecheck и smoke зелёные. C2 (structured verdict parser)
+тоже завершён: 538 тестов и typecheck зелёные. Следующий шаг — C3 (stack checkpoint,
+discover и SPEC approval). Решение по scope: `workspace/budget/reports_to` остаются
+follow-up.
 
 ## Отложенные follow-up
 
@@ -67,6 +72,7 @@ bounded swarm. Перед активацией нужен PLAN и review; Runtim
 6. Санитайз всех заметок (CLI/БД/wake), не только авто-лида.
 7. Разрезать `cli.ts` и `team.ts` до второго раннера.
 8. Логи с `runId`/`taskId`; `--board` печатает lease/blocked reason/ветки.
+9. `workspace.path`, `budget` и runtime-поведение `reports_to` агентов.
 
 ## Осознанно не чиним (при выбранной модели угроз)
 

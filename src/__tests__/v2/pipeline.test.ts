@@ -117,7 +117,10 @@ void describe("runPipeline", () => {
       { id: "one", agent: "a", task: "First: {task}" },
       { id: "two", agent: "b", task: "Second: {task}\nPrev:\n{prev}" },
     ];
-    const executor = new FakeExecutor((input) => ok(input, `out-${input.step.id}`));
+    const executor = new FakeExecutor((input) => ({
+      ...ok(input, `out-${input.step.id}`),
+      model: "test/model#high",
+    }));
     const options = baseOptions(steps, executor);
 
     const result = await runPipeline(options);
@@ -132,6 +135,11 @@ void describe("runPipeline", () => {
     assert.ok(fs.existsSync(path.join(runDir, "run.md")));
     assert.ok(fs.existsSync(path.join(runDir, "step-00-one.md")));
     assert.ok(fs.existsSync(path.join(runDir, "step-01-two.md")));
+    assert.match(
+      fs.readFileSync(path.join(runDir, "step-00-one.md"), "utf-8"),
+      /- Model: `test\/model#high`/,
+    );
+    assert.match(fs.readFileSync(path.join(runDir, "run.md"), "utf-8"), /test\/model#high/);
 
     const persisted = loadRunState(options.projectDir, options.runId);
     assert.equal(persisted.steps.length, 2);

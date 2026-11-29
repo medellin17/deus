@@ -8,11 +8,8 @@ import {
 
 export type OpenCodeClient = ReturnType<typeof OpenCode.make>;
 
-export interface ParsedModel {
-  providerID: string;
-  id: string;
-  variant?: string;
-}
+export { parseModelRef } from "./model.ts";
+export type { ParsedModel } from "./model.ts";
 
 /**
  * Connect to the shared OpenCode V2 service. The service owns authentication,
@@ -46,21 +43,4 @@ export async function createOpenCodeClient(
     baseUrl: endpoint.url,
     headers: Service.headers(endpoint),
   });
-}
-
-export function parseModelRef(ref: string): ParsedModel {
-  const slash = ref.indexOf("/");
-  if (slash <= 0 || slash === ref.length - 1) {
-    throw new Error(`Invalid model reference "${ref}", expected provider/model#variant`);
-  }
-
-  const providerID = ref.slice(0, slash);
-  const rest = ref.slice(slash + 1);
-  const hash = rest.indexOf("#");
-  if (hash === -1) return { providerID, id: rest };
-  return {
-    providerID,
-    id: rest.slice(0, hash),
-    variant: rest.slice(hash + 1) || undefined,
-  };
 }

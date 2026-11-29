@@ -23,6 +23,7 @@ import type {
   ExecutorInput,
   PermissionDecision,
   PermissionRule,
+  PipelineStepDef,
   StepExecution,
   TokenUsage,
 } from "./types.ts";
@@ -70,8 +71,8 @@ export interface SessionExecutorOptions {
   httpTimeoutMs?: number;
   /** Shared budget for metadata, interrupt and remove cleanup. */
   cleanupTimeoutMs?: number;
-  /** Per-agent model override; the run-level model stays the fallback. */
-  modelFor?: (agent: string) => string | undefined;
+  /** Per-step model override; the run-level model stays the fallback. */
+  modelFor?: (step: PipelineStepDef) => string | undefined;
 }
 
 function isAssistant(message: SessionMessageInfo): message is SessionMessageAssistant {
@@ -144,9 +145,9 @@ export class SessionExecutor implements Executor {
     const timeoutMs = input.step.timeoutMs ?? input.timeoutMs;
     const deadlineAt = started + timeoutMs;
     const firstOutputDeadlineAt = started + Math.min(this.options.firstOutputMs, timeoutMs);
-    const model = this.options.modelFor?.(input.step.agent) ?? this.options.model;
+    const model = this.options.modelFor?.(input.step) ?? this.options.model;
     if (model !== this.options.model) {
-      this.log(`step ${input.step.id}: agent model ${model}`);
+      this.log(`step ${input.step.id}: model ${model}`);
     }
     const title = `[deus-v2] ${input.runId} · ${input.step.id}`;
 
@@ -399,6 +400,7 @@ export class SessionExecutor implements Executor {
       const result: StepExecution = {
         stepId: input.step.id,
         agent: input.step.agent,
+        model,
         sessionID,
         status: succeeded ? "succeeded" : "failed",
         text: text.trim(),

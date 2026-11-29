@@ -3,12 +3,13 @@ import path from "node:path";
 
 import * as yaml from "js-yaml";
 
+import { MODEL_REF } from "./model.ts";
+
 /** Directory (relative to the run workdir) that holds the agent definitions. */
 export const AGENTS_DIR = path.join(".opencode", "agents");
 
 const DEFAULT_ROLE = "worker";
 const MAX_REPORTS_DEPTH = 2;
-const MODEL_REF = /^[^/\s#]+\/[^\s#]+(?:#[^\s#]+)?$/;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
 export interface AgentBudget {

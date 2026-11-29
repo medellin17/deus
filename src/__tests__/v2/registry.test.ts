@@ -260,6 +260,9 @@ void describe("loadRegistry", () => {
 
     assert.ok(registry.list().length > 0);
     assert.ok(registry.get("implementer-builder"));
+    for (const role of ["architect", "planner", "reviewer", "implementer", "verifier"]) {
+      assert.equal(registry.get(role)?.role, role);
+    }
   });
 });
 
