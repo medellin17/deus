@@ -463,6 +463,11 @@ close и итоговый evidence.
 
 ### C6. Stack CLI, artifacts и apply integration
 
+**Статус:** done, 2026-11-29. Evidence: typecheck, 592/592 tests, `v2:smoke ok`;
+контролируемые stack-циклы Hy4 Free и DeepSeek V4.1 Flash `high` прошли end-to-end
+(approval → plan review → card → gate → verify → close → merge). HungerG исключён
+пользователем; team/swarm smoke остаётся C11.
+
 **Зачем.** Пользователь должен управлять approval/resume и видеть доказательства.
 
 **Что.** Понятные флаги, progress, exit codes, `run.md`, безопасный apply.

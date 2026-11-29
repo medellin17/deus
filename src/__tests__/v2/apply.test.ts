@@ -131,6 +131,27 @@ void describe("applyRun", () => {
     assert.equal(git(repo, "status", "--porcelain"), "");
   });
 
+  void it("does not commit or merge a run that did not succeed", async () => {
+    const repo = makeRepo();
+    const prepared = prepare(repo);
+    fs.writeFileSync(path.join(prepared.workDir, "file.txt"), "two\n", "utf-8");
+    const checkpoint = stateFor(repo, prepared);
+    checkpoint.status = "waiting";
+
+    const result = await applyRun({
+      projectDir: repo,
+      workDir: prepared.workDir,
+      state: checkpoint,
+      merge: true,
+    });
+
+    assert.equal(result.status, "skipped");
+    assert.match(result.reason ?? "", /run is waiting, not succeeded/);
+    assert.equal(fs.readFileSync(path.join(repo, "file.txt"), "utf-8"), "one\n");
+    assert.equal(git(repo, "log", "--format=%s").split("\n").length, 1);
+    assert.equal(git(repo, "status", "--porcelain"), "");
+  });
+
   void it("does not commit or merge when already aborted", async () => {
     const repo = makeRepo();
     const prepared = prepare(repo);

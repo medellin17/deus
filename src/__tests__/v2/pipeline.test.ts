@@ -10,6 +10,7 @@ import {
   loadRunState,
   runDirFor,
   runPipeline,
+  writeRunSummary,
   type RunPipelineOptions,
 } from "../../v2/pipeline.ts";
 import type {
@@ -882,6 +883,86 @@ void describe("run cost knowledge", () => {
       isRunCostKnown({ ...base, apply: { status: "skipped", resolution: step } }),
       false,
     );
+  });
+});
+
+void describe("run summary", () => {
+  const now = new Date().toISOString();
+  const step: StepExecution = {
+    stepId: "verify-card-one",
+    agent: "verifier",
+    role: "verifier",
+    sessionID: "ses-verify",
+    status: "succeeded",
+    text: "verified",
+    transcript: "verified",
+    model: "test/model#high",
+    verdict: { verdict: "pass", findings: [], evidence: ["gate passed"] },
+    gate: { status: "passed", checks: [], durationMs: 1 },
+    startedAt: now,
+    endedAt: now,
+    durationMs: 1,
+    permissionDecisions: [],
+  };
+  const base: RunState = {
+    version: 1,
+    runId: "run-summary",
+    projectDir: "/tmp",
+    workDir: "/tmp",
+    worktree: false,
+    pipeline: "stack",
+    task: "ship it",
+    model: "test/model",
+    status: "succeeded",
+    createdAt: now,
+    updatedAt: now,
+    steps: [],
+  };
+
+  void it("keeps legacy summaries readable and shows an empty verdict column", () => {
+    const dir = tempDir();
+    writeRunSummary(dir, { ...base, pipeline: "build", steps: [{ ...step, verdict: undefined }] });
+    const summary = fs.readFileSync(path.join(dir, "run.md"), "utf-8");
+
+    assert.match(summary, /\| # \| Step \| Agent \| Model \| Checks \| Verdict \| Status \| Duration \|/);
+    assert.match(summary, /\| passed \| — \| succeeded \|/);
+    assert.doesNotMatch(summary, /Latest verdict/);
+    assert.doesNotMatch(summary, /Stack phase/);
+  });
+
+  void it("renders stack card progress and the latest structured verdict", () => {
+    const dir = tempDir();
+    const state: RunState = {
+      ...base,
+      plan: [{ id: "card-one", agent: "implementer", mode: "change", task: "do it" }],
+      steps: [step],
+      stack: {
+        version: 1,
+        phase: "implementing",
+        agents: {
+          architect: "architect",
+          planner: "planner",
+          reviewer: "reviewer",
+          implementer: "implementer",
+          verifier: "verifier",
+        },
+        spec: { path: "SPEC.md", hash: "a".repeat(64) },
+        questions: [],
+        approval: { hash: "a".repeat(64), approvedAt: now },
+        plan: { path: "PLAN.md", hash: "b".repeat(64) },
+        planRework: 0,
+        acceptedAt: now,
+        currentCard: 0,
+        cardRework: 0,
+        gateAttempt: 0,
+      },
+    };
+    writeRunSummary(dir, state);
+    const summary = fs.readFileSync(path.join(dir, "run.md"), "utf-8");
+
+    assert.match(summary, /Current card: 1\/1/);
+    assert.match(summary, /Latest verdict: `pass` — `verify-card-one` \(0 finding\(s\)\)/);
+    assert.match(summary, /\| passed \| pass \| succeeded \|/);
   });
 });
 

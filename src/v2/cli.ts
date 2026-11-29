@@ -128,7 +128,8 @@ Usage:
   node --import tsx src/v2/cli.ts --wake-status --cwd <project>
   node --import tsx src/v2/cli.ts --plan-only "task"
   node --import tsx src/v2/cli.ts --from-plan plan.json "task"
-  node --import tsx src/v2/cli.ts --resume <runId> --cwd <project>
+  node --import tsx src/v2/cli.ts --pipeline stack "task"
+  node --import tsx src/v2/cli.ts --cwd <project> --pipeline stack --resume <runId> [--approve-spec]
 
 Options:
   --pipeline <name>    Pipeline: build, fix, audit, auto, stack (default: build)
@@ -181,6 +182,11 @@ Options:
   --json               Print the final run state as JSON
   --smoke              Check service, model and session flow without a project
   --help               Show this help
+
+Exit codes:
+  0  success (merged, no changes, or intentionally left in a branch)
+  2  human checkpoint: SPEC approval, blocked stack, or pending merge
+  1  failed or interrupted
 `);
 }
 
@@ -553,6 +559,17 @@ function parseArgs(argv: string[]): CliOptions {
   if (options.approveSpec && !options.resume) {
     throw new CliInputError("--approve-spec requires --resume");
   }
+  if (options.pipeline === "stack") {
+    const together: Array<[boolean, string]> = [
+      [options.planOnly, "--plan-only"],
+      [options.fromPlan !== undefined, "--from-plan"],
+      [options.direct, "--direct"],
+      [options.agent !== undefined, "--agent"],
+    ];
+    for (const [present, flag] of together) {
+      if (present) throw new CliInputError(`--pipeline stack cannot be combined with ${flag}`);
+    }
+  }
   return options;
 }
 
@@ -724,8 +741,8 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'"'"'`)}'`;
 }
 
-export function stackExitCode(state: RunState): number {
-  if (state.status === "succeeded") return 0;
+export function stackExitCode(state: RunState, applyPending = false): number {
+  if (state.status === "succeeded") return applyPending ? 2 : 0;
   if (state.status === "waiting" || state.status === "blocked") return 2;
   return 1;
 }
@@ -734,7 +751,9 @@ export function stackResumeCommand(
   state: RunState,
   cliPath = fileURLToPath(import.meta.url),
 ): string {
-  return `${shellQuote(process.execPath)} --import tsx ${shellQuote(cliPath)} --cwd ${shellQuote(state.projectDir)} --pipeline stack --resume ${shellQuote(state.runId)} --approve-spec`;
+  const approval = state.stack?.phase === "awaiting_spec" ? " --approve-spec" : "";
+  const model = state.modelExplicit ? ` --model ${shellQuote(state.model)}` : "";
+  return `${shellQuote(process.execPath)} --import tsx ${shellQuote(cliPath)} --cwd ${shellQuote(state.projectDir)} --pipeline stack --resume ${shellQuote(state.runId)}${model}${approval}`;
 }
 
 function printApply(result: ApplyResult): void {
@@ -755,7 +774,7 @@ function printApply(result: ApplyResult): void {
   log(`apply:    skipped (${result.reason ?? "unknown"})`);
 }
 
-function printHumanResult(result: { runDir: string; state: RunState }): void {
+export function printHumanResult(result: { runDir: string; state: RunState }): void {
   const { state } = result;
   log("");
   log(`run:      ${state.runId}`);
@@ -799,12 +818,16 @@ function printHumanResult(result: { runDir: string; state: RunState }): void {
     if (state.stack.phase === "awaiting_spec" && state.stack.questions.length > 0) {
       log(`questions: ${state.stack.questions.length}`);
     }
-    if (
-      state.stack.phase === "awaiting_spec" &&
-      (state.status === "waiting" || state.status === "blocked")
-    ) {
-      log(`resume:   ${stackResumeCommand(state)}`);
+    const verdict = [...state.steps].reverse().find((step) => step.verdict !== undefined)?.verdict;
+    if (verdict) {
+      log(`verdict:  ${verdict.verdict} (${verdict.findings.length} finding(s))`);
     }
+  }
+  if (
+    state.stack &&
+    state.status !== "running"
+  ) {
+    log(`resume:   ${stackResumeCommand(state)}`);
   }
   log(`artifacts: ${result.runDir}`);
   if (state.apply) printApply(state.apply);
@@ -1519,6 +1542,10 @@ async function main(): Promise<void> {
   ensureDeusDir(projectDir);
   const config = loadConfig(projectDir);
 
+  if (options.planOnly && !options.pipelineExplicit && config.pipeline === "stack") {
+    throw new CliInputError("--plan-only cannot be used when deus.json selects the stack pipeline");
+  }
+
   if (options.planOnly) {
     process.exitCode = await runPlanOnly(options, projectDir, config, controller.signal);
     return;
@@ -1549,10 +1576,14 @@ async function main(): Promise<void> {
   if (options.approveSpec && pipelineName !== "stack") {
     throw new Error("--approve-spec is only valid for a stack pipeline resume");
   }
+  if (pipelineName === "stack" && options.agent !== undefined) {
+    throw new CliInputError("--pipeline stack cannot be combined with --agent");
+  }
 
   const model = options.modelExplicit
     ? options.model
     : (state?.model ?? config.model ?? DEFAULT_MODEL);
+  const modelExplicit = options.modelExplicit || state?.modelExplicit === true;
   assertModelRef(model, options.modelExplicit ? "--model" : "run model");
   const timeoutSeconds = options.timeoutExplicit
     ? options.timeoutSeconds
@@ -1594,7 +1625,7 @@ async function main(): Promise<void> {
     const profiled = applyModelProfile(staticSteps, modelProfile);
     preflightCostCap(
       maxCost,
-      options.modelExplicit
+      modelExplicit
         ? [model]
         : profiled.map((step) =>
             resolveStepModel({
@@ -1687,7 +1718,7 @@ async function main(): Promise<void> {
   const modelFor = (step: PipelineStepDef): string =>
     resolveStepModel({
       step,
-      explicitModel: options.modelExplicit ? model : undefined,
+      explicitModel: modelExplicit ? model : undefined,
       stepModels: activeStepModels,
       profile: activeProfile,
       registry,
@@ -1695,7 +1726,7 @@ async function main(): Promise<void> {
     });
   preflightCostCap(
     maxCost,
-    options.modelExplicit
+    modelExplicit
       ? [model]
       : [
           model,
@@ -1725,7 +1756,7 @@ async function main(): Promise<void> {
     if (!task) task = plan.goal;
     preflightCostCap(
       maxCost,
-      options.modelExplicit ? [model] : steps.map(modelFor),
+      modelExplicit ? [model] : steps.map(modelFor),
       "from-plan steps",
     );
   }
@@ -1751,6 +1782,7 @@ async function main(): Promise<void> {
           baseCommit,
           baseBranch,
           model,
+          modelExplicit,
           timeoutMs: timeoutSeconds * 1000,
           maxCost,
           checks,
@@ -1876,7 +1908,7 @@ async function main(): Promise<void> {
   runLock.release();
   process.exitCode =
     pipelineName === "stack"
-      ? stackExitCode(result.state)
+      ? stackExitCode(result.state, mergePending)
       : result.state.status === "succeeded"
         ? mergePending
           ? 2

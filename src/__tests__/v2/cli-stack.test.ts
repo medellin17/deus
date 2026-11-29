@@ -6,8 +6,8 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { stackExitCode, stackResumeCommand } from "../../v2/cli.ts";
-import type { RunState } from "../../v2/types.ts";
+import { printHumanResult, stackExitCode, stackResumeCommand } from "../../v2/cli.ts";
+import type { RunState, StepExecution } from "../../v2/types.ts";
 
 const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
 const tempDirs: string[] = [];
@@ -57,19 +57,99 @@ void describe("stack CLI", () => {
     assert.equal(stackExitCode(state("waiting")), 2);
     assert.equal(stackExitCode(state("blocked")), 2);
     assert.equal(stackExitCode(state("succeeded")), 0);
+    assert.equal(stackExitCode(state("succeeded"), true), 2);
     assert.equal(stackExitCode(state("failed")), 1);
     assert.equal(stackExitCode(state("interrupted")), 1);
   });
 
+  void it("rejects stack modes that cannot honor the stack contract", () => {
+    for (const args of [
+      ["--pipeline", "stack", "--plan-only", "task"],
+      ["--pipeline", "stack", "--from-plan", "plan.json", "task"],
+      ["--pipeline", "stack", "--direct", "--agent", "build", "task"],
+      ["--pipeline", "stack", "--agent", "build", "task"],
+    ]) {
+      const result = cli(args);
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /--pipeline stack cannot be combined with/);
+      assert.doesNotMatch(result.stderr, /service|session/i);
+    }
+  });
+
+  void it("rejects incompatible flags when deus.json selects stack", () => {
+    const dir = tempDir();
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ pipeline: "stack" }),
+      "utf-8",
+    );
+
+    const planOnly = cli(["--cwd", dir, "--plan-only", "task"]);
+    assert.equal(planOnly.code, 1);
+    assert.match(
+      planOnly.stderr,
+      /--plan-only cannot be used when deus\.json selects the stack pipeline/,
+    );
+    assert.doesNotMatch(planOnly.stderr, /service|session/i);
+
+    const agent = cli(["--cwd", dir, "--agent", "build", "task"]);
+    assert.equal(agent.code, 1);
+    assert.match(agent.stderr, /--pipeline stack cannot be combined with --agent/);
+    assert.doesNotMatch(agent.stderr, /service|session/i);
+  });
+
   void it("prints an executable approve/resume command with quoted paths", () => {
     const projectDir = path.join(tempDir(), "project with 'quote'");
-    const command = stackResumeCommand(state("waiting", projectDir), "/tmp/deus cli.ts");
+    const checkpoint = state("waiting", projectDir);
+    checkpoint.modelExplicit = true;
+    checkpoint.stack = {
+      version: 1,
+      phase: "awaiting_spec",
+      agents: {
+        architect: "architect",
+        planner: "planner",
+        reviewer: "reviewer",
+        implementer: "implementer",
+        verifier: "verifier",
+      },
+      spec: { path: "SPEC.md", hash: "a".repeat(64) },
+      questions: [],
+    };
+    const command = stackResumeCommand(checkpoint, "/tmp/deus cli.ts");
 
     assert.match(command, /--import tsx/);
     assert.match(command, /--pipeline stack/);
-    assert.match(command, /--resume 'run-stack' --approve-spec/);
+    assert.match(
+      command,
+      /--resume 'run-stack' --model 'opencode-go\/deepseek-v4\.1-flash#max' --approve-spec/,
+    );
     assert.match(command, /project with '"'"'quote'"'"'/);
     assert.match(command, /\/tmp\/deus cli\.ts/);
+  });
+
+  void it("omits --approve-spec after the SPEC was already approved", () => {
+    const dir = tempDir();
+    const checkpoint = state("blocked", dir);
+    checkpoint.modelExplicit = true;
+    checkpoint.stack = {
+      version: 1,
+      phase: "planning",
+      agents: {
+        architect: "architect",
+        planner: "planner",
+        reviewer: "reviewer",
+        implementer: "implementer",
+        verifier: "verifier",
+      },
+      spec: { path: "SPEC.md", hash: "a".repeat(64) },
+      questions: [],
+      approval: { hash: "a".repeat(64), approvedAt: "2026-11-29T00:00:00.000Z" },
+      planRework: 0,
+    };
+
+    const command = stackResumeCommand(checkpoint, "/tmp/deus cli.ts");
+    assert.match(command, /--resume 'run-stack' --model 'opencode-go\/deepseek-v4\.1-flash#max'/);
+    assert.doesNotMatch(command, /--approve-spec/);
   });
 
   void it("rejects --approve-spec without --resume before service discovery", () => {
@@ -112,11 +192,97 @@ void describe("stack CLI", () => {
     assert.doesNotMatch(result.stderr, /service|session/i);
   });
 
+  void it("prints status, structured verdict and the exact resume command", () => {
+    const capture = (result: { runDir: string; state: RunState }): string => {
+      const lines: string[] = [];
+      const original = console.error;
+      console.error = (...args: unknown[]) => {
+        lines.push(args.map(String).join(" "));
+      };
+      try {
+        printHumanResult(result);
+      } finally {
+        console.error = original;
+      }
+      return lines.join("\n");
+    };
+
+    const waiting = state("waiting");
+    waiting.stack = {
+      version: 1,
+      phase: "awaiting_spec",
+      agents: {
+        architect: "architect",
+        planner: "planner",
+        reviewer: "reviewer",
+        implementer: "implementer",
+        verifier: "verifier",
+      },
+      spec: { path: "SPEC.md", hash: "a".repeat(64) },
+      questions: ["Which contract?"],
+    };
+    const waitingOutput = capture({ runDir: "/tmp/run-waiting", state: waiting });
+    assert.match(waitingOutput, /status:   waiting/);
+    assert.match(waitingOutput, /stack:    awaiting_spec/);
+    assert.match(waitingOutput, /questions: 1/);
+    assert.match(waitingOutput, /resume:.*--resume 'run-stack' --approve-spec/);
+    assert.match(waitingOutput, /artifacts: \/tmp\/run-waiting/);
+
+    const now = "2026-11-29T00:00:00.000Z";
+    const verified: StepExecution = {
+      stepId: "verify-card-one",
+      agent: "verifier",
+      role: "verifier",
+      sessionID: "ses-verify",
+      status: "succeeded",
+      text: "verified",
+      transcript: "verified",
+      verdict: { verdict: "pass", findings: [], evidence: ["gate passed"] },
+      startedAt: now,
+      endedAt: now,
+      durationMs: 1,
+      permissionDecisions: [],
+    };
+    const succeeded = state("succeeded");
+    succeeded.plan = [{ id: "card-one", agent: "implementer", mode: "change", task: "do it" }];
+    succeeded.steps = [verified];
+    succeeded.stack = {
+      version: 1,
+      phase: "implementing",
+      agents: {
+        architect: "architect",
+        planner: "planner",
+        reviewer: "reviewer",
+        implementer: "implementer",
+        verifier: "verifier",
+      },
+      spec: { path: "SPEC.md", hash: "a".repeat(64) },
+      questions: [],
+      approval: { hash: "a".repeat(64), approvedAt: now },
+      plan: { path: "PLAN.md", hash: "b".repeat(64) },
+      planRework: 0,
+      acceptedAt: now,
+      currentCard: 0,
+      cardRework: 0,
+      gateAttempt: 0,
+    };
+    const succeededOutput = capture({ runDir: "/tmp/run-done", state: succeeded });
+    assert.match(succeededOutput, /status:   succeeded/);
+    assert.match(succeededOutput, /verdict:  pass \(0 finding\(s\)\)/);
+    assert.match(succeededOutput, /card:     1\/1/);
+    assert.match(succeededOutput, /resume:.*--resume 'run-stack'/);
+    assert.doesNotMatch(succeededOutput, /--approve-spec/);
+  });
+
   void it("documents stack and approval flags in help", () => {
     const result = cli(["--help"]);
 
     assert.equal(result.code, 0);
     assert.match(result.stdout, /build, fix, audit, auto, stack/);
     assert.match(result.stdout, /--approve-spec/);
+    assert.match(result.stdout, /--pipeline stack --resume <runId>/);
+    assert.match(result.stdout, /0  success/);
+    assert.match(result.stdout, /2  human checkpoint/);
+    assert.match(result.stdout, /1  failed or interrupted/);
   });
 });

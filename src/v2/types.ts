@@ -143,6 +143,8 @@ export interface RunState {
   pipeline: string;
   task: string;
   model: string;
+  /** The run model was chosen explicitly and must survive resume. */
+  modelExplicit?: boolean;
   status: "running" | "waiting" | "blocked" | "succeeded" | "failed" | "interrupted";
   /** Present only for the role-based stack pipeline. */
   stack?: StackState;

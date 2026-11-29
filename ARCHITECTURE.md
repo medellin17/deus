@@ -1,6 +1,38 @@
 # Agentic Orchestrator v2: SDK-based Architecture
 
 > Архитектурная документация multi-agent системы оркестрации для OpenCode.
+>
+> **Актуальная реализация:** V2-native runner в [`src/v2`](src/v2/README.md).
+> Разделы ниже описывают legacy V1-оркестратор и его SDK-обвязку; для текущего
+> поведения используйте раздел 0 и README V2.
+
+---
+
+## 0. V2-native runner (current)
+
+V2 runner подключается к общему OpenCode V2 service через `@opencode/client` и не
+поднимает собственный сервер. Один шаг — одна изолированная сессия; чекпоинт
+пишется после каждого перехода, а side effects (commit/merge) отделены от model
+sessions.
+
+| Компонент | Ответственность |
+|---|---|
+| `cli.ts` | Разбор флагов, stack approval/resume, progress, exit codes, project lock и safe apply |
+| `pipeline.ts` | Детерминированные шаги, gate retry, checkpoint и `run.md` |
+| `stack.ts` | `discover → awaiting_spec → planning → plan_review → implementing → verifying → closing` |
+| `executor.ts` | OpenCode session, permission overlay, timeout/abort и фактическая модель шага |
+| `team.ts` / `board.ts` | Board-driven coding team, worktree и serialized merge |
+
+Stack pipeline выполняет одну карточку за раз: implementer меняет файлы, runner
+запускает gate, verifier получает SPEC/PLAN/diff/gate evidence и возвращает strict
+verdict. Изменения принимаются только после `succeeded`, повторной проверки
+SPEC/PLAN hashes и успешного apply. `run.md` и artifacts в `.deus/runs/<runId>/`
+содержат фазу, hashes, текущую карточку, модели, verdict и evidence.
+
+CLI использует коды `0` (успех), `2` (SPEC approval, block или ожидающий мерж) и
+`1` (failed/interrupted). `printHumanResult` печатает точную resume-команду, а
+`--approve-spec` добавляется только к `awaiting_spec`. `applyRun` независимо
+отказывается работать с checkpoint, статус которого не `succeeded`.
 
 ---
 

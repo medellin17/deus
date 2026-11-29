@@ -296,6 +296,10 @@ async function resolveConflicts(
 export async function applyRun(options: ApplyOptions): Promise<ApplyResult> {
   const { projectDir, workDir, state } = options;
 
+  if (state.status !== "succeeded") {
+    return { status: "skipped", reason: `run is ${state.status}, not succeeded` };
+  }
+
   if (options.resolve?.maxCost === 0) {
     return { status: "skipped", reason: "conflict resolution: --max-cost 0 starts no work" };
   }

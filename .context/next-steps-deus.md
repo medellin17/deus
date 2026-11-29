@@ -1,7 +1,7 @@
 # deus: что дальше (состояние на 2026-11-29)
 
-> Точка входа для продолжения работы. Baseline commit: `497dcc9` (C0–C4 запушены);
-> Runtime P1/P1b — `6e71206`. Текущие тесты: 584, `typecheck` 0, `v2:smoke` ok,
+> Точка входа для продолжения работы. Baseline commit: `eddbd3c` (C0–C5 запушены);
+> Runtime P1/P1b — `6e71206`. Текущие тесты: 592, `typecheck` 0, `v2:smoke` ok,
 > live same-id probe OpenCode 2.4.2 — один durable admission.
 
 ## Где мы сейчас
@@ -21,7 +21,8 @@
 | Orchestration C0–C2 | done, `a493850` |
 | Orchestration C3 | done, `0641c23`; discover/SPEC approval |
 | Orchestration C4 | done, `497dcc9`; planner/plan review/rework |
-| Orchestration C5 | done; cards/gate/verify/close, 584 теста, не закоммичена |
+| Orchestration C5 | done, `eddbd3c`; cards/gate/verify/close |
+| Orchestration C6 | done; CLI/artifacts/safe apply, 592 теста, live Hy4 + DeepSeek, не закоммичена |
 
 Аудит: `.context/deep-audit-report.md` (4 направления, TOP-3 угрозы).
 Планы P1: `.context/plan-06…09-*.md`. Дорожная карта:
@@ -59,13 +60,15 @@
 
 `SPEC.md + PLAN.md`: пятиролевый pipeline, model routing, teams и
 bounded swarm. SPEC активирован, PLAN готов после ручного review без `[Critical]`/`[Major]`;
-отчёт `.context/plan-review-report.md`. C0–C4 запушены; C4 — коммит `497dcc9`.
-C5 (cards → gate → verify → close) завершён: 584 теста, typecheck и smoke зелёные.
-Runner сохраняет pre-attempt fingerprints, выполняет карточки последовательно,
-отдельно считает gate retry и verifier rework, пишет card/close evidence и вызывает
-apply только после `succeeded` со свежей проверкой SPEC/PLAN hashes. Следующий шаг —
-C6 (stack CLI/artifacts/apply integration). `workspace/budget/reports_to` остаются
-follow-up.
+отчёт `.context/plan-review-report.md`. C0–C5 запушены; C5 — коммит `eddbd3c`.
+C6 (stack CLI/artifacts/apply integration) завершён: 592 теста, typecheck и smoke
+зелёные. CLI печатает точную resume-команду, сохраняет явный `--model`, отклоняет
+несовместимые stack-флаги и возвращает `2` при ожидающем merge. `run.md` содержит
+phase/hashes/current card/verdict, а `applyRun` сам отказывает не-`succeeded`
+checkpoint. Контролируемые stack-циклы Hy4 Free и DeepSeek V4.1 Flash `high` прошли
+approval → plan review → card → gate → verify → close → merge. HungerG исключён
+пользователем. Следующий шаг — C7 (team task agent/model и policy).
+`workspace/budget/reports_to` остаются follow-up.
 
 ## Отложенные follow-up
 

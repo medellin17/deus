@@ -323,6 +323,7 @@ function writePlannerArtifact(runDir: string, result: StepExecution): void {
 }
 
 export function writeRunSummary(runDir: string, state: RunState): void {
+  const latestVerdict = [...state.steps].reverse().find((step) => step.verdict !== undefined);
   const lines: Array<string | undefined> = [
     `# Deus V2 run ${state.runId}`,
     "",
@@ -393,6 +394,9 @@ export function writeRunSummary(runDir: string, state: RunState): void {
     state.stack?.phase === "closing" && state.stack.closedAt
       ? `- Closed at: ${state.stack.closedAt}`
       : undefined,
+    latestVerdict?.verdict
+      ? `- Latest verdict: \`${latestVerdict.verdict.verdict}\` — \`${latestVerdict.stepId}\` (${latestVerdict.verdict.findings.length} finding(s))`
+      : undefined,
     state.error ? `- Error: ${state.error}` : undefined,
     "",
     "## Task",
@@ -416,11 +420,11 @@ export function writeRunSummary(runDir: string, state: RunState): void {
     "",
     "## Steps",
     "",
-    "| # | Step | Agent | Model | Checks | Status | Duration |",
-    "|---|---|---|---|---|---|---|",
+    "| # | Step | Agent | Model | Checks | Verdict | Status | Duration |",
+    "|---|---|---|---|---|---|---|---|",
     ...state.steps.map(
       (step, index) =>
-        `| ${index} | [${step.stepId}](${stepFileName(index, step.stepId)}) | ${step.agent} | ${step.model ?? "unknown"} | ${step.gate?.status ?? "—"} | ${step.status} | ${formatDuration(step.durationMs)} |`,
+        `| ${index} | [${step.stepId}](${stepFileName(index, step.stepId)}) | ${step.agent} | ${step.model ?? "unknown"} | ${step.gate?.status ?? "—"} | ${step.verdict?.verdict ?? "—"} | ${step.status} | ${formatDuration(step.durationMs)} |`,
     ),
   );
 

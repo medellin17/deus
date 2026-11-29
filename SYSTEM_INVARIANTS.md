@@ -176,3 +176,21 @@
 - **Rule:** Implement, verify, close and gate retries preserve role, actual model, attempt, prior cost, cost knowledge and resumable feedback; a pending retry marker is checkpointed before session creation.
   **Why:** Paid attempts must survive crashes without duplication, reuse of a stale passed gate or turning unknown spend into zero.
   **Check:** pending gate/card rework assertions, gate cost-carry, verifier resume and close resume tests.
+
+## Orchestration C6 — stack CLI, artifacts and safe apply
+
+- **Rule:** `run.md` records stack phase, SPEC/PLAN hashes, accepted plan, current card, rework counters, close timestamp and the latest structured verdict; the step table includes each verdict. Legacy summaries remain readable.
+  **Why:** A run is auditable without parsing raw session output or inferring phase from timestamps.
+  **Check:** `pipeline.test.ts` legacy-summary and stack-verdict summary tests.
+- **Rule:** CLI prints the exact quoted resume command for every terminal checkpoint, adds `--approve-spec` only for `awaiting_spec`, and preserves an explicitly selected `--model` across resume.
+  **Why:** A stale approval flag is misleading, and silently switching a model-constrained run to role profiles breaks both the user's choice and the run's evidence.
+  **Check:** `cli-stack.test.ts` resume-command, status-output and help tests; explicit-model resume test in `stack.test.ts`.
+- **Rule:** `--pipeline stack` rejects `--plan-only`, `--from-plan`, `--direct` and `--agent` before service discovery, including a stack selection from `deus.json` with `--plan-only` or `--agent`.
+  **Why:** Stack owns role selection and planning; silently ignoring incompatible entry flags would run a different contract than requested.
+  **Check:** stack CLI invalid-combination tests.
+- **Rule:** A succeeded stack run with a pending merge exits `2`; only success without a pending apply exits `0`.
+  **Why:** Automation must not treat an unmerged branch as a completed application of the change.
+  **Check:** `stackExitCode` tests and CLI merge-pending path.
+- **Rule:** `applyRun` itself refuses any checkpoint whose status is not `succeeded`, and the stack CLI rechecks SPEC/PLAN hashes immediately before invoking it.
+  **Why:** Apply is the final side effect; neither a direct caller nor a stale checkpoint may bypass the success and document contracts.
+  **Check:** `apply.test.ts` non-succeeded guard, stack apply assertions and interrupted-card tests.

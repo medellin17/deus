@@ -249,6 +249,30 @@ void describe("runStack discover and SPEC approval", () => {
     assert.match(fs.readFileSync(path.join(runDir, "step-00-discover.md"), "utf-8"), /Role: `architect`/);
   });
 
+  void it("persists an explicit model across a waiting resume", async () => {
+    const firstExecutor = new FakeExecutor((input) => ok(input, draft()));
+    const options = baseOptions(firstExecutor, {
+      model: "opencode-go/hungerg-free",
+      modelExplicit: true,
+    });
+    await runStack(options);
+
+    const persisted = loadRunState(options.projectDir, options.runId);
+    assert.equal(persisted.model, "opencode-go/hungerg-free");
+    assert.equal(persisted.modelExplicit, true);
+
+    const secondExecutor = new FakeExecutor((input) => ok(input, draft("# changed")));
+    await runStack({
+      ...options,
+      executor: secondExecutor,
+      resume: persisted,
+      modelExplicit: true,
+    });
+
+    assert.deepEqual(secondExecutor.calls, []);
+    assert.equal(loadRunState(options.projectDir, options.runId).modelExplicit, true);
+  });
+
   void it("resumes a waiting SPEC without repeating architect", async () => {
     const firstExecutor = new FakeExecutor((input) => ok(input, draft()));
     const options = baseOptions(firstExecutor);

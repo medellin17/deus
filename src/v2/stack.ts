@@ -127,6 +127,8 @@ export interface RunStackOptions {
   baseCommit?: string;
   baseBranch?: string;
   model: string;
+  /** The explicit run model must override profiles on every resume. */
+  modelExplicit?: boolean;
   timeoutMs: number;
   maxCost?: number;
   /** Total attempts for each gated implement/close cycle, including the first. */
@@ -1108,10 +1110,14 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
     assertStackState(options.resume.stack);
     state = {
       ...options.resume,
+      model: options.model,
       status: "running",
       error: undefined,
       steps: [...options.resume.steps],
     };
+    if (options.modelExplicit !== undefined) {
+      state.modelExplicit = options.modelExplicit ? true : undefined;
+    }
   } else {
     if (options.approveSpec) throw new Error("--approve-spec requires --resume");
     const now = new Date().toISOString();
@@ -1126,6 +1132,7 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       pipeline: "stack",
       task: options.task,
       model: options.model,
+      ...(options.modelExplicit ? { modelExplicit: true } : {}),
       status: "running",
       createdAt: now,
       updatedAt: now,
