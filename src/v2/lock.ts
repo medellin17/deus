@@ -9,7 +9,7 @@ import path from "node:path";
  * against two runs started by mistake, not against a malicious one.
  */
 
-export type RunKind = "team" | "pipeline";
+export type RunKind = "team" | "pipeline" | "swarm";
 
 export interface RunLockOwner {
   pid?: number;

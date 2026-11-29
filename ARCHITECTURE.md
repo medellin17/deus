@@ -22,6 +22,8 @@ sessions.
 | `stack.ts` | `discover → awaiting_spec → planning → plan_review → implementing → verifying → closing` |
 | `executor.ts` | OpenCode session, permission overlay, timeout/abort и фактическая модель шага |
 | `team.ts` / `board.ts` | Board-driven coding team, worktree и serialized merge |
+| `team-state.ts` | Team checkpoint `.deus/runs/<runId>/team.json` для resume и audit |
+| `swarm.ts` | Bounded read-only swarm: allowlist, handoffs, лимиты, отчёт и git fingerprint |
 
 Stack pipeline выполняет одну карточку за раз: implementer меняет файлы, runner
 запускает gate, verifier получает SPEC/PLAN/diff/gate evidence и возвращает strict
@@ -38,6 +40,20 @@ Team-run маршрутизирует каждую задачу по `assignee` 
 assignee с живым `agent.list` до первой сессии, применяет выбранную permission policy
 к воркерам и проверяет все эффективные модели при `--max-cost`. Держатель claim,
 записанный доской в `assignee`, ролью не считается.
+
+`--team-run --resume <runId>` переиспользует run id и `.deus/runs/<runId>/team.json`,
+переводит потерянные runner-owned `running` задачи этого прогона в `blocked`, не
+повторяет accept/merge для `done` и печатает resume-команду. Retry после `blocked`
+начинает новый attempt и берёт diff прошлой ветки из доски или из git, если `block`
+уже очистил artifacts.
+
+Swarm — отдельный раннер, не переиспользующий `team.ts`: узлы общаются логическим
+handoff (`continue`/`handoff`/`final`), а не общим чатом. Каждая сессия получает
+read-only overlay, allowlist проверяется по живому `agent.list` до первой сессии,
+повтор edge `from→to` и любой лимит без `final` дают `failed` с partial report.
+Fingerprint `HEAD`/status/diff до и после (без `.deus`) доказывает, что дерево не
+изменилось; прогон держит общий project lock. `swarm.json`/`swarm.md` перезаписываются
+после каждого узла и служат evidence, а не чекпоинтом.
 
 ---
 

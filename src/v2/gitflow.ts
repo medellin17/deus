@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -376,6 +377,34 @@ export function worktreePath(projectDir: string, worktreeId: string): string {
 export function worktreeStatus(cwd: string): string | undefined {
   const result = git(cwd, ["status", "--porcelain"]);
   return result.status === 0 ? (result.stdout ?? "").trim() : undefined;
+}
+
+/**
+ * A hash of HEAD, status, tracked diff and untracked files. `.deus` is
+ * excluded: runner artifacts are allowed to appear while a read-only run is
+ * proving that the project itself did not change.
+ */
+export function gitFingerprint(cwd: string): string | undefined {
+  const head = git(cwd, ["rev-parse", "HEAD"]);
+  if (head.status !== 0) return undefined;
+
+  const pathspec = [".", ":(exclude).deus"];
+  const status = git(cwd, ["status", "--porcelain", "--", ...pathspec]);
+  const diff = git(cwd, ["diff", "HEAD", "--", ...pathspec]);
+  const untracked = git(cwd, ["ls-files", "--others", "--exclude-standard", "--", ...pathspec]);
+  if (status.status !== 0 || diff.status !== 0 || untracked.status !== 0) return undefined;
+
+  return crypto
+    .createHash("sha256")
+    .update(
+      [
+        head.stdout.trim(),
+        status.stdout ?? "",
+        diff.stdout ?? "",
+        untracked.stdout ?? "",
+      ].join("\0"),
+    )
+    .digest("hex");
 }
 
 export function revParse(cwd: string, ref: string): string | undefined {

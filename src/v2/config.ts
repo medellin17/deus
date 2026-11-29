@@ -6,11 +6,21 @@ import type { CheckCommand } from "./types.ts";
 
 export const CONFIG_FILE = "deus.json";
 
+/** Limits of one bounded read-only swarm run. */
+export interface SwarmSettings {
+  maxHandoffs?: number;
+  maxIterations?: number;
+  executionTimeoutMs?: number;
+  nodeTimeoutMs?: number;
+}
+
 export interface DeusConfig {
   model?: string;
   modelProfile?: ModelProfile;
   /** Per-step model overrides for static pipelines, keyed by step id. */
   stepModels?: Record<string, string>;
+  /** Bounded swarm limits; CLI flags take precedence. */
+  swarm?: SwarmSettings;
   timeoutSeconds?: number;
   maxCost?: number;
   pipeline?: string;
@@ -96,6 +106,45 @@ function parseStepModels(file: string, value: unknown): Record<string, string> |
   return Object.fromEntries(entries);
 }
 
+function optionalPositiveInteger(
+  file: string,
+  key: string,
+  value: unknown,
+): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+    throw new Error(`${file}: "${key}" must be a positive integer`);
+  }
+  return value;
+}
+
+const SWARM_KEYS = [
+  "maxHandoffs",
+  "maxIterations",
+  "executionTimeoutMs",
+  "nodeTimeoutMs",
+] as const;
+
+function parseSwarm(file: string, value: unknown): SwarmSettings | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) {
+    throw new Error(`${file}: "swarm" must be an object`);
+  }
+
+  for (const key of Object.keys(value)) {
+    if (!(SWARM_KEYS as readonly string[]).includes(key)) {
+      throw new Error(`${file}: "swarm.${key}" is not a known limit`);
+    }
+  }
+
+  const settings: SwarmSettings = {};
+  for (const key of SWARM_KEYS) {
+    const parsed = optionalPositiveInteger(file, `swarm.${key}`, value[key]);
+    if (parsed !== undefined) settings[key] = parsed;
+  }
+  return settings;
+}
+
 function parseChecks(file: string, value: unknown): CheckCommand[] | undefined {
   if (value === undefined) return undefined;
   if (!isRecord(value)) {
@@ -149,6 +198,7 @@ export function loadConfig(projectDir: string): DeusConfig {
     model,
     modelProfile: parseModelProfile(CONFIG_FILE, raw.modelProfile),
     stepModels: parseStepModels(CONFIG_FILE, raw.stepModels),
+    swarm: parseSwarm(CONFIG_FILE, raw.swarm),
     timeoutSeconds: optionalPositiveNumber(CONFIG_FILE, "timeoutSeconds", raw.timeoutSeconds),
     maxCost: optionalNumber(CONFIG_FILE, "maxCost", raw.maxCost),
     pipeline: optionalString(CONFIG_FILE, "pipeline", raw.pipeline),

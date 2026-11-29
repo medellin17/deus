@@ -6,7 +6,8 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { formatCost, teamRunFlags } from "../../v2/cli.ts";
+import { formatCost, teamResumeCommand, teamRunFlags, teamRunIdFor } from "../../v2/cli.ts";
+import { openBoard } from "../../v2/board.ts";
 import { teamExitCode, type TeamRunResult } from "../../v2/team.ts";
 
 const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
@@ -340,5 +341,116 @@ void describe("team-run CLI guards", () => {
     const result = cli(["--team-run", "--team-name", "coding", "--cwd", dir]);
     assert.equal(result.code, 1);
     assert.match(result.stderr, /error: dirty_worktree:/);
+  });
+});
+
+void describe("team resume flags", () => {
+  void it("keeps a resumed run id and gives a new run a free one", () => {
+    const dir = tempDir();
+    assert.equal(teamRunIdFor(dir, "run-20260101T000000000Z"), "run-20260101T000000000Z");
+
+    const fresh = teamRunIdFor(dir);
+    assert.match(fresh, /^run-[0-9A-Za-z]+$/);
+    // Occupy the id the clock would produce next and make sure it is skipped.
+    fs.mkdirSync(path.join(dir, ".deus", "runs", "run-occupied"), { recursive: true });
+    assert.notEqual(teamRunIdFor(dir), "run-occupied");
+  });
+
+  void it("prints a command that resumes the same run and only pins an explicit model", () => {
+    const command = teamResumeCommand({
+      projectDir: "/tmp/project one",
+      teamName: "coding",
+      runId: "run-abc",
+      model: "opencode-go/hy4-flash-free#high",
+    });
+    assert.match(command, /--team-run/);
+    assert.match(command, /--team-name 'coding'/);
+    assert.match(command, /--resume 'run-abc'/);
+    assert.match(command, /--cwd '\/tmp\/project one'/);
+    assert.doesNotMatch(command, /--model/);
+
+    const pinned = teamResumeCommand({
+      projectDir: "/tmp/p",
+      teamName: "coding",
+      runId: "run-abc",
+      model: "opencode-go/hy4-flash-free#high",
+      modelExplicit: true,
+    });
+    assert.match(pinned, /--model 'opencode-go\/hy4-flash-free#high'/);
+  });
+
+  void it("rejects a malformed run id before discovery", () => {
+    const dir = makeRepo();
+    assert.equal(cli(["--team-add", "--team-name", "coding", "--team-goal", "g", "--cwd", dir]).code, 0);
+
+    const result = cli(["--team-run", "--team-name", "coding", "--resume", "bogus", "--cwd", dir]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /error: invalid_input: invalid run id: bogus/);
+    assert.doesNotMatch(result.stderr, /cannot be combined/);
+  });
+
+  void it("refuses a pipeline checkpoint as a team run", () => {
+    const dir = makeRepo();
+    assert.equal(cli(["--team-add", "--team-name", "coding", "--team-goal", "g", "--cwd", dir]).code, 0);
+    const runDir = path.join(dir, ".deus", "runs", "run-pipe");
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(runDir, "run.json"),
+      `${JSON.stringify({ version: 1, pipeline: "build", workDir: dir, steps: [] })}\n`,
+      "utf-8",
+    );
+
+    const result = cli(["--team-run", "--team-name", "coding", "--resume", "run-pipe", "--cwd", dir]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /error: invalid_checkpoint: run run-pipe belongs to a pipeline run/);
+  });
+
+  void it("refuses a checkpoint of another team", () => {
+    const dir = makeRepo();
+    assert.equal(cli(["--team-add", "--team-name", "coding", "--team-goal", "g", "--cwd", dir]).code, 0);
+    assert.equal(cli(["--team-add", "--team-name", "other", "--team-goal", "g", "--cwd", dir]).code, 0);
+
+    const board = openBoard(dir);
+    const other = board.getTeamByName("other");
+    assert.ok(other);
+    board.close();
+
+    const runDir = path.join(dir, ".deus", "runs", "run-owned");
+    fs.mkdirSync(runDir, { recursive: true });
+    const now = new Date().toISOString();
+    fs.writeFileSync(
+      path.join(runDir, "team.json"),
+      `${JSON.stringify({
+        version: 1,
+        kind: "team",
+        runId: "run-owned",
+        teamId: other.teamId,
+        model: "opencode-go/deepseek-v4.1-flash",
+        checks: [],
+        createdAt: now,
+        updatedAt: now,
+        status: "running",
+        tasks: [],
+        summary: {
+          merged: 0,
+          review: 0,
+          blocked: 0,
+          errors: 0,
+          skipped: 0,
+          waiting: 0,
+          rounds: 0,
+          cost: 0,
+          costKnown: true,
+          leadCost: 0,
+          leadCostKnown: true,
+          costCapped: false,
+        },
+      })}\n`,
+      "utf-8",
+    );
+
+    const result = cli(["--team-run", "--team-name", "coding", "--resume", "run-owned", "--cwd", dir]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /error: invalid_input: run run-owned belongs to team "other"/);
   });
 });

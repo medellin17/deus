@@ -1,0 +1,150 @@
+import fs from "node:fs";
+import path from "node:path";
+
+import { runDirFor } from "./pipeline.ts";
+import type { CheckCommand } from "./types.ts";
+
+/**
+ * `.deus/runs/<runId>/team.json` is the resume/audit record of a team run.
+ * The board stays the source of truth for task status: this file only says
+ * which run touched which tasks, with which model and checks.
+ */
+export const TEAM_RECORD_VERSION = 1;
+
+export type TeamRunStatus = "running" | "succeeded" | "waiting" | "interrupted" | "failed";
+
+export interface TeamTaskRecord {
+  boardTaskId: string;
+  title: string;
+  status: "merged" | "review" | "blocked" | "error" | "skipped";
+  boardStatus?: string;
+  agent?: string;
+  model?: string;
+  branch?: string;
+  commit?: string;
+  sessionID?: string;
+  reason?: string;
+  lead?: { decision: string; reason: string };
+}
+
+export interface TeamRunSummary {
+  merged: number;
+  review: number;
+  blocked: number;
+  errors: number;
+  skipped: number;
+  waiting: number;
+  rounds: number;
+  cost: number;
+  costKnown: boolean;
+  leadCost: number;
+  leadCostKnown: boolean;
+  costCapped: boolean;
+}
+
+export interface TeamRunRecord {
+  version: typeof TEAM_RECORD_VERSION;
+  kind: "team";
+  runId: string;
+  teamId: string;
+  model: string;
+  checks: CheckCommand[];
+  taskIds?: string[];
+  createdAt: string;
+  updatedAt: string;
+  status: TeamRunStatus;
+  tasks: TeamTaskRecord[];
+  summary: TeamRunSummary;
+}
+
+/** A checkpoint the operator pointed at that cannot be continued as a team. */
+export class TeamRecordError extends Error {
+  constructor(
+    readonly code: "invalid_checkpoint",
+    message: string,
+  ) {
+    super(message);
+    this.name = "TeamRecordError";
+  }
+}
+
+export function teamRecordFile(projectDir: string, runId: string): string {
+  return path.join(runDirFor(projectDir, runId), "team.json");
+}
+
+/**
+ * A pipeline checkpoint owns the same run directory. Reusing its id for a team
+ * would make `recordStepSession` refuse every session, so that is an error
+ * before any task runs. A truncated `run.json` is not evidence of a pipeline:
+ * the next run replaces it.
+ */
+function refusePipelineCheckpoint(projectDir: string, runId: string): void {
+  const file = path.join(runDirFor(projectDir, runId), "run.json");
+  if (!fs.existsSync(file)) return;
+
+  let raw: unknown;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, "utf-8"));
+  } catch {
+    return;
+  }
+  if (typeof raw !== "object" || raw === null) return;
+
+  const state = raw as { pipeline?: unknown; workDir?: unknown };
+  if (state.pipeline !== undefined || state.workDir !== undefined) {
+    throw new TeamRecordError(
+      "invalid_checkpoint",
+      `run ${runId} belongs to a pipeline run; --team-run cannot resume it`,
+    );
+  }
+}
+
+function isTeamRecord(value: unknown, runId: string): value is TeamRunRecord {
+  if (typeof value !== "object" || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    record.version === TEAM_RECORD_VERSION &&
+    record.kind === "team" &&
+    record.runId === runId &&
+    typeof record.teamId === "string" &&
+    typeof record.model === "string" &&
+    Array.isArray(record.checks) &&
+    Array.isArray(record.tasks) &&
+    typeof record.createdAt === "string" &&
+    typeof record.status === "string" &&
+    typeof record.summary === "object" &&
+    record.summary !== null
+  );
+}
+
+/** `undefined` means the run has no team checkpoint; the board is enough. */
+export function loadTeamRun(projectDir: string, runId: string): TeamRunRecord | undefined {
+  refusePipelineCheckpoint(projectDir, runId);
+
+  const file = teamRecordFile(projectDir, runId);
+  if (!fs.existsSync(file)) return undefined;
+
+  let raw: unknown;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, "utf-8"));
+  } catch {
+    throw new TeamRecordError("invalid_checkpoint", `${file} is not valid JSON`);
+  }
+  if (!isTeamRecord(raw, runId)) {
+    throw new TeamRecordError(
+      "invalid_checkpoint",
+      `${file} is not a team checkpoint for ${runId}`,
+    );
+  }
+  return raw;
+}
+
+/** Atomic replace, so a crash leaves either the old record or the new one. */
+export function writeTeamRecord(projectDir: string, record: TeamRunRecord): void {
+  const file = teamRecordFile(projectDir, record.runId);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  const next = { ...record, updatedAt: new Date().toISOString() };
+  fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, "utf-8");
+  fs.renameSync(tmp, file);
+}

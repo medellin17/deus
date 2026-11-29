@@ -79,6 +79,44 @@ void describe("loadConfig", () => {
     assert.throws(() => loadConfig(dir), /"model"/);
   });
 
+  void it("reads and validates swarm limits", () => {
+    const dir = tempDir();
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({
+        swarm: {
+          maxHandoffs: 2,
+          maxIterations: 4,
+          executionTimeoutMs: 60_000,
+          nodeTimeoutMs: 15_000,
+        },
+      }),
+    );
+    assert.deepEqual(loadConfig(dir).swarm, {
+      maxHandoffs: 2,
+      maxIterations: 4,
+      executionTimeoutMs: 60_000,
+      nodeTimeoutMs: 15_000,
+    });
+
+    for (const value of [0, -1, 1.5, "3"]) {
+      fs.writeFileSync(
+        path.join(dir, "deus.json"),
+        JSON.stringify({ swarm: { maxHandoffs: value } }),
+      );
+      assert.throws(() => loadConfig(dir), /swarm\.maxHandoffs/);
+    }
+
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ swarm: { maxHandoff: 2 } }),
+    );
+    assert.throws(() => loadConfig(dir), /not a known limit/);
+
+    fs.writeFileSync(path.join(dir, "deus.json"), JSON.stringify({ swarm: [] }));
+    assert.throws(() => loadConfig(dir), /"swarm" must be an object/);
+  });
+
   void it("rejects broken JSON", () => {
     const dir = tempDir();
     fs.writeFileSync(path.join(dir, "deus.json"), "{", "utf-8");

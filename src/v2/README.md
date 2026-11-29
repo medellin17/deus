@@ -40,6 +40,12 @@ npm run v2 -- --cwd /path/to/project --pipeline build "Добавь multiply(a, 
   "stepModels": {
     "implement": "opencode-go/deepseek-v4.1-flash#high"
   },
+  "swarm": {
+    "maxHandoffs": 3,
+    "maxIterations": 8,
+    "executionTimeoutMs": 900000,
+    "nodeTimeoutMs": 120000
+  },
   "timeoutSeconds": 900,
   "maxCost": 0.2,
   "pipeline": "build",
@@ -597,7 +603,8 @@ Exit-коды: `0` — все задачи `done` (или брать было н
 или сработавший потолок стоимости (`--max-cost`).
 Строка итога печатает `waiting=<n>`: столько задач команды ещё ждут своей очереди, например
 из-за незакрытой зависимости. Задачи, которые уже попали в строки `task:` (в том числе
-остановленные потолком стоимости), в `waiting` не дублируются. Прогон требует чистого проекта
+остановленные потолком стоимости), в `waiting` не дублируются. При непустом exit code
+печатается готовая `resume:`-команда с тем же run id и путь `artifacts:` к checkpoint. Прогон требует чистого проекта
 (`error: dirty_worktree`) и один на проект (`.deus/run.lock`, `error: run_busy`). Тот же lock
 берёт и обычный прогон пайплайна: они пишут один `projectDir`, один git index и один каталог
 `worktrees`, поэтому два прогона в проекте разведены по времени, а не по удаче. Если lock
@@ -624,10 +631,39 @@ sweep их не удаляет.
 автоматически не удаляются; без `--team-auto-lead` набор задач фиксируется на старте, поэтому
 цепочка зависимостей `B depends A` доедет вторым прогоном (с авто-лидом — тем же прогоном,
 пока хватает `--team-max-rounds`);
-`--resume` на `run.json` команды отказывает явно;
+`--resume` продолжает только team-checkpoint: pipeline `run.json` и `team.json` чужой
+команды отвергаются до первой сессии;
 проверки идут до коммита, поэтому файлы, которые проверка переписала (форматтер, снапшоты),
 попадают в коммит вместе с работой агента; фильтр секретов — эвристика по именам файлов
 (`.env*`, `*.pem`, ключи), а не гарантия.
+
+## Resume команды
+
+`deus --team-run --team-name <name> --resume <runId>` продолжает тот же прогон, а не
+начинает новый: run id, каталог `.deus/runs/<runId>/`, имена worktree и веток не меняются.
+До первой сессии проверяются id (`invalid_input`), принадлежность команде и тип checkpoint:
+чужой `team.json` — `invalid_input`, pipeline `run.json` — `invalid_checkpoint`.
+
+`.deus/runs/<runId>/team.json` — evidence прогона: teamId, модель, checks, запрошенные
+`--team-tasks`, задачи с итогом попытки и terminal summary. Доска остаётся source of truth
+для статуса задач; файл пишется атомарно после каждой задачи и в конце. Нет файла, но id
+валиден — resume идёт по доске с предупреждением.
+
+Что делает resume:
+
+- `running` задачи с runner-owned `execution_ref` **своего** run id переводятся в `blocked`
+  (причина: прошлый прогон не закончил, плюс `git log --grep` и ветки). Это recovery, а не
+  продолжение мёртвой сессии; чужие run id не трогаются, их разбирает их собственный resume.
+  Stale lock или `crashed-run.json` по-прежнему включают recovery по всему проекту.
+- `done` задачи не запускаются, не принимаются и не мержатся повторно: ветка, уже влитая
+  до падения, не даёт второго merge.
+- `blocked` лечится явным `--board-task retry`: новый attempt, новое дерево и ветка от
+  текущего HEAD; diff прошлой ветки всё равно попадает в промпт, даже если `block` очистил
+  artifacts — ветка ищется в git (`deus/t-<task>-*`, старшая попытка).
+- `review` ждёт решения (человека или авто-лида), resume его не форсирует.
+- деревья, оставшиеся от упавшей попытки того же run id, не удаляются: в них может быть
+  незакоммиченная работа. Sweep убирает только то, что создал текущий resume.
+- при непустом exit code печатается готовая `resume:`-команда и `artifacts:`.
 
 ## Цикл доработки
 
@@ -649,7 +685,8 @@ sweep их не удаляет.
   (`gate failed: …`, `merge conflict: …`) из `result_summary`;
 - прогон убирает в конце **только свои** деревья (`t-…-<run>`, `baseline-<run>`,
   `scratch-<run>-*`); деревья других прогонов, пайплайна и прошлых попыток остаются — их видно
-  и можно разобрать. `--team-keep-worktrees` оставляет и свои.
+  и можно разобрать. `--resume` сохраняет и деревья упавшей попытки того же run id.
+  `--team-keep-worktrees` оставляет и свои.
 
 ```bash
 deus --board-task rework --board-id bt-… --board-note "нужны номера строк"
@@ -686,6 +723,43 @@ deus --team-run --team-name coding --team-auto-lead --team-max-rounds 3 --max-co
 Границы: советник видит только переданные улики, а не репозиторий и не переписку воркера;
 исполнитель работает под общей политикой проекта, поэтому замечание — не песочница: опасные
 команды в нём отсекаются списком, а не изоляцией.
+
+## Swarm: bounded read-only investigation
+
+`--swarm` исследует конкурирующие гипотезы, не трогая код, git и доску. Это отдельный
+раннер: у него нет worktree, merge, claim и board-записей.
+
+```bash
+deus --cwd /path --swarm --agent architect --swarm-agents architect,reviewer \
+  "почему gate падает на неизменённом diff?"
+```
+
+- Входной агент — `--agent` (по умолчанию `build`), allowlist — `--swarm-agents`;
+  без флага список равен входному агенту. Неизвестный живой агент — `unknown_agent` до
+  первой сессии.
+- Каждая сессия работает в каталоге проекта с `deny` на `edit`, `shell` и `subagent`;
+  `read` остаётся доступен. Файлы, git и доска не меняются.
+- Узел возвращает один JSON-объект: `continue` (тот же агент с новым контекстом),
+  `handoff` (только в allowlist) или `final` со структурированным отчётом
+  (`summary`, `findings[]`, `evidence`, `openQuestions`). Невалидный ответ — `failed`,
+  а не догадка.
+- Лимиты: `maxHandoffs` (3), `maxIterations` (8), `executionTimeoutMs` (900000),
+  `nodeTimeoutMs` (120000). Флаги `--swarm-*` перекрывают `deus.json.swarm`; нулевые
+  и нецелые значения отвергаются до первой сессии.
+- Повтор ориентированного handoff `from→to` останавливает swarm. Любой лимит без
+  `final` — `failed` с partial report, не `succeeded`. Под `--max-cost` узел с
+  неизвестной стоимостью тоже останавливает прогон.
+- До и после прогона сравнивается fingerprint `HEAD`/status/diff/untracked
+  (`.deus` исключён). Изменение дерева — `failed` с warning. На время прогона берётся
+  общий project lock, чтобы соседний team/pipeline не менял дерево под чтением.
+- Артефакты: `.deus/runs/<runId>/swarm.json` и `swarm.md`, перезаписываются после
+  каждого узла, поэтому abort оставляет evidence. Session id попадают в `run.json`.
+- Код выхода: `0` — есть `final` и дерево не изменилось, `1` — всё остальное.
+  `--resume` у swarm нет: это ограниченный прогон, а не чекпоинт.
+
+Модели: явный `--model` главнее всего; иначе профиль по роли → frontmatter агента →
+модель прогона. С `--max-cost` preflight проверяет все модели allowlist и требует
+известную цену.
 
 ## Пробуждения (wake)
 
@@ -901,6 +975,7 @@ opencode-go/hy4-flash-free#high
 - Ветка `deus/<runId>` после мержа остаётся; удалить: `git branch -d deus/<runId>`.
 - KB/smart-context из старого deus не подключены к V2-раннеру.
 - Сессии по умолчанию сохраняются для отладки. Их можно удалить через TUI/API.
+- Swarm не возобновляется: `--resume` к нему не применяется, а `swarm.json` — evidence, не чекпоинт. Fingerprint ловит изменение дерева, но не гарантирует, что агент не прочитал секрет, разрешённый политикой.
 - `--pipeline auto` берёт список агентов у сервера. Если для каталога он пуст, используется серверный дефолт; если пуст и он — run падает до планировщика (`no agents available for <dir>`). Планировщик видит только этот список, поэтому проектные агенты, которых сервер не отдал, ему недоступны.
 - Коммит из worktree делает `git add -A`, но перед коммитом раннер отказывается от путей, похожих на секреты (`.env`, `.envrc`, `*.pem/key/p12/pfx`, `id_rsa`, `.ssh/.aws/.gnupg`): прогон завершается `refusing to commit secret-like files`, изменения остаются в worktree.
 
@@ -936,6 +1011,9 @@ npm run v2:smoke
 | `src/v2/permissions.ts` | Политика разрешений |
 | `src/v2/registry.ts` | Реестр агентов: чтение шапки `.opencode/agents/*.md`, роли, бюджеты, модель на агента |
 | `src/v2/board.ts` | Доска задач: SQLite, статусы, CAS-аренда, зависимости, события |
+| `src/v2/team.ts` | Coding team: claim, worktree, gate, serialized merge, auto-lead |
+| `src/v2/team-state.ts` | Team checkpoint `.deus/runs/<runId>/team.json`: resume и audit |
+| `src/v2/swarm.ts` | Bounded read-only swarm: handoffs, лимиты, loop detection, отчёт |
 | `src/v2/store.ts` | Владелец `board.db`: WAL, busy timeout, идемпотентные миграции |
 | `src/v2/wake.ts` | Outbox пробуждений: dedup, аренда, волна, потолки, kill-switch |
 | `src/v2/sessions.ts` | Адрес сессии, follow-up, резолв задачи доски в сессию |

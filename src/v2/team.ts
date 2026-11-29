@@ -34,6 +34,15 @@ import { assertModelRef } from "./model.ts";
 import type { PermissionPolicy } from "./permissions.ts";
 import { isCostKnown, preflightCostCap } from "./pricing.ts";
 import { recordStepSession } from "./sessions.ts";
+import {
+  loadTeamRun,
+  writeTeamRecord,
+  TeamRecordError,
+  type TeamRunRecord,
+  type TeamRunStatus,
+  type TeamRunSummary,
+  type TeamTaskRecord,
+} from "./team-state.ts";
 import type { CheckCommand, Executor, GateResult } from "./types.ts";
 import { prepareWorkdir, removeWorkdir } from "./worktree.ts";
 
@@ -60,6 +69,8 @@ export interface CodingTeamOptions {
   teamId: string;
   /** Must match `^run-[0-9A-Za-z]+$`: it names the run directory and branch. */
   runId: string;
+  /** Continue a checkpointed run with the same id instead of starting fresh. */
+  resume?: boolean;
   model: string;
   checks: CheckCommand[];
   /** Board actor for every mutation the runner performs. */
@@ -309,9 +320,25 @@ export function reworkNotes(board: Board, taskId: string, limit = 3): string[] {
   return notesFromEvents(reworkEvents(board, taskId), limit);
 }
 
-/** The branch a previous attempt left behind, if the board still knows it. */
-function previousBranch(task: BoardTask): string | undefined {
-  return task.artifacts.find((artifact) => artifact.startsWith("deus/"));
+/**
+ * The branch a previous attempt left behind. The board remembers it until a
+ * block clears the artifacts, so a retried task falls back to git: the newest
+ * `deus/t-<task>-*` branch is the attempt that was left behind.
+ */
+function previousBranch(projectDir: string, task: BoardTask): string | undefined {
+  const recorded = task.artifacts.find((artifact) => artifact.startsWith("deus/"));
+  if (recorded !== undefined) return recorded;
+
+  const matches = branchesMatching(projectDir, `deus/t-${task.boardTaskId}-*`);
+  if (matches.length === 0) return undefined;
+  return matches
+    .sort((left, right) => attemptOf(left) - attemptOf(right) || left.localeCompare(right))
+    .at(-1);
+}
+
+function attemptOf(branch: string): number {
+  const match = /-a(\d+)-/.exec(branch);
+  return match ? Number(match[1]) : 0;
 }
 
 function promptFor(
@@ -680,7 +707,7 @@ async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResul
       // No note from the lead: the runner's own verdict is the next best input.
       notes.push(task.resultSummary.trim());
     }
-    const prevBranch = previousBranch(task);
+    const prevBranch = previousBranch(options.projectDir, task);
     const diff = prevBranch ? branchDiff(options.projectDir, prevBranch) : undefined;
     if (prevBranch && diff === undefined) {
       options.onProgress?.(
@@ -955,6 +982,7 @@ function recoverRunningTasks(
   fallbackActor: string,
   projectDir: string,
   onProgress?: (message: string) => void,
+  onlyRun?: string,
 ): TaskRunResult[] {
   const recovered: TaskRunResult[] = [];
   const leads = new Map(board.listTeams().map((team) => [team.teamId, team.leadAgent]));
@@ -962,6 +990,10 @@ function recoverRunningTasks(
   // Project-wide on purpose: the crash note is project-wide, and holding the
   // lock proves no run is alive, so a stuck task may belong to any team.
   for (const task of board.list({ status: "running", limit: 1_000 })) {
+    // An explicit resume owns only its own id: tasks of other crashed runs are
+    // left to their own resume (or to the next normal run).
+    if (onlyRun !== undefined && task.executionRef?.split("/")[0] !== onlyRun) continue;
+
     // The runner writes `<runId>/<boardTaskId>`. Anything else was set by a
     // human or another tool through --board-task start and is not ours to end.
     if (!RUNNER_REF.test(task.executionRef ?? "")) {
@@ -1017,6 +1049,46 @@ function recoverRunningTasks(
   return recovered;
 }
 
+function toTaskRecord(task: TaskRunResult): TeamTaskRecord {
+  return {
+    boardTaskId: task.boardTaskId,
+    title: task.title,
+    status: task.status,
+    boardStatus: task.boardStatus,
+    agent: task.agent,
+    model: task.model,
+    branch: task.branch,
+    commit: task.commit,
+    sessionID: task.sessionID,
+    reason: task.reason,
+    lead: task.lead,
+  };
+}
+
+/**
+ * The run record is per run, not per invocation: tasks a resumed run finished
+ * earlier stay in it, and a task attempted again replaces its own entry.
+ */
+function mergedTaskRecords(
+  previous: readonly TeamTaskRecord[],
+  current: ReadonlyMap<string, TaskRunResult>,
+): TeamTaskRecord[] {
+  const byId = new Map(previous.map((task) => [task.boardTaskId, task]));
+  for (const [id, task] of current) byId.set(id, toTaskRecord(task));
+  return [...byId.values()];
+}
+
+function recordStatus(
+  tasks: readonly TeamTaskRecord[],
+  summary: TeamRunSummary,
+  aborted: boolean,
+): TeamRunStatus {
+  if (aborted || tasks.some((task) => task.reason === "interrupted")) return "interrupted";
+  if (summary.errors > 0 || summary.costCapped) return "failed";
+  if (summary.review + summary.blocked + summary.waiting > 0) return "waiting";
+  return "succeeded";
+}
+
 export async function runCodingTeam(
   client: OpenCodeClient,
   board: Board,
@@ -1054,6 +1126,33 @@ export async function runCodingTeam(
   );
   const projectDir = options.projectDir;
 
+  // A resume continues one recorded run: a checkpoint of another team (or a
+  // pipeline) is an operator mistake, not something to repair silently.
+  let resumeRecord: TeamRunRecord | undefined;
+  if (options.resume === true) {
+    try {
+      resumeRecord = loadTeamRun(projectDir, options.runId);
+    } catch (error) {
+      if (error instanceof TeamRecordError) throw new TeamError(error.code, error.message);
+      throw error;
+    }
+    if (resumeRecord !== undefined && resumeRecord.teamId !== options.teamId) {
+      throw new TeamError(
+        "invalid_input",
+        `run ${options.runId} belongs to team ${resumeRecord.teamId}, not ${options.teamId}`,
+      );
+    }
+    if (resumeRecord === undefined) {
+      options.onProgress?.(
+        `resume ${options.runId}: no team checkpoint; continuing from the board`,
+      );
+    } else if (resumeRecord.model !== options.model) {
+      options.onProgress?.(
+        `resume ${options.runId}: model ${options.model} (checkpoint recorded ${resumeRecord.model})`,
+      );
+    }
+  }
+
   const lock = acquireProjectLock(projectDir, options.runId, "team");
   let leadDir: string | undefined;
   let shortRunId: string | undefined;
@@ -1069,6 +1168,16 @@ export async function runCodingTeam(
 
     if (lock.tookOverStale || crashed !== undefined) {
       recovered = recoverRunningTasks(board, recoveryActor, projectDir, options.onProgress);
+    } else if (options.resume === true) {
+      // The operator says the previous process is gone: its own leftover
+      // `running` tasks are debris even without a crash note.
+      recovered = recoverRunningTasks(
+        board,
+        recoveryActor,
+        projectDir,
+        options.onProgress,
+        options.runId,
+      );
     } else {
       // Someone may have deleted a stale lock by hand. We cannot be sure a run
       // died, so we only point at what looks like runner debris.
@@ -1105,6 +1214,16 @@ export async function runCodingTeam(
 
     const short = shortRun(options.runId);
     shortRunId = short;
+    if (options.resume === true) {
+      // Worktrees of the crashed attempt may hold uncommitted work: this
+      // invocation sweeps only what it creates itself.
+      preserveExistingWorktrees(projectDir, short, preserveWorktrees);
+      if (preserveWorktrees.size > 0) {
+        options.onProgress?.(
+          `resume: kept worktrees of the previous attempt: ${[...preserveWorktrees].join(", ")}`,
+        );
+      }
+    }
     let baseline: GateResult = {
       status: "skipped",
       checks: [],
@@ -1234,6 +1353,58 @@ export async function runCodingTeam(
     let rounds = 0;
     let mergedThisRound = 0;
 
+    // Evidence survives a crash: the board is the source of truth for task
+    // status, this checkpoint is what `--resume` reads and a human inspects.
+    // A broken checkpoint is a warning, not a reason to lose finished merges.
+    const previousTasks = resumeRecord?.tasks ?? [];
+    let recordWarning = false;
+    const persistRun = (forced?: TeamRunStatus, final?: TeamRunResult): void => {
+      const tasks = mergedTaskRecords(previousTasks, results);
+      const previous = resumeRecord?.summary;
+      const summary: TeamRunSummary = {
+        merged: tasks.filter((task) => task.status === "merged").length,
+        review: tasks.filter((task) => task.status === "review").length,
+        blocked: tasks.filter((task) => task.status === "blocked").length,
+        errors: tasks.filter((task) => task.status === "error").length,
+        skipped: tasks.filter((task) => task.status === "skipped").length,
+        waiting: final?.waiting ?? 0,
+        rounds: (previous?.rounds ?? 0) + rounds,
+        cost: (previous?.cost ?? 0) + costNow(),
+        costKnown: (previous?.costKnown ?? true) && budget.known(),
+        leadCost: (previous?.leadCost ?? 0) + leadCost,
+        leadCostKnown: (previous?.leadCostKnown ?? true) && leadCostKnown,
+        costCapped: budget.stopped() || (previous?.costCapped ?? false),
+      };
+      const status =
+        forced ?? recordStatus(tasks, summary, options.signal?.aborted === true);
+      const now = new Date().toISOString();
+      try {
+        writeTeamRecord(projectDir, {
+          version: 1,
+          kind: "team",
+          runId: options.runId,
+          teamId: options.teamId,
+          model: options.model,
+          checks: options.checks,
+          taskIds: options.taskIds,
+          createdAt: resumeRecord?.createdAt ?? now,
+          updatedAt: now,
+          status,
+          tasks,
+          summary,
+        });
+      } catch (error) {
+        if (recordWarning) return;
+        recordWarning = true;
+        options.onProgress?.(
+          `warn: cannot write the team checkpoint: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    };
+    persistRun("running");
+
     for (let round = 1; round <= maxRounds; round++) {
       // On the first round an abort still lets the pool mark every ready task
       // as skipped; the run did not touch the board, and the summary says so.
@@ -1294,6 +1465,7 @@ export async function runCodingTeam(
         options.onProgress?.(
           `task ${task.boardTaskId}: ${result.status}${result.reason ? ` (${result.reason})` : ""}`,
         );
+        persistRun("running");
       });
 
       if (cap !== undefined && !budget.known()) {
@@ -1325,7 +1497,7 @@ export async function runCodingTeam(
 
         const gate = gateFromVerification(task.verification);
         const mergeStatus = mergeFromVerification(task.verification);
-        const branch = previousBranch(task);
+        const branch = previousBranch(projectDir, task);
         const diff = branch ? branchDiff(projectDir, branch) : undefined;
         if (branch && diff === undefined) {
           options.onProgress?.(`lead: ${task.boardTaskId} branch ${branch} has no readable diff`);
@@ -1449,7 +1621,7 @@ export async function runCodingTeam(
       return task;
     });
 
-    return {
+    const final: TeamRunResult = {
       runId: options.runId,
       tasks: list,
       merged: list.filter((task) => task.status === "merged").length,
@@ -1465,6 +1637,9 @@ export async function runCodingTeam(
       costKnown: workCostKnown && leadCostKnown,
       costCapped: budgetStopped,
     };
+    // The final queue count is only known here, after the loop.
+    persistRun(undefined, final);
+    return final;
   } finally {
     try {
       if (!options.keepWorktrees && shortRunId !== undefined) {
@@ -1485,6 +1660,24 @@ function ownWorktree(name: string, short: string): boolean {
     name.startsWith(`scratch-${short}-`) ||
     name === `scratch-${short}`
   );
+}
+
+/**
+ * A resumed run keeps the trees an earlier, crashed invocation left behind:
+ * they belong to the run by name but not to this invocation, and they may hold
+ * uncommitted work the agent never committed.
+ */
+function preserveExistingWorktrees(
+  projectDir: string,
+  short: string,
+  preserve: Set<string>,
+): void {
+  const dir = path.join(projectDir, ".deus", "worktrees");
+  if (!fs.existsSync(dir)) return;
+  for (const entry of fs.readdirSync(dir)) {
+    // Only agent task trees: baseline/scratch trees are disposable by design.
+    if (entry.startsWith("t-") && entry.endsWith(`-${short}`)) preserve.add(entry);
+  }
 }
 
 /**

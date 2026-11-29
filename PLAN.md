@@ -528,6 +528,11 @@ read-only old DB не мигрируется. Невалидный model ref/unk
 
 ### C8. Team resume и безопасный retry
 
+**Статус:** done, 2026-11-29. `--team-run --resume <runId>` переиспользует run id и
+`.deus/runs/<runId>/team.json`; recovery покрывает только свои runner-owned `running`,
+`done` не повторяется, retry после `blocked` берёт diff прошлой ветки из git.
+Evidence: `.context/code-verification-report.md`.
+
 **Зачем.** После crash runner-owned `running` задачи не должны зависать или
 повторно мержиться.
 
@@ -557,6 +562,11 @@ read-only old DB не мигрируется. Невалидный model ref/unk
 - A10.
 
 ### C9. Bounded read-only swarm
+
+**Статус:** done, 2026-11-29. `--swarm` с allowlist, `continue/handoff/final`,
+лимитами, loop detection, partial/final `swarm.json`/`swarm.md` и git fingerprint;
+board/worktree/git не трогаются. Controlled smoke на Hy4 Free: 1 узел, `final`,
+exit 0, дерево unchanged. Evidence: `.context/code-verification-report.md`.
 
 **Зачем.** Нужно исследовать конкурирующие гипотезы без coding swarm и циклов.
 

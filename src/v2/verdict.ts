@@ -26,7 +26,8 @@ function requiredString(value: unknown, where: string): string {
   return value.trim();
 }
 
-function stripFence(text: string): string {
+/** One optional ```json fence around a single JSON value. */
+export function stripJsonFence(text: string): string {
   const trimmed = text.trim();
   const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(trimmed);
   return (fenced ? fenced[1] : trimmed).trim();
@@ -62,7 +63,7 @@ function parseFinding(value: unknown, index: number): VerdictFinding {
 
 /** Strict, fail-closed parser for reviewer and verifier output. */
 export function parseVerdict(text: string): Verdict {
-  const body = stripFence(text);
+  const body = stripJsonFence(text);
   if (!body.startsWith("{") || !body.endsWith("}")) {
     throw new Error("verdict must be one JSON object, optionally in one json fence");
   }

@@ -28,13 +28,16 @@ import {
   persistRunState,
   runDirFor,
   runPipeline,
+  validateRunId,
   type PipelineProgress,
 } from "./pipeline.ts";
 import { generatePlan, planToSteps, validatePlan } from "./planner.ts";
 import { getPipeline } from "./pipelines.ts";
 import { resolveStackAgents, STACK_ROLES } from "./roles.ts";
 import { assertStackDocumentsUnchanged, runStack, type StackProgress } from "./stack.ts";
+import { runSwarm, swarmExitCode, SwarmError, type SwarmLimits } from "./swarm.ts";
 import { runCodingTeam, teamExitCode, TeamError } from "./team.ts";
+import { loadTeamRun, TeamRecordError, type TeamRunRecord } from "./team-state.ts";
 import {
   isWakeDisabled,
   leadSessionFile,
@@ -111,6 +114,12 @@ export interface CliOptions {
   teamMaxRounds?: number;
   teamTasks?: string;
   teamKeepWorktrees: boolean;
+  swarm: boolean;
+  swarmAgents?: string;
+  swarmMaxHandoffs?: number;
+  swarmMaxIterations?: number;
+  swarmExecutionTimeoutMs?: number;
+  swarmNodeTimeoutMs?: number;
   direct: boolean;
   agent?: string;
   planOnly: boolean;
@@ -129,6 +138,7 @@ Usage:
   node --import tsx src/v2/cli.ts --wake-status --cwd <project>
   node --import tsx src/v2/cli.ts --plan-only "task"
   node --import tsx src/v2/cli.ts --from-plan plan.json "task"
+  node --import tsx src/v2/cli.ts --swarm --cwd <project> "investigate ..."
   node --import tsx src/v2/cli.ts --pipeline stack "task"
   node --import tsx src/v2/cli.ts --cwd <project> --pipeline stack --resume <runId> [--approve-spec]
 
@@ -137,7 +147,7 @@ Options:
   --direct             Run one agent on the task (no pipeline)
   --agent <id>         Agent for --direct; fallback for team tasks (default: build)
   --cwd <path>         Project directory (default: current directory)
-  --resume <runId>     Resume a checkpointed run
+  --resume <runId>     Resume a checkpointed run (--pipeline stack or --team-run)
   --approve-spec       Approve the current SPEC.md and resume a stack run
   --plan-only          Ask the planner for a plan and exit
   --from-plan <file>   Run a plan produced by --plan-only
@@ -145,13 +155,19 @@ Options:
   --wake               Deliver one wave of pending wake events and exit
   --wake-status        Print the wake outbox and exit (read-only)
   --team-add           Create a team (--team-name, --team-goal, --team-lead)
-  --team-run           Run the team's ready tasks in parallel worktrees
+  --team-run           Run the team's ready tasks; --resume continues a run
   --team-parallel <n>  Agents at once for --team-run (default: 3, max 8)
   --team-tasks <ids>   Comma-separated board task ids for --team-run
   --team-max-attempts <n> Attempts before a task is blocked (default: 3)
   --team-auto-lead     Let a tool-less advisor return failed tasks with a note
   --team-max-rounds <n> Pools per auto-lead run, 1..9 (default: --team-max-attempts)
   --team-keep-worktrees Keep worktrees and branches after a successful merge
+  --swarm              Read-only bounded swarm investigation; --agent is the entry
+  --swarm-agents <ids> Comma-separated handoff allowlist (default: entry agent)
+  --swarm-max-handoffs <n> Handoffs before the swarm stops (default: 3)
+  --swarm-max-iterations <n> Nodes before the swarm stops (default: 8)
+  --swarm-execution-timeout <s> Whole-swarm deadline (default: 900)
+  --swarm-node-timeout <s> Per-agent deadline (default: 120)
   --board-task <act>   Board mutation: add|claim|start|submit|accept|rework|retry|block|cancel
   --board-id <id>      Task id for --board-task
   --board-actor <name> Who performs the mutation (default: main)
@@ -221,6 +237,7 @@ function parseArgs(argv: string[]): CliOptions {
     teamRun: false,
     teamKeepWorktrees: false,
     teamAutoLead: false,
+    swarm: false,
     direct: false,
     planOnly: false,
     task: "",
@@ -411,6 +428,39 @@ function parseArgs(argv: string[]): CliOptions {
       case "--team-keep-worktrees":
         options.teamKeepWorktrees = true;
         break;
+      case "--swarm":
+        options.swarm = true;
+        break;
+      case "--swarm-agents":
+        options.swarmAgents = next();
+        break;
+      case "--swarm-max-handoffs":
+        options.swarmMaxHandoffs = Number(next());
+        if (!Number.isInteger(options.swarmMaxHandoffs) || options.swarmMaxHandoffs < 1) {
+          throw new CliInputError("--swarm-max-handoffs must be a positive integer");
+        }
+        break;
+      case "--swarm-max-iterations":
+        options.swarmMaxIterations = Number(next());
+        if (!Number.isInteger(options.swarmMaxIterations) || options.swarmMaxIterations < 1) {
+          throw new CliInputError("--swarm-max-iterations must be a positive integer");
+        }
+        break;
+      case "--swarm-execution-timeout":
+        options.swarmExecutionTimeoutMs = Number(next()) * 1_000;
+        if (
+          !Number.isInteger(options.swarmExecutionTimeoutMs) ||
+          options.swarmExecutionTimeoutMs < 1
+        ) {
+          throw new CliInputError("--swarm-execution-timeout must be a positive number of seconds");
+        }
+        break;
+      case "--swarm-node-timeout":
+        options.swarmNodeTimeoutMs = Number(next()) * 1_000;
+        if (!Number.isInteger(options.swarmNodeTimeoutMs) || options.swarmNodeTimeoutMs < 1) {
+          throw new CliInputError("--swarm-node-timeout must be a positive number of seconds");
+        }
+        break;
       case "--team-name":
         options.teamName = next();
         break;
@@ -502,7 +552,7 @@ function parseArgs(argv: string[]): CliOptions {
       [options.smoke, "--smoke"],
       [options.planOnly, "--plan-only"],
       [options.fromPlan !== undefined, "--from-plan"],
-      [options.resume !== undefined, "--resume"],
+      [options.approveSpec, "--approve-spec"],
       [options.task.length > 0, "a positional task"],
       [!options.gate, "--no-gate"],
       [options.mergeExplicit, "--merge/--no-merge"],
@@ -549,6 +599,54 @@ function parseArgs(argv: string[]): CliOptions {
     ];
     for (const [present, flag] of strays) {
       if (present) throw new CliInputError(`${flag} is only valid with --team-add or --team-run`);
+    }
+  }
+  if (options.swarm) {
+    const together: Array<[boolean, string]> = [
+      [options.resume !== undefined, "--resume"],
+      [options.approveSpec, "--approve-spec"],
+      [options.teamRun, "--team-run"],
+      [options.teamAdd === true, "--team-add"],
+      [options.board, "--board"],
+      [options.boardTask !== undefined, "--board-task"],
+      [options.wake, "--wake"],
+      [options.wakeStatus, "--wake-status"],
+      [options.wakeRegister !== undefined, "--wake-register"],
+      [options.smoke, "--smoke"],
+      [options.planOnly, "--plan-only"],
+      [options.fromPlan !== undefined, "--from-plan"],
+      [options.direct, "--direct"],
+      [options.pipelineExplicit, "--pipeline"],
+      [options.worktreeExplicit, "--worktree/--no-worktree"],
+      [options.mergeExplicit, "--merge/--no-merge"],
+      [options.baselineExplicit, "--baseline/--no-baseline"],
+      [options.timeoutExplicit, "--timeout (use --swarm-node-timeout)"],
+      [options.cleanup, "--cleanup"],
+      [options.json, "--json"],
+      [!options.gate, "--no-gate"],
+    ];
+    for (const [present, flag] of together) {
+      if (present) throw new CliInputError(`--swarm cannot be combined with ${flag}`);
+    }
+    if (options.swarmAgents !== undefined) {
+      const agents = options.swarmAgents
+        .split(",")
+        .map((value) => value.trim())
+        .filter((value) => value.length > 0);
+      if (agents.length === 0) {
+        throw new CliInputError("--swarm-agents must list at least one agent id");
+      }
+    }
+  } else {
+    const strays: Array<[boolean, string]> = [
+      [options.swarmAgents !== undefined, "--swarm-agents"],
+      [options.swarmMaxHandoffs !== undefined, "--swarm-max-handoffs"],
+      [options.swarmMaxIterations !== undefined, "--swarm-max-iterations"],
+      [options.swarmExecutionTimeoutMs !== undefined, "--swarm-execution-timeout"],
+      [options.swarmNodeTimeoutMs !== undefined, "--swarm-node-timeout"],
+    ];
+    for (const [present, flag] of strays) {
+      if (present) throw new CliInputError(`${flag} is only valid with --swarm`);
     }
   }
   if (options.teamRun && options.teamTasks !== undefined) {
@@ -1420,6 +1518,132 @@ function oneLine(text: string): string {
   return text.replace(/[\r\n\t]+/g, " ").replace(/[\u0000-\u001f\u001b]/g, "").trim();
 }
 
+/** A run id no other run (or pipeline) already owns. */
+export function freshRunIdFor(projectDir: string): string {
+  let runId = makeRunId();
+  while (fs.existsSync(runDirFor(projectDir, runId))) {
+    runId = `${makeRunId()}${crypto.randomBytes(2).toString("hex")}`;
+  }
+  return runId;
+}
+
+/**
+ * A resumed run keeps the id it was started with. A new run needs an id no
+ * other run (or pipeline) already owns: the directory, worktree and branch are
+ * derived from it.
+ */
+export function teamRunIdFor(projectDir: string, resume?: string): string {
+  return resume ?? freshRunIdFor(projectDir);
+}
+
+export function teamResumeCommand(
+  input: {
+    projectDir: string;
+    teamName: string;
+    runId: string;
+    model: string;
+    modelExplicit?: boolean;
+  },
+  cliPath = fileURLToPath(import.meta.url),
+): string {
+  const model = input.modelExplicit ? ` --model ${shellQuote(input.model)}` : "";
+  return (
+    `${shellQuote(process.execPath)} --import tsx ${shellQuote(cliPath)} ` +
+    `--cwd ${shellQuote(input.projectDir)} --team-run ` +
+    `--team-name ${shellQuote(input.teamName)} --resume ${shellQuote(input.runId)}${model}`
+  );
+}
+
+export interface SwarmRunFlags {
+  agents?: string[];
+  limits: Partial<SwarmLimits>;
+  agent: string;
+  modelExplicit: boolean;
+}
+
+type SwarmFlagInput = Pick<
+  CliOptions,
+  | "swarmAgents"
+  | "swarmMaxHandoffs"
+  | "swarmMaxIterations"
+  | "swarmExecutionTimeoutMs"
+  | "swarmNodeTimeoutMs"
+  | "agent"
+  | "modelExplicit"
+>;
+
+/** CLI limits override `deus.json`; anything absent falls back to RUN defaults. */
+export function swarmRunFlags(options: SwarmFlagInput, config: DeusConfig): SwarmRunFlags {
+  return {
+    agents: options.swarmAgents
+      ?.split(",")
+      .map((value) => value.trim())
+      .filter((value) => value.length > 0),
+    limits: {
+      maxHandoffs: options.swarmMaxHandoffs ?? config.swarm?.maxHandoffs,
+      maxIterations: options.swarmMaxIterations ?? config.swarm?.maxIterations,
+      executionTimeoutMs: options.swarmExecutionTimeoutMs ?? config.swarm?.executionTimeoutMs,
+      nodeTimeoutMs: options.swarmNodeTimeoutMs ?? config.swarm?.nodeTimeoutMs,
+    },
+    agent: options.agent ?? "build",
+    modelExplicit: options.modelExplicit,
+  };
+}
+
+async function runSwarmCli(signal: AbortSignal, options: CliOptions): Promise<number> {
+  const projectDir = path.resolve(options.cwd);
+  if (options.task.trim().length === 0) {
+    throw new CliInputError("--swarm requires a task");
+  }
+
+  ensureDeusDir(projectDir);
+  const config = loadConfig(projectDir);
+  const flags = swarmRunFlags(options, config);
+  // Policy and registry errors must fail before discovery, like team runs.
+  const policy = loadPolicy(resolvePolicyPath(options, config, projectDir));
+  const registry = loadRegistry(projectDir);
+  const client = await createOpenCodeClient(signal);
+  const liveAgents = await listAgentRefs(client, projectDir, { signal });
+  const runId = freshRunIdFor(projectDir);
+
+  try {
+    const result = await runSwarm(client, {
+      projectDir,
+      runId,
+      task: options.task,
+      entryAgent: flags.agent,
+      agents: flags.agents ?? [flags.agent],
+      model: options.model,
+      modelProfile: config.modelProfile ?? DEFAULT_MODEL_PROFILE,
+      modelExplicit: flags.modelExplicit,
+      registry,
+      liveAgents,
+      policy,
+      limits: flags.limits,
+      maxCost: configuredMaxCost(options, config),
+      signal,
+      onProgress: (line) => log(`swarm: ${line}`),
+    });
+
+    console.log(
+      `swarm: status=${result.status} iterations=${result.iterations} ` +
+        `handoffs=${result.handoffs} cost=${formatCost(result.cost, true, result.costKnown)}` +
+        `${result.reason ? ` reason=${oneLine(result.reason)}` : ""}`,
+    );
+    if (result.report !== undefined) {
+      console.log(`swarm: summary: ${oneLine(result.report.summary)}`);
+    }
+    console.log(`artifacts: ${runDirFor(projectDir, result.runId)}`);
+    return swarmExitCode(result);
+  } catch (error) {
+    if (error instanceof SwarmError) {
+      console.error(`error: ${error.code}: ${error.message}`);
+      return 1;
+    }
+    throw error;
+  }
+}
+
 async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number> {
   const projectDir = path.resolve(options.cwd);
   const teamName = options.teamName as string;
@@ -1434,6 +1658,33 @@ async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number
     }
 
     const flags = teamRunFlags(options, config);
+
+    // A resumed run keeps its id: worktrees, branches and the checkpoint all
+    // hang off it. A checkpoint of another team (or a pipeline) is refused
+    // before discovery, so a typo costs no session.
+    let resumeRecord: TeamRunRecord | undefined;
+    if (options.resume !== undefined) {
+      try {
+        validateRunId(options.resume);
+        resumeRecord = loadTeamRun(projectDir, options.resume);
+      } catch (error) {
+        if (error instanceof TeamRecordError) throw new TeamError(error.code, error.message);
+        throw new TeamError(
+          "invalid_input",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      if (resumeRecord !== undefined && resumeRecord.teamId !== team.teamId) {
+        const owner =
+          board.listTeams().find((row) => row.teamId === resumeRecord?.teamId)?.name ??
+          resumeRecord.teamId;
+        throw new TeamError(
+          "invalid_input",
+          `run ${options.resume} belongs to team "${owner}", not "${teamName}"`,
+        );
+      }
+    }
+
     preflightCostCap(flags.maxCost, [options.model], "team");
     // Policy errors must fail before discovery, exactly like the pipeline path.
     const policy = loadPolicy(resolvePolicyPath(options, config, projectDir));
@@ -1441,16 +1692,15 @@ async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number
     // Assignees are agent ids: the live list validates them and supplies the
     // agent's own model before any task session is opened.
     const agents = await listAgentRefs(client, projectDir, { signal });
-    // Two runs started in the same millisecond would share a directory, a
-    // worktree and a branch. Make the id unique before anything uses it.
-    let runId = makeRunId();
-    while (fs.existsSync(runDirFor(projectDir, runId))) {
-      runId = `${makeRunId()}${crypto.randomBytes(2).toString("hex")}`;
+    const runId = teamRunIdFor(projectDir, options.resume);
+    if (options.resume !== undefined && resumeRecord === undefined) {
+      log(`team: resume ${runId} has no team checkpoint; continuing from the board`);
     }
     const result = await runCodingTeam(client, board, {
       projectDir,
       teamId: team.teamId,
       runId,
+      resume: options.resume !== undefined,
       model: options.model,
       checks,
       agents,
@@ -1487,7 +1737,21 @@ async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number
         `${result.costCapped ? " stopped-by-cost" : ""} run=${result.runId}`,
     );
 
-    return teamExitCode(result);
+    const exitCode = teamExitCode(result);
+    if (exitCode !== 0) {
+      console.log(
+        `resume:   ${teamResumeCommand({
+          projectDir,
+          teamName,
+          runId: result.runId,
+          model: options.model,
+          modelExplicit: options.modelExplicit,
+        })}`,
+      );
+    }
+    console.log(`artifacts: ${runDirFor(projectDir, result.runId)}`);
+
+    return exitCode;
   } catch (error) {
     if (error instanceof TeamError) {
       console.error(`error: ${error.code}: ${error.message}`);
@@ -1515,6 +1779,11 @@ async function main(): Promise<void> {
 
   if (options.smoke) {
     process.exitCode = await runSmoke(options, controller.signal);
+    return;
+  }
+
+  if (options.swarm) {
+    process.exitCode = await runSwarmCli(controller.signal, options);
     return;
   }
 

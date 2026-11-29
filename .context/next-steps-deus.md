@@ -1,12 +1,12 @@
 # deus: что дальше (состояние на 2026-11-29)
 
 > Точка входа для продолжения работы. Baseline commit: `320dd9c` (C0–C7 запушены);
-> Runtime P1/P1b — `6e71206`. Текущие тесты: 607, `typecheck` 0, `v2:smoke` ok,
+> Runtime P1/P1b — `6e71206`. Текущие тесты: 648, `typecheck` 0, `v2:smoke` ok,
 > live same-id probe OpenCode 2.4.2 — один durable admission.
 
 ## Где мы сейчас
 
-Закрыты 8 кирпичей, аудит и два runtime-усиления:
+Закрыты кирпичи C0–C9, аудит и два runtime-усиления:
 
 | Кирпич | Коммит |
 |---|---|
@@ -24,6 +24,8 @@
 | Orchestration C5 | done, `eddbd3c`; cards/gate/verify/close |
 | Orchestration C6 | done, `f7cab87`; CLI/artifacts/safe apply, live Hy4 + DeepSeek |
 | Orchestration C7 | done, `320dd9c`; schema v5 task model, agent/policy routing |
+| Orchestration C8 | done, не закоммичена; team resume, team.json, безопасный retry |
+| Orchestration C9 | done, не закоммичена; bounded read-only swarm, fingerprint, partial report |
 
 Аудит: `.context/deep-audit-report.md` (4 направления, TOP-3 угрозы).
 Планы P1: `.context/plan-06…09-*.md`. Дорожная карта:
@@ -61,8 +63,8 @@
 
 `SPEC.md + PLAN.md`: пятиролевый pipeline, model routing, teams и
 bounded swarm. SPEC активирован, PLAN готов после ручного review без `[Critical]`/`[Major]`;
-отчёт `.context/plan-review-report.md`. C0–C6 запушены; C5 — `eddbd3c`, C6 —
-`f7cab87`. C6 (stack CLI/artifacts/apply integration) завершён: CLI печатает точную
+отчёт `.context/plan-review-report.md`. C0–C7 запушены; C5 — `eddbd3c`, C6 —
+`f7cab87`, C7 — `320dd9c`. C6 (stack CLI/artifacts/apply integration) завершён: CLI печатает точную
 resume-команду, сохраняет явный `--model`, отклоняет несовместимые stack-флаги и
 возвращает `2` при ожидающем merge. `run.md` содержит phase/hashes/current card/verdict,
 а `applyRun` сам отказывает не-`succeeded` checkpoint. Контролируемые stack-циклы
@@ -72,8 +74,17 @@ verify → close → merge. HungerG исключён пользователем.
 C7 (team task agent/model и policy) завершён: schema v5 `board_tasks.model`,
 `--board-model`, `assignee` → agent, приоритет `--model` → task model → agent model →
 run model, `--policy` в team-run и preflight эффективных моделей. 607 тестов,
-typecheck 0. Следующий шаг — C8 (team resume и безопасный retry).
-`workspace/budget/reports_to` остаются follow-up.
+typecheck 0.
+
+C8 (team resume и безопасный retry) завершён: `--team-run --resume <runId>`
+переиспользует run id и `.deus/runs/<runId>/team.json`, чужие checkpoint'ы и pipeline
+`run.json` отвергаются, потерянные `running` задачи своего прогона уходят в `blocked`,
+`done` не повторяется, retry берёт diff прошлой ветки из git. 619 тестов, typecheck 0.
+C9 (bounded read-only swarm) завершён: `--swarm` с allowlist, `continue/handoff/final`,
+лимитами, loop detection, partial/final `swarm.json`/`swarm.md` и git fingerprint;
+board/worktree/git не трогаются. 648 тестов, typecheck 0; controlled smoke на Hy4 Free —
+1 узел, `final`, exit 0, дерево unchanged. Следующий шаг — C10 (совместимость
+пайплайнов и документация). `workspace/budget/reports_to` остаются follow-up.
 
 ## Отложенные follow-up
 

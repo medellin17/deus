@@ -1,5 +1,6 @@
 import assert from "node:assert";
 import { execFileSync, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +12,7 @@ import { BoardError, openBoard, type Board } from "../../v2/board.ts";
 import type { OpenCodeClient } from "../../v2/client.ts";
 import { RunBusyError } from "../../v2/lock.ts";
 import { runCodingTeam, resolveTaskAgent, resolveTaskModel, selectReadyTasks, teamExitCode, TeamError } from "../../v2/team.ts";
+import { loadTeamRun, writeTeamRecord, type TeamRunRecord } from "../../v2/team-state.ts";
 import type { LeadAdvisor, LeadDecision, LeadEvidence } from "../../v2/lead.ts";
 import type { Executor, ExecutorInput, StepExecution } from "../../v2/types.ts";
 
@@ -1630,5 +1632,232 @@ void describe("team task agent and model", () => {
         /cost is unknown for model acme\/secret-model#high/.test(error.message),
     );
     assert.equal(calls.length, 0);
+  });
+});
+
+function emptyRecord(runId: string, teamId: string): TeamRunRecord {
+  const now = new Date().toISOString();
+  return {
+    version: 1,
+    kind: "team",
+    runId,
+    teamId,
+    model: "opencode-go/deepseek-v4.1-flash",
+    checks: ALWAYS_OK,
+    createdAt: now,
+    updatedAt: now,
+    status: "running",
+    tasks: [],
+    summary: {
+      merged: 0,
+      review: 0,
+      blocked: 0,
+      errors: 0,
+      skipped: 0,
+      waiting: 0,
+      rounds: 0,
+      cost: 0,
+      costKnown: true,
+      leadCost: 0,
+      leadCostKnown: true,
+      costCapped: false,
+    },
+  };
+}
+
+void describe("team resume", () => {
+  void it("reuses the run id and never replays a finished task", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "once");
+    const { executor, calls } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+
+    const first = await runCodingTeam({} as OpenCodeClient, board, teamOptions(repo, teamId, "run-resume", executor));
+    assert.equal(first.merged, 1);
+    const head = git(repo, "rev-parse", "HEAD");
+    const commits = git(repo, "rev-list", "--count", "HEAD");
+
+    const second = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-resume", executor),
+      resume: true,
+    });
+
+    assert.equal(calls.length, 1, "a done task must not open a session again");
+    assert.equal(second.runId, "run-resume");
+    assert.equal(second.tasks.length, 0);
+    assert.equal(git(repo, "rev-parse", "HEAD"), head, "nothing may be merged again");
+    assert.equal(git(repo, "rev-list", "--count", "HEAD"), commits);
+
+    const record = loadTeamRun(repo, "run-resume");
+    assert.equal(record?.status, "succeeded");
+    assert.equal(record?.teamId, teamId);
+    assert.deepEqual(record?.tasks.map((task) => task.boardTaskId), [taskId]);
+    assert.equal(record?.tasks[0].status, "merged");
+    assert.deepEqual(record?.checks.map((check) => check.name), ["readme"]);
+  });
+
+  void it("recovers its own lost running task even without a crash note", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "orphan");
+    const claim = board.claim(taskId, "main");
+    assert.ok(claim);
+    board.start(taskId, claim.claimToken, `run-own/${taskId}`);
+    const progress: string[] = [];
+    const { executor, calls } = fakeExecutor({ run: () => undefined });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-own", executor),
+      resume: true,
+      onProgress: (line) => progress.push(line),
+    });
+
+    assert.equal(calls.length, 0, "a dead run must not be continued blindly");
+    assert.equal(board.getTask(taskId)?.status, "blocked");
+    assert.match(board.getTask(taskId)?.blockedReason ?? "", /previous run run-own did not finish/);
+    assert.equal(result.blocked, 1);
+    assert.match(progress.join("\n"), /no team checkpoint/);
+    assert.match(progress.join("\n"), /recovered .*previous run run-own/);
+
+    const record = loadTeamRun(repo, "run-own");
+    assert.equal(record?.status, "waiting");
+    assert.equal(record?.tasks[0].status, "blocked");
+  });
+
+  void it("leaves another run's lost task to its own resume", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "other run");
+    const claim = board.claim(taskId, "main");
+    assert.ok(claim);
+    board.start(taskId, claim.claimToken, `run-other/${taskId}`);
+    const { executor, calls } = fakeExecutor({ run: () => undefined });
+
+    await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-mine", executor),
+      resume: true,
+    });
+
+    assert.equal(calls.length, 0);
+    assert.equal(board.getTask(taskId)?.status, "running");
+  });
+
+  void it("refuses a checkpoint of another team", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const other = board.createTeam({ name: "other", goal: "g", leadAgent: "otherlead" });
+    writeTeamRecord(repo, emptyRecord("run-owned", other.teamId));
+    const { executor, calls } = fakeExecutor({ run: () => undefined });
+
+    await assert.rejects(
+      runCodingTeam({} as OpenCodeClient, board, {
+        ...teamOptions(repo, teamId, "run-owned", executor),
+        resume: true,
+      }),
+      (error: unknown) =>
+        error instanceof TeamError &&
+        error.code === "invalid_input" &&
+        /belongs to team/.test(error.message),
+    );
+    assert.equal(calls.length, 0);
+  });
+
+  void it("keeps the worktrees a crashed attempt left behind", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "leftover tree");
+    const claim = board.claim(taskId, "main");
+    assert.ok(claim);
+    board.start(taskId, claim.claimToken, `run-keep/${taskId}`);
+    const short = crypto.createHash("sha1").update("run-keep").digest("hex").slice(0, 10);
+    const tree = path.join(repo, ".deus", "worktrees", `t-${taskId}-a1-${short}`);
+    fs.mkdirSync(tree, { recursive: true });
+    fs.writeFileSync(path.join(tree, "uncommitted.txt"), "keep\n", "utf-8");
+    const progress: string[] = [];
+    const { executor } = fakeExecutor({ run: () => undefined });
+
+    await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-keep", executor),
+      resume: true,
+      onProgress: (line) => progress.push(line),
+    });
+
+    assert.equal(fs.existsSync(path.join(tree, "uncommitted.txt")), true);
+    assert.match(progress.join("\n"), /kept worktrees of the previous attempt/);
+  });
+
+  void it("retries a blocked task from a new attempt and reads the old branch", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "retried");
+    const baseBranch = git(repo, "rev-parse", "--abbrev-ref", "HEAD");
+    const previous = `deus/t-${taskId}-a1-old`;
+    git(repo, "checkout", "-qb", previous);
+    fs.writeFileSync(path.join(repo, "old.txt"), "old\n", "utf-8");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-qm", "attempt one");
+    git(repo, "checkout", "-q", baseBranch);
+
+    const claim = board.claim(taskId, "main");
+    assert.ok(claim);
+    board.start(taskId, claim.claimToken, `run-old/${taskId}`);
+    board.block(taskId, "main", "crashed before the retry");
+    // `block` clears the artifacts: only git still knows about the attempt.
+    assert.deepEqual(board.getTask(taskId)?.artifacts, []);
+    board.retry(taskId, "main");
+
+    const { executor, prompts } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "new.txt"), "new\n", "utf-8"),
+    });
+    const result = await runCodingTeam({} as OpenCodeClient, board, teamOptions(repo, teamId, "run-retry", executor));
+
+    assert.equal(result.merged, 1, result.tasks[0]?.reason ?? "");
+    assert.equal(board.getTask(taskId)?.attempt, 2);
+    assert.match(result.tasks[0].branch ?? "", new RegExp(`^deus/t-${taskId}-a2-`));
+    assert.match(prompts[0], /Что уже сделано в предыдущей попытке/);
+    assert.match(prompts[0], /old\.txt/);
+    assert.equal(fs.existsSync(path.join(repo, "new.txt")), true);
+    assert.equal(fs.existsSync(path.join(repo, "old.txt")), false);
+  });
+
+  void it("does not merge an already-merged branch again after a retry", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "merged before accept");
+    const baseBranch = git(repo, "rev-parse", "--abbrev-ref", "HEAD");
+    const landed = `deus/t-${taskId}-a1-landed`;
+    git(repo, "checkout", "-qb", landed);
+    fs.writeFileSync(path.join(repo, "landed.txt"), "landed\n", "utf-8");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-qm", "attempt zero");
+    git(repo, "checkout", "-q", baseBranch);
+    git(repo, "merge", "--no-ff", "-q", landed, "-m", "Merge deus: landed");
+    const head = git(repo, "rev-parse", "HEAD");
+    const commits = git(repo, "rev-list", "--count", "HEAD");
+
+    const claim = board.claim(taskId, "main");
+    assert.ok(claim);
+    board.start(taskId, claim.claimToken, `run-merge/${taskId}`);
+    const { executor, calls } = fakeExecutor({ run: () => undefined });
+
+    // The merge landed but the run died before accept: resume blocks, never accepts.
+    await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-merge", executor),
+      resume: true,
+    });
+    assert.equal(board.getTask(taskId)?.status, "blocked");
+    assert.equal(calls.length, 0);
+    assert.equal(git(repo, "rev-parse", "HEAD"), head);
+
+    // An explicit retry starts a fresh attempt; the merged branch is only input.
+    board.retry(taskId, "main");
+    const second = await runCodingTeam({} as OpenCodeClient, board, teamOptions(repo, teamId, "run-merge2", executor));
+
+    assert.equal(second.review, 1);
+    assert.equal(second.tasks[0].reason, "no changes");
+    assert.equal(git(repo, "rev-parse", "HEAD"), head, "no second merge commit");
+    assert.equal(git(repo, "rev-list", "--count", "HEAD"), commits);
   });
 });
