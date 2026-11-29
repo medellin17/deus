@@ -373,6 +373,9 @@ role definition/неверная role — hard fail с именем агента
 
 ### C3. Stack checkpoint, discover и SPEC approval
 
+**Статус:** done, 2026-11-29. Evidence: typecheck, 557/557 tests, `v2:smoke ok`.
+Approval сохраняет фазу `planning`; её выполнение начинается в C4.
+
 **Зачем.** Нужен возобновляемый процесс, который не пишет код до явного approve.
 
 **Что.** `runStack` skeleton, `run.json` stack metadata, architect phase,

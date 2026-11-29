@@ -32,6 +32,8 @@ import {
 } from "./pipeline.ts";
 import { generatePlan, planToSteps, validatePlan } from "./planner.ts";
 import { getPipeline } from "./pipelines.ts";
+import { resolveStackAgents, STACK_ROLES } from "./roles.ts";
+import { runStack, type StackProgress } from "./stack.ts";
 import { runCodingTeam, teamExitCode, TeamError } from "./team.ts";
 import {
   isWakeDisabled,
@@ -54,6 +56,7 @@ export interface CliOptions {
   pipelineExplicit: boolean;
   cwd: string;
   resume?: string;
+  approveSpec: boolean;
   model: string;
   modelExplicit: boolean;
   timeoutSeconds: number;
@@ -128,11 +131,12 @@ Usage:
   node --import tsx src/v2/cli.ts --resume <runId> --cwd <project>
 
 Options:
-  --pipeline <name>    Pipeline: build, fix, audit, auto (default: build)
+  --pipeline <name>    Pipeline: build, fix, audit, auto, stack (default: build)
   --direct             Run one agent on the task (no pipeline)
   --agent <id>         Agent for --direct (default: build)
   --cwd <path>         Project directory (default: current directory)
   --resume <runId>     Resume a checkpointed run
+  --approve-spec       Approve the current SPEC.md and resume a stack run
   --plan-only          Ask the planner for a plan and exit
   --from-plan <file>   Run a plan produced by --plan-only
   --board              Print the task board and exit (read-only)
@@ -185,6 +189,7 @@ function parseArgs(argv: string[]): CliOptions {
     pipeline: "build",
     pipelineExplicit: false,
     cwd: process.cwd(),
+    approveSpec: false,
     model: DEFAULT_MODEL,
     modelExplicit: false,
     timeoutSeconds: DEFAULT_TIMEOUT_SECONDS,
@@ -237,6 +242,9 @@ function parseArgs(argv: string[]): CliOptions {
         break;
       case "--resume":
         options.resume = next();
+        break;
+      case "--approve-spec":
+        options.approveSpec = true;
         break;
       case "--model":
         options.model = next();
@@ -542,6 +550,9 @@ function parseArgs(argv: string[]): CliOptions {
       throw new CliInputError("--team-tasks must list at least one board task id");
     }
   }
+  if (options.approveSpec && !options.resume) {
+    throw new CliInputError("--approve-spec requires --resume");
+  }
   return options;
 }
 
@@ -634,6 +645,45 @@ function printProgress(event: PipelineProgress): void {
   }
 }
 
+function printStackProgress(event: StackProgress): void {
+  switch (event.type) {
+    case "discover-start":
+      log("[stack] discover ...");
+      break;
+    case "discover-end": {
+      const { result } = event;
+      const status = result.status === "succeeded" ? "ok" : `failed: ${result.error}`;
+      log(
+        `[stack] discover — ${status} (${formatDuration(result.durationMs)}, ${formatCost(result.cost, result.costEstimated, isCostKnown(result))})`,
+      );
+      break;
+    }
+    case "phase-change":
+      log(`[stack] phase: ${event.phase}`);
+      break;
+    case "run-end":
+      log(`run ${event.state.status}: ${event.state.runId}`);
+      break;
+  }
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'"'"'`)}'`;
+}
+
+export function stackExitCode(state: RunState): number {
+  if (state.status === "succeeded") return 0;
+  if (state.status === "waiting" || state.status === "blocked") return 2;
+  return 1;
+}
+
+export function stackResumeCommand(
+  state: RunState,
+  cliPath = fileURLToPath(import.meta.url),
+): string {
+  return `${shellQuote(process.execPath)} --import tsx ${shellQuote(cliPath)} --cwd ${shellQuote(state.projectDir)} --pipeline stack --resume ${shellQuote(state.runId)} --approve-spec`;
+}
+
 function printApply(result: ApplyResult): void {
   if (result.status === "merged") {
     const extra = result.resolution ? ", conflicts resolved" : "";
@@ -662,6 +712,21 @@ function printHumanResult(result: { runDir: string; state: RunState }): void {
   log(`workdir:  ${state.workDir}`);
   log(`cost:     ${formatCost(state.cost, true, isRunCostKnown(state))}`);
   if (state.baseline) log(`baseline: ${state.baseline.status}`);
+  if (state.stack) {
+    log(`stack:    ${state.stack.phase}`);
+    if (state.stack.phase === "awaiting_spec" || state.stack.phase === "planning") {
+      log(`spec:     ${path.join(state.workDir, state.stack.spec.path)} (${state.stack.spec.hash.slice(0, 12)})`);
+    }
+    if (state.stack.phase === "awaiting_spec" && state.stack.questions.length > 0) {
+      log(`questions: ${state.stack.questions.length}`);
+    }
+    if (
+      state.stack.phase === "awaiting_spec" &&
+      (state.status === "waiting" || state.status === "blocked")
+    ) {
+      log(`resume:   ${stackResumeCommand(state)}`);
+    }
+  }
   log(`artifacts: ${result.runDir}`);
   if (state.apply) printApply(state.apply);
   const warnings = [
@@ -1402,6 +1467,10 @@ async function main(): Promise<void> {
     pipelineName = config.pipeline ?? "build";
   }
 
+  if (options.approveSpec && pipelineName !== "stack") {
+    throw new Error("--approve-spec is only valid for a stack pipeline resume");
+  }
+
   const model = options.modelExplicit
     ? options.model
     : (state?.model ?? config.model ?? DEFAULT_MODEL);
@@ -1415,7 +1484,12 @@ async function main(): Promise<void> {
   // Static step ids are known before service discovery. Validate stepModels and
   // their prices here so a typo cannot create a session or worktree first.
   let staticSteps: PipelineStepDef[] | undefined;
-  if (state?.plan?.length || pipelineName === "auto" || pipelineName === "plan") {
+  if (
+    state?.plan?.length ||
+    pipelineName === "auto" ||
+    pipelineName === "plan" ||
+    pipelineName === "stack"
+  ) {
     staticSteps = undefined;
   } else if (pipelineName === "direct") {
     staticSteps = [
@@ -1524,8 +1598,13 @@ async function main(): Promise<void> {
   if (staticSteps !== undefined) {
     steps = applyModelProfile(steps, modelProfile, registry);
   }
+  const stackAgents =
+    pipelineName === "stack"
+      ? resolveStackAgents(await loadAgents(client, workDir, { signal: controller.signal }), registry)
+      : undefined;
   const activeStepModels = staticSteps === undefined ? undefined : config.stepModels;
-  const activeProfile = staticSteps === undefined ? undefined : modelProfile;
+  const activeProfile =
+    staticSteps === undefined && pipelineName !== "stack" ? undefined : modelProfile;
   const modelFor = (step: PipelineStepDef): string =>
     resolveStepModel({
       step,
@@ -1543,6 +1622,11 @@ async function main(): Promise<void> {
           model,
           ...registry.list().flatMap((agent) => (agent.model ? [agent.model] : [])),
           ...steps.map(modelFor),
+          ...(stackAgents
+            ? STACK_ROLES.map((role) =>
+                modelFor({ id: role, agent: stackAgents[role], task: "" }),
+              )
+            : []),
         ],
     "pipeline agents",
   );
@@ -1572,32 +1656,53 @@ async function main(): Promise<void> {
       ? { agents: await loadAgents(client, workDir, { signal: controller.signal }) }
       : undefined;
 
-  if (!state && steps.length === 0 && !planner) {
+  if (!state && steps.length === 0 && !planner && pipelineName !== "stack") {
     throw new Error(`pipeline "${pipelineName}" has no steps`);
   }
 
-  const result = await runPipeline({
-    steps,
-    plan: initialPlan,
-    pipeline: pipelineName,
-    task,
-    runId,
-    projectDir,
-    workDir,
-    worktree: worktreeUsed,
-    baseCommit,
-    baseBranch,
-    model,
-    timeoutMs: timeoutSeconds * 1000,
-    maxCost,
-    checks,
-    baseline,
-    planner,
-    executor,
-    resume: state,
-    signal: controller.signal,
-    onProgress: printProgress,
-  });
+  const result =
+    pipelineName === "stack" && stackAgents
+      ? await runStack({
+          agents: stackAgents,
+          task,
+          runId,
+          projectDir,
+          workDir,
+          worktree: worktreeUsed,
+          baseCommit,
+          baseBranch,
+          model,
+          timeoutMs: timeoutSeconds * 1000,
+          maxCost,
+          executor,
+          resume: state,
+          approveSpec: options.approveSpec,
+          modelFor,
+          signal: controller.signal,
+          onProgress: printStackProgress,
+        })
+      : await runPipeline({
+          steps,
+          plan: initialPlan,
+          pipeline: pipelineName,
+          task,
+          runId,
+          projectDir,
+          workDir,
+          worktree: worktreeUsed,
+          baseCommit,
+          baseBranch,
+          model,
+          timeoutMs: timeoutSeconds * 1000,
+          maxCost,
+          checks,
+          baseline,
+          planner,
+          executor,
+          resume: state,
+          signal: controller.signal,
+          onProgress: printProgress,
+        });
 
   if (result.state.status === "succeeded" && worktreeUsed) {
     log("");
@@ -1678,7 +1783,14 @@ async function main(): Promise<void> {
     result.state.apply.status !== "no-changes";
 
   runLock.release();
-  process.exitCode = result.state.status === "succeeded" ? (mergePending ? 2 : 0) : 1;
+  process.exitCode =
+    pipelineName === "stack"
+      ? stackExitCode(result.state)
+      : result.state.status === "succeeded"
+        ? mergePending
+          ? 2
+          : 0
+        : 1;
 }
 
 /** True when this module is the program, not an import from a test. */

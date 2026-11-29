@@ -1,3 +1,7 @@
+import type { StackRole } from "./roles.ts";
+import type { StackState } from "./stack.ts";
+import type { Verdict } from "./verdict.ts";
+
 export type PermissionEffect = "allow" | "deny" | "ask";
 
 export interface PermissionRule {
@@ -72,6 +76,10 @@ export interface GateResult {
 export interface StepExecution {
   stepId: string;
   agent: string;
+  /** Orchestration role, when the step belongs to a stack phase. */
+  role?: StackRole;
+  /** Structured reviewer/verifier result, when the phase produces one. */
+  verdict?: Verdict;
   /** Actual model used for this attempt. */
   model?: string;
   sessionID: string;
@@ -135,7 +143,9 @@ export interface RunState {
   pipeline: string;
   task: string;
   model: string;
-  status: "running" | "succeeded" | "failed" | "interrupted";
+  status: "running" | "waiting" | "blocked" | "succeeded" | "failed" | "interrupted";
+  /** Present only for the role-based stack pipeline. */
+  stack?: StackState;
   error?: string;
   cost?: number;
   /** Aggregate cost knowledge across steps, planner and conflict resolution. */

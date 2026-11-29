@@ -61,8 +61,8 @@ npm run v2 -- --cwd /path/to/project --pipeline build "Добавь multiply(a, 
 `modelProfile` принимает `default` или `local`. Профиль задаёт модели для ролей
 `architect`, `planner`, `reviewer`, `implementer`, `verifier`; обычные `plan`/`build`
 без role metadata сохраняют прежнюю модель. `stepModels` переопределяет модель
-конкретного шага статического `build/fix/audit/direct`. Для `auto` и `--from-plan`
-он пока отклоняется, а не игнорируется.
+конкретного шага статического `build/fix/audit/direct`. Для `auto`, `--from-plan`
+и динамических карточек `stack` он пока отклоняется, а не игнорируется.
 
 Приоритет модели шага:
 
@@ -81,10 +81,38 @@ npm run v2 -- --cwd /path/to/project --pipeline build "Добавь multiply(a, 
 | `fix` | `investigate` → `fix` → `verify` | Баг с неизвестной причиной |
 | `audit` | `survey` → `audit` → `synthesize` | Аудит без изменений в коде |
 | `auto` | план от LLM-планировщика | Нестандартная задача |
+| `stack` | `architect/discover` → SPEC approval → дальнейшие фазы C4–C5 | Role-based процесс с явным подтверждением SPEC |
 
 `plan`, `investigate`, `survey`, `review`, `verify`, `audit`, `synthesize` работают
 с запретом на `edit`, `shell` и `subagent`. Реализация (`implement`, `fix`) получает
 полный доступ, но её действия ограничены permission-политикой и worktree.
+
+## Stack pipeline: discover и SPEC approval
+
+```bash
+npm run v2 -- --cwd /path/to/project --pipeline stack "Нужно переработать загрузчик конфигов"
+```
+
+В карточке C3 реализованы первые фазы:
+
+1. Runner резолвит пять ролей из живого списка агентов OpenCode.
+2. `architect` работает read-only и возвращает один JSON-объект с `spec_markdown`
+   и `questions`.
+3. Runner сам атомарно пишет `SPEC.md` в worktree и checkpoint
+   `.deus/runs/<runId>/run.json`; фаза становится `awaiting_spec`, статус — `waiting`.
+4. Код выхода — `2`. В консоль печатается готовая команда resume с `--approve-spec`.
+5. Пользователь может поправить `SPEC.md` в worktree. `--approve-spec --resume`
+   пересчитывает SHA-256 текущего файла и сохраняет approval timestamp/hash в фазе
+   `planning`. Изменённый после approval SPEC блокирует следующий resume.
+
+Обычный `--resume` без `--approve-spec` не повторяет завершённый discover. После
+approval architect тоже не вызывается. Незавершённый или упавший discover при
+resume повторяется с сохранённой стоимостью предыдущей попытки.
+
+На текущей карточке C3 planner ещё не реализован: после approval checkpoint
+переходит в `planning` и завершается как `blocked` с явным сообщением `C4`.
+Никакой implementation/apply до появления C4–C5 не запускается. Старые
+`build/fix/audit/auto` не меняют поведение.
 
 ## Планировщик
 
@@ -202,6 +230,8 @@ ignore-правилами. Иначе раннер не трогает осно�
 
 Код выхода: `0` — успех и мерж выполнен (или изменений нет), `1` — прогон упал,
 `2` — прогон успешен, но изменения остались в ветке и требуют ручного мержа.
+Для `stack` код `2` также означает ожидание SPEC approval или блокировку, требующую
+решения/следующей карточки; `0` пока не достигается в C3.
 
 ```bash
 npm run v2 -- ...              # авто-мерж при чистых условиях
@@ -250,6 +280,10 @@ npm run v2 -- --cwd /path/to/project --resume run-20261121T114203
 Если шаг упал на проверках, при возобновлении в промпт попадает вывод проверок.
 Worktree и план берутся из чекпоинта. Модель прогона — фолбэк: `model` из шапки агента
 применяется и на возобновлении, явный `--model` перекрывает всё.
+
+Для stack в фазе `awaiting_spec` используйте напечатанную команду с
+`--approve-spec --resume`. Approval выполняется под тем же project lock, что и прогон;
+hash берётся от текущего `SPEC.md`, а не от старого черновика.
 
 Старые checkpoints без `costKnown` читаются, но legacy zero и legacy retries без
 `priorCostKnown=true` считаются неизвестной стоимостью. Без cap resume работает и

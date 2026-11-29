@@ -1,8 +1,8 @@
 # deus: что дальше (состояние на 2026-11-29)
 
-> Точка входа для продолжения работы. Baseline commit: `6e71206`; Runtime P1 и P1b
-> закоммичены и архивированы. Текущие тесты: 538, `typecheck` 0, `v2:smoke` ok, live same-id
-> probe OpenCode 2.4.2 — один durable admission.
+> Точка входа для продолжения работы. Baseline commit: `a493850` (C0–C3 запушены);
+> Runtime P1/P1b — `6e71206`. Текущие тесты: 557, `typecheck` 0, `v2:smoke` ok,
+> live same-id probe OpenCode 2.4.2 — один durable admission.
 
 ## Где мы сейчас
 
@@ -18,6 +18,8 @@
 | Целостность состояния (лок, восстановление, откат) | `0422c7e` |
 | Runtime P1 | done, `6e71206` |
 | Runtime P1b | done, `6e71206` |
+| Orchestration C0–C2 | done, `a493850` |
+| Orchestration C3 | done; discover/SPEC approval, 557 тестов |
 
 Аудит: `.context/deep-audit-report.md` (4 направления, TOP-3 угрозы).
 Планы P1: `.context/plan-06…09-*.md`. Дорожная карта:
@@ -55,12 +57,12 @@
 
 `SPEC.md + PLAN.md`: пятиролевый pipeline, model routing, teams и
 bounded swarm. SPEC активирован, PLAN готов после ручного review без `[Critical]`/`[Major]`;
-отчёт `.context/plan-review-report.md`. C0 (единая model policy) завершён и верифицирован:
-527 тестов, typecheck и smoke зелёные. C1 (пять ролей и permission overlay) тоже
-завершён: 532 теста, typecheck и smoke зелёные. C2 (structured verdict parser)
-тоже завершён: 538 тестов и typecheck зелёные. Следующий шаг — C3 (stack checkpoint,
-discover и SPEC approval). Решение по scope: `workspace/budget/reports_to` остаются
-follow-up.
+отчёт `.context/plan-review-report.md`. C0–C2 завершены и запушены коммитом `a493850`.
+C3 (stack checkpoint, discover и SPEC approval) тоже завершён: 557 тестов, typecheck
+и smoke зелёные. Runner пишет `SPEC.md`, ждёт `--approve-spec --resume`, сохраняет
+hash approval и переходит в `planning`; planner/review реализуются в C4. Следующий
+шаг — C4 (planner, plan review и один rework). Решение по scope:
+`workspace/budget/reports_to` остаются follow-up.
 
 ## Отложенные follow-up
 

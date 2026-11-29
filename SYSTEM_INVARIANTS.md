@@ -113,3 +113,21 @@
 - **Rule:** Invalid verdict is a failed phase, never an implicit pass.
   **Why:** Fail-closed behavior is required before implementation or merge.
   **Check:** parser tests and stack transition tests in C4–C5.
+
+## Orchestration C3 — stack checkpoint and SPEC approval
+
+- **Rule:** `runStack` is the only writer of stack phase state in `run.json`; SPEC and checkpoint writes are atomic.
+  **Why:** A crash must not expose a half-written SPEC or a checkpoint that claims an unfinished transition.
+  **Check:** `src/__tests__/v2/stack.test.ts` persisted state and temporary-file assertions.
+- **Rule:** Discover ends only in `awaiting_spec`/`waiting` after a validated architect draft; planner/implementation never starts before explicit approval.
+  **Why:** Non-interactive approval must be a durable user checkpoint, not an agent prompt or implicit transition.
+  **Check:** stack discover/approval tests and CLI exit-code tests.
+- **Rule:** Resume without `--approve-spec` never repeats completed discover; unfinished discover may retry and carries prior cost/attempt evidence.
+  **Why:** Paid completed work must not be repeated, while failed work must remain resumable and accounted.
+  **Check:** stack waiting-resume and failed-discover tests.
+- **Rule:** Approval hashes the current `SPEC.md` bytes and stores the same hash in `spec` and `approval`; later mismatch blocks before another phase.
+  **Why:** User edits before approval are intentional, but edits after approval would invalidate the accepted contract.
+  **Check:** edited-SPEC approval and post-approval tamper tests.
+- **Rule:** Stack run and approval resume hold the existing project lock; `waiting`/`blocked` return exit code 2.
+  **Why:** Approval must not race another writer, and automation must distinguish human checkpoints from runner failure.
+  **Check:** `cli-stack.test.ts` and lock call path in `src/v2/cli.ts`.

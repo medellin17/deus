@@ -181,7 +181,7 @@ function formatDuration(ms: number): string {
   return `${minutes}m ${seconds % 60}s`;
 }
 
-function totalCost(state: RunState): number {
+export function totalCost(state: RunState): number {
   const steps = state.steps.reduce(
     (sum, step) => sum + (step.cost ?? 0) + (step.priorCost ?? 0),
     0,
@@ -228,7 +228,7 @@ function formatGateFeedback(gate: GateResult): string {  return gate.checks
     .join("\n\n");
 }
 
-function writeStepArtifact(
+export function writeStepArtifact(
   runDir: string,
   index: number,
   step: PipelineStepDef,
@@ -240,6 +240,7 @@ function writeStepArtifact(
     `# Step ${String(index).padStart(2, "0")} — ${step.id}`,
     "",
     `- Agent: \`${result.agent}\``,
+    result.role ? `- Role: \`${result.role}\`` : undefined,
     `- Model: \`${result.model ?? "unknown"}\``,
     `- Session: \`${result.sessionID || "none"}\``,
     result.attempt ? `- Attempt: ${result.attempt}` : undefined,
@@ -340,12 +341,24 @@ export function writeRunSummary(runDir: string, state: RunState): void {
     state.apply?.resolution
       ? `- Conflict resolution: **${state.apply.resolution.status}** (${formatDuration(state.apply.resolution.durationMs)}, ${formatExecutionCost(state.apply.resolution)})`
       : undefined,
+    state.stack ? `- Stack phase: \`${state.stack.phase}\`` : undefined,
+    state.stack?.phase === "awaiting_spec" || state.stack?.phase === "planning"
+      ? `- SPEC hash: \`${state.stack.spec.hash}\``
+      : undefined,
+    state.stack?.phase === "planning"
+      ? `- SPEC approved: ${state.stack.approval.approvedAt}`
+      : undefined,
     state.error ? `- Error: ${state.error}` : undefined,
     "",
     "## Task",
     "",
     state.task,
   ];
+
+  if (state.stack?.phase === "awaiting_spec" && state.stack.questions.length > 0) {
+    lines.push("", "## SPEC questions", "");
+    for (const question of state.stack.questions) lines.push(`- ${question}`);
+  }
 
   if (state.plan && state.plan.length > 0) {
     lines.push("", "## Plan", "");
