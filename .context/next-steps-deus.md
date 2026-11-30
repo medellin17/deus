@@ -103,6 +103,19 @@ Planner prompt явно исключает runner-owned `SPEC.md`, `PLAN.md`, `p
 - Evidence: `.context/code-verification-report-defect-class.md`.
 - Live provider-прогон не выполнялся: сценарии покрыты детерминированным executor.
 
+## Implementer split: plan review fail
+
+- Активная задача: `SPEC.md` / `PLAN.md` в корне `deus` (`2026-12-01-implementer-split`).
+- `kind: mechanical|exploratory`, опциональный `implementer-local`, эскалация
+  `needs-exploration` без траты rework.
+- Независимый review: **fail**, 9 `[Major]` (M1–M9) и 9 `[Minor]`.
+- Отчёт: `tasks/2026-12-01-implementer-split/plan-review-report.md`.
+- Следующий шаг: закрыть M1–M9 правками SPEC/PLAN до кода; главное — legacy
+  plan-rework с optional `kind` (M1), один источник маршрута (M2), A4 на resume
+  (M3), класс BLOCKED по фактическому агенту (M4), источник модели локала (M5),
+  сброс `gateAttempt` при эскалации (M6), fingerprint после локала (M7),
+  владелец перехода (M8), противоречия C1/C4/C5/C12 (M9).
+
 Следующая отдельная SPEC — `workspace.path`, `budget` и runtime `reports_to`;
 после неё вернуться к отложенным follow-up.
 

@@ -1,248 +1,314 @@
-# PLAN: defect class for verify — plan/spec/environment
+# PLAN: implementer split — механические карточки на локальной модели
 
-> Задача: `SPEC.md` (2026-11-30), статус `implemented`
-> Порядок: строго C1 → C6, код после независимого review плана (см. `.context/plan-review-report.md`)
+> Задача: `SPEC.md` (2026-12-01), статус `active`
+> Порядок: строго C1 → C5, код после независимого review плана
+> Review: **fail**, M1–M9 надо закрыть правками до кода
+> Отчёт: `tasks/2026-12-01-implementer-split/plan-review-report.md`
 
 ## Design brief
 
 ### Состояние
 
-`StackState` — дискриминированный union в `run.json`, единственный писатель —
-`runStack`. Добавляется фаза:
+`StackState` остаётся дискриминированным union в `run.json`; единственный
+писатель — `runStack`. Новая фаза не добавляется. Меняется маршрут внутри
+`implementing` и добавляется одно поле в `StackCardProgress`:
 
 ```
-verifying --(changes_requested + plan)--> replanning
-replanning --(planner ok + targeted review pass)--> implementing (та же карточка)
-replanning --(review не pass | второй дефект)--> blocked
-implementing --(implementer BLOCKED plan/impossible)--> replanning
-implementing --(implementer BLOCKED spec)--> blocked
+cardEscalated?: boolean   // legacy / отсутствие = false
 ```
 
-`replanning` не пишет `PLAN.md`/`plan.json` до pass. Пока phase = `replanning`,
-`readCheckedPlan` продолжает видеть старый принятый план и старый hash, поэтому
-resume и `assertStackDocumentsUnchanged` остаются валидными.
+```
+implementing(local) --BLOCKED needs-exploration--> implementing(paid)
+    cardEscalated=true, plan step этой карточки переписан на implementer
+
+implementing(paid)  --BLOCKED impossible|plan--> replanning      (существующая ветка)
+implementing(paid)  --BLOCKED spec-------------> blocked         (существующая ветка)
+verifying --changes_requested + code-----------> implementing(paid), cardRework=1
+replanning --targeted review pass--------------> implementing
+    cardEscalated=false, state.plan пересобран из нового kind
+verify pass ----------------------------------> следующая карточка, cardEscalated=false
+```
+
+Маршрут — чистая функция от чекпоинта:
+
+```
+agentFor(card, progress, agents) =
+  progress.cardEscalated || progress.cardRework > 0 ? agents.implementer
+  : card.kind === "mechanical"                    ? agents.implementerLocal
+  : agents.implementer
+```
+
+`state.plan` (уже персистится) хранит фактический маршрут карточки; эскалация и
+verify-rework обновляют его запись в том же `persistRunState`, что и progress.
+Resume читает `state.plan[currentCard]`, а не CLI-опции.
 
 ### Инварианты и где проверяются
 
 | Инвариант | Проверка |
 |---|---|
-| `pass` только `none` | `parseVerdict` + unit-матрица |
-| plan-маршрут меняет ровно одну карточку | `assertSingleCardRevision` перед review |
-| `cardRework` и `cardPlanRework` не смешиваются | поля `StackCardProgress`, переходы C4/C5 |
-| старый verify не переиспользуется после правки плана | `verifiedPlanHash` в checkpoint |
-| файлы плана не меняются до review pass | `writePlanFiles` только в ветке pass C4 |
-| legacy-чекпоинт читается | `assertCardProgress` + нормализация при чтении |
-| второй plan-дефект → blocked | `cardPlanRework === 1` guard |
+| `kind` отсутствует → карточка exploratory, старый `PLAN.md` байт-в-байт | `validateStackPlan` не добавляет поле; render печатает `Тип:` только при наличии; тест roundtrip |
+| `mechanical` без `implementer-local` не доходит до reviewer | `assertMechanicalAgents` в `planning` и `replanning`, exit `failed` |
+| эскалация не тратит `cardRework`/`cardPlanRework` | `cardEscalated` отдельно; тест перехода |
+| эскалация переживает падение и не повторяет локала | pending-маркер `escalation pending` + `cardEscalated` в чекпоинте; resume-тест |
+| `needs-exploration` от платного = plan-дефект | маппинг по `step.agent` в `runChangeStep`; тест |
+| verify fail на `mechanical` → только платный rework | `cardRework > 0` в `agentFor`; тест |
+| локальная модель не ломает `--max-cost` | `bonsai/bonsai` в `FREE_MODELS`; тест pricing |
+| невалидный `BLOCKED` валит фазу | `parseImplementerBlock` без изменений в строгости; тест |
+| план не меняется до review pass | `writePlanFiles` только в ветке pass; существующие тесты |
 
 ### Границы
 
-- `verdict.ts` — чистый парсер/типы, без I/O.
-- `block.ts` — чистый парсер машинного BLOCKED, без I/O.
-- `stack-plan.ts` не меняется: структурная проверка живёт в `stack.ts` рядом с
-  `writePlanFiles`/`readCheckedPlan`.
-- `lead.ts`, `team.ts`, `board.ts`, `swarm.ts` не меняются. `pipeline.ts`
-  меняется только в условиях отображения `run.md` для фазы `replanning`.
+- `stack-plan.ts` — схема, парсер и рендер; без маршрутизации.
+- `roles.ts` — только резолв пяти ролей + optional local; без I/O.
+- `block.ts` — чистый парсер, одно новое значение union.
+- `stack.ts` — единственный писатель состояния, маршрут, эскалация, A4.
+- `pricing.ts` — одна строка `FREE_MODELS`.
+- `cli.ts` — не меняется: `resolveStackAgents` вызывается уже сейчас.
+- `team.ts`, `board.ts`, `swarm.ts`, legacy `build/fix/audit`, `pipeline.ts`
+  не меняются.
+
+### Альтернативы
+
+| Решение | Альтернатива | Почему выбрано |
+|---|---|---|
+| JSON `defect: needs-exploration` | текст `BLOCKED: needs-exploration` | один парсер и один fail-closed контракт; второй формат — лишняя поверхность |
+| `kind?` опционален в типе | нормализация в `exploratory` + legacy-render | нормализация ломает `readCheckedPlan` у активных прогонов; A5 требует resume |
+| явный `cardEscalated` | выводить из `state.steps` | шаг может быть перезаписан; флаг — одна явная точка правды |
+| A4 сразу после парсинга | после review pass | конфигурационная ошибка не лечится planner'ом; не платим reviewer |
+| модель в frontmatter агента | хардкод в runner | модель — свойство агента; `--model` остаётся глобальным override |
+
+Условия, при которых выбор перестанет быть верным: появится несколько разных
+локальных исполнителей (тогда нужен `agent` в карточке, а не `kind`); или
+локальный провайдер начнёт отдавать реальную стоимость (тогда `FREE_MODELS`
+надо заменить на цену).
+
+### Бюджет сложности
+
+- Не добавляем: новую фазу, второй BLOCKED-парсер, board-статусы, автоопределение
+  mechanical, отдельный модуль состояния, кэш agent-резолва.
+- `planSteps` получает второй аргумент вместо `string`; сигнатура остаётся одной
+  функцией без нового слоя.
+- `runChangeStep` не растёт новым циклом: эскалация обрабатывается в ветке
+  `blocked` и переиспользует существующий переход в `implementing`.
 
 ### Ошибки и деградация
 
-- Невалидный `defect`, BLOCKED, plan/review JSON → `failed` (fail-closed),
-  старые runner-owned файлы не перезаписываются.
-- Planner вернул тот же план / изменил чужую карточку / id → `blocked` с причиной
-  (данные для человека), без записи файлов.
-- Planner ответил `{"defect":"spec"}` → `blocked`, без targeted reviewer.
-- Abort/таймаут на любом шаге → `interrupted`, как в текущем stack.
+- Нет `implementer-local` при `mechanical` → `failed` с id карточки, до reviewer.
+- Невалидный `kind` / невалидный BLOCKED → `failed`, fail-closed.
+- Прерванный прогон → `interrupted`; pending-маркер не даёт считать карточку
+  выполненной.
+- Локальный провайдер недоступен → обычный `failed` сессии, не A4.
+- Частичный diff локала остаётся в worktree: платный implementer получает его
+  как стартовое состояние, gate и verifier решают. Откат — существующий
+  `git`-based apply/resume, отдельный reset не вводим.
 
-## C1. Verdict contract: `defect` + строгий парсер
+## C1. Схема карточки: `kind`
 
-**Зависимости:** нет.
+**Зачем?** Planner должен явно размечать, где решение уже принято, чтобы runner
+мог отдать карточку дешёвому исполнителю.
 
-**Файлы:**
-- `src/v2/verdict.ts`: `VerdictDefect`, поле `defect`, матрица допустимых
-  комбинаций, `legacyVerdictDefect(name)` для чтения старых чекпоинтов,
-  `formatVerdict` печатает `Defect: …` (для legacy — нормализованный класс).
-- `src/v2/stack.ts`: в `buildStackReviewerPrompt` и `buildStackVerifierPrompt`
-  добавить `defect` в JSON-контракт и правила классификации; verifier-промпт
-  прямо запрещает `pass`, если карточка нарушает acceptance/non-goals SPEC.
-- `src/__tests__/v2/verdict.test.ts`: матрица валидных/невалидных комбинаций,
-  отсутствующий `defect`, `pass`+`plan`, `blocked`+`plan`.
-- `src/__tests__/v2/stack.test.ts`: хелперы `review()`/`verifyVerdict()` получают
-  `defect` (по умолчанию `plan` для plan-review, `code` для verify), чтобы
-  существующие сценарии оставались валидными.
+**Что?**
+- `StackPlanCard.kind?: "mechanical" | "exploratory"`.
+- Отсутствие `kind` — валидная legacy-карточка; маршрут по умолчанию
+  exploratory.
+- Неизвестное значение — ошибка парсинга.
+- `PLAN.md` печатает `- Тип: <kind>` только у карточек с меткой, поэтому старый
+  файл и его hash не меняются.
+- Planner-промпт (обычный и card-rework) требует `kind` в каждой карточке.
 
-**Проверка:**
-- `node --import tsx --test src/__tests__/v2/verdict.test.ts`
-- `npm run typecheck`
+**Как?**
+1. `src/v2/stack-plan.ts`: тип `StackPlanKind`, поле в `StackPlanCard`,
+   валидация в `validateStackPlan` (`undefined` не добавляется).
+2. `renderStackPlanMarkdown`: строка `- Тип: ${kind}` после `- ID:` при наличии.
+3. `buildStackPlannerPrompt` и `buildStackCardPlanPrompt` в `stack.ts`: поле в
+   JSON-примере и правило «mechanical только если файлы, образец и проверка уже
+   известны; иначе exploratory».
+4. `src/__tests__/v2/stack-plan.test.ts`: legacy без kind, roundtrip, рендер,
+   неизвестный kind.
 
-**Откат:** удалить поле и вернуть промпты; другие карточки не зависят от
-внутренностей парсера, кроме чтения `defect`.
+**Зависимости:** нет. C4 использует `kind`.
 
-**Деградация:** legacy-вердикты без `defect` не ломают resume; новый ввод без
-`defect` отклоняется.
+**Как проверить?**
+- `node --import tsx --test src/__tests__/v2/stack-plan.test.ts`
+- Ожидаемо: старый JSON и `PLAN.md` дают идентичный рендер; `mechanical`
+  появляется в markdown и меняет bytes/hash; `kind: "fast"` отклоняется.
 
-## C2. Implementer BLOCKED parser
+**Откат:** убрать поле и строку рендера; остальные карточки не зависят от
+внутренностей, только от значения `kind`.
 
-**Зависимости:** нет (можно параллельно C1).
+## C2. Резолв агентов и стоимость локала
 
-**Файлы:**
-- `src/v2/block.ts` (новый): `ImplementerBlock`, `parseImplementerBlock(text)`.
-  Схема: `status:"blocked"`, `defect: impossible|plan|spec`, непустые `card`,
-  `evidence[≥1]`, `conflict`, `minimal_fix`. Поддерживается один json-fence
-  через `stripJsonFence`. Проза и JSON без `status:"blocked"` → `undefined`.
-  Похоже на блокер, но невалидно → throw.
-- `src/__tests__/v2/block.test.ts` (новый): валидный контракт, fenced JSON,
-  невалидные `defect`/пустой evidence/проза/обычный JSON implementer.
+**Зачем?** `implementer-local` — опциональный шестой агент, которого может не
+быть; его отсутствие не должно ломать проекты без mechanical-карточек. Локальная
+модель не должна валить `--max-cost`.
 
-**Проверка:** `node --import tsx --test src/__tests__/v2/block.test.ts`,
-`npm run typecheck`.
+**Что?**
+- `StackAgents = Record<StackRole, string> & { implementerLocal?: string }`.
+- `resolveStackAgents` подхватывает живой агент `implementer-local` (регистр не
+  важен) и не требует у него `role` из пяти stack-ролей.
+- Чекпоинт `agents` читает optional-поле; legacy-чекпоинт без него валиден.
+- `bonsai/bonsai` добавлен в `FREE_MODELS`, чтобы `--max-cost` видел нулевую
+  стоимость.
+- Preflight стека при наличии локала включает его модель.
 
-**Откат:** файл изолирован; удаление возвращает прежнее поведение.
+**Как?**
+1. `src/v2/roles.ts`: тип `StackAgents`, возвращаемый тип
+   `resolveStackAgents`; поиск `implementer-local` после пяти ролей, без
+   `assertStackRole`.
+2. `src/v2/stack.ts`: `StackCore.agents`, `RunStackOptions.agents` →
+   `StackAgents`; валидация чекпоинта разрешает optional строку; preflight
+   добавляет шаг `{ id: "implement-local", agent: implementerLocal }`, если агент
+   есть.
+3. `src/v2/pricing.ts`: `"bonsai/bonsai"` в `FREE_MODELS`.
+4. `src/__tests__/v2/roles.test.ts`, `pricing.test.ts`, `stack.test.ts`: резолв с
+   локалом и без, legacy-чекпоинт, free-модель.
 
-**Деградация:** обычный текстовый отчёт implementer не парсится и не блокирует.
+**Зависимости:** нет; C4 использует `StackAgents`.
 
-## C3. Checkpoint model: `cardPlanRework`, `verifiedPlanHash`, `replanning`
+**Как проверить?**
+- `node --import tsx --test src/__tests__/v2/roles.test.ts src/__tests__/v2/pricing.test.ts`
+- Ожидаемо: пять ролей без локала резолвятся; с локалом появляется
+  `implementerLocal`; отсутствие одной из пяти ролей по-прежнему ошибка.
 
-**Зависимости:** C1.
+**Откат:** вернуть `Record<StackRole, string>` и убрать free-модель; код C4
+зависит от типа, поэтому откат C2 требует отката C4.
 
-**Файлы:**
-- `src/v2/stack.ts`:
-  - `StackCardProgress.cardPlanRework`, `verifiedPlanHash?`;
-  - вариант `StackState` `phase: "replanning"` (`currentCard`,
-    `cardPlanRework`, `reworkFeedback?`);
-  - `assertCardProgress`: `cardPlanRework` 0|1, `verifiedPlanHash` — hash;
-  - `cardProgress()`/`updateCardProgress()` понимают `replanning`;
-  - `assertStackState` валидирует новую фазу и legacy-поля (`0` при отсутствии);
-  - `readSpec`, `readApprovedSpec`, `readCheckedPlan` включают `replanning` в
-    allowlist, иначе проверка документов в новой фазе упадёт;
-  - отдельный accessor `replanProgress()` для `currentCard`/`cardPlanRework`/
-    `reworkFeedback`; `cardProgress()` не требует `cardRework`/`gateAttempt` в
-    `replanning`;
-  - `assertSingleCardRevision(before, after, index)` — экспортируемая чистая
-    проверка: goal, длина, порядок id, deep-equal нетронутых карточек, изменение
-    целевой.
-- `src/__tests__/v2/stack.test.ts`: unit `assertSingleCardRevision` (валидная
-  правка, чужая карточка, порядок, без изменений) + resume legacy-чекпоинта без
-  `cardPlanRework`/`verifiedPlanHash` + загрузка `replanning`-checkpoint через
-  `assertStackState`.
+## C3. BLOCKED `needs-exploration` и промпты
 
-**Проверка:** targeted stack tests + `npm run typecheck`.
+**Зачем?** Локал не умеет диагностировать план, но должен уметь машинно
+остановиться, не притворяясь, что карточка выполнена.
 
-**Откат:** поля optional при чтении, поэтому старый код игнорирует их; фаза
-`replanning` без C4 недостижима.
+**Что?**
+- `ImplementerBlockDefect` получает `"needs-exploration"`.
+- Парсер принимает новое значение, сохраняя fail-closed на остальном.
+- Платный `implementer` получает правило: этот класс не возвращать; если вернул —
+  runner трактует как `plan`.
+- `implementer-local` получает отдельный промпт с JSON-примером
+  `needs-exploration`.
 
-**Деградация:** старый `run.json` продолжает читаться; новые поля не обязательны
-для legacy-фаз.
+**Как?**
+1. `src/v2/block.ts`: расширить union; остальная валидация без изменений.
+2. `src/v2/stack.ts`: в `buildStackImplementPrompt` добавить правило про
+   `needs-exploration` (только локал); в текст card-rework не добавлять.
+3. `src/__tests__/v2/block.test.ts`: валидный needs-exploration, невалидный
+   defect, отсутствующий evidence.
 
-## C4. Verifier routing + фаза `replanning`
+**Зависимости:** нет. C4 использует значение.
 
-**Зависимости:** C1, C3.
+**Как проверить?**
+- `node --import tsx --test src/__tests__/v2/block.test.ts`
+- Ожидаемо: `{"status":"blocked","defect":"needs-exploration",...}` парсится;
+  `defect:"fast"` и пустой evidence падают.
 
-**Файлы:**
-- `src/v2/stack.ts`:
-  - `buildStackCardPlanPrompt` и `buildStackCardReviewPrompt` (экспорт для тестов);
-  - ветка `verifying`: `defect` из §5.1; legacy-вердикт без `defect` сначала
-    нормализуется через `legacyVerdictDefect`; план → `replanning`,
-    spec/environment → `blocked`, `code` → прежний rework; `verifiedPlanHash`
-    пишется при сохранении вердикта; stale-проверка учитывает hash плана в
-    дополнение к `attempt`;
-  - ветка `replanning`: переиспользование успешного planner-шага, парсинг
-    `StackPlan` или `{"defect":"spec"}`, `assertSingleCardRevision`, targeted
-    reviewer, запись плана только после `pass`, обновление `state.plan`/hash,
-    переход в `implementing`; второй дефект → `blocked`;
-  - после plan-rework `requireChanges` для этой карточки выключается (дефект был
-    в карточке), gate и verifier остаются; при переходе на следующую карточку
-    `cardPlanRework`, `verifiedPlanHash` и `requireChanges` сбрасываются;
-  - `finish("blocked", …)` включает `defect` в текст.
-- `src/__tests__/v2/stack.test.ts`:
-  - verifier `changes_requested + plan` → planner 1, targeted reviewer 1,
-    implementer перезапущен, `cardRework` не потрачен, новый verify не берёт
-    старый вердикт;
-  - второй plan-дефект → blocked, planner не повторён;
-  - `spec`/`environment` → blocked без planner/implementer/close;
-  - plan-rework принят, но implementer не изменил diff → карточка не падает на
-    «step produced no changes»; verifier всё равно проверяет;
-  - planner меняет чужую карточку → `blocked`/`failed`, файлы плана прежние;
-  - crashed replanning resume переиспользует planner-шаг.
+**Откат:** убрать значение из union и промпта; C4-маппинг удаляется вместе с ним.
 
-**Проверка:** `node --import tsx --test src/__tests__/v2/stack.test.ts`,
-`npm run typecheck`.
+## C4. Маршрутизация, A4 и эскалация
 
-**Откат:** вернуть ветку `changes_requested` к единому `cardRework`; новая фаза
-останется недостижимой.
+**Зачем?** Runner должен сам выбрать исполнителя по метке, не платить дважды за
+одну карточку и не терять маршрут при resume.
 
-**Деградация:** при ошибке записи плана run падает, checkpoint остаётся
-`replanning`, resume повторяет review без повторной оплаты planner.
+**Что?**
+- `planSteps(plan, agents)` пишет agent каждой карточки.
+- `assertMechanicalAgents(plan, agents)` валит `planning`/`replanning` до review.
+- `agentFor` + `cardEscalated` + pending-маркер реализуют S3.
+- Verify fail на mechanical уходит платному implementer.
+- `needs-exploration` от платного → `plan` (replanning).
 
-## C5. Implementer BLOCKED routing
+**Как?**
+1. `src/v2/stack.ts`:
+   - `planSteps(plan, agents: StackAgents)`.
+   - `cardEscalated?: boolean` в `StackCardProgress`; `cardProgress()` даёт
+     `false` для legacy.
+   - `assertCardProgress` принимает boolean.
+   - `assertMechanicalAgents`; вызов после `parseStackPlan` в `planning` и после
+     `parseCardPlanResponse` в `replanning` (до reviewer).
+   - `agentFor(card, progress, agents)`; в `implementing` шаг строится с этим
+     агентом; `state.plan[currentCard].agent` синхронизируется.
+   - В `runChangeStep` ветка `blocked`: `needs-exploration` + локальный агент →
+     `result.status="failed"`, `result.error="escalation pending"`,
+     `cardEscalated=true`, запись в `state.plan`, persist, рекурсия
+     `implementing`. `needs-exploration` + платный агент → как `plan`.
+   - `verify changes_requested + code`: перед переходом в `implementing`
+     выставить `state.plan[currentCard].agent = agents.implementer`.
+   - Сброс `cardEscalated` при переходе на следующую карточку и в pass-ветке
+     `replanning`.
+2. `src/__tests__/v2/stack.test.ts`: фикстура с `implementer-local`, сценарии
+   A1–A4, resume эскалации, verify-rework, legacy-план.
 
-**Зависимости:** C2, C4.
+**Зависимости:** C1 (`kind`), C2 (`StackAgents`), C3 (`needs-exploration`).
 
-**Файлы:**
-- `src/v2/stack.ts`:
-  - `runChangeStep` после успешного ответа вызывает `parseImplementerBlock`;
-    валидный блокер → новый outcome `{ kind: "blocked", report }` до gate и
-    `requireChanges`; невалидный блокер → `failed`;
-  - `implementing`: `plan|impossible` → `replanning` (или blocked при
-    `cardPlanRework === 1`), `spec` → blocked;
-  - `closing`: блокер → blocked без plan-rework.
-- `src/__tests__/v2/stack.test.ts`: сценарий SPEC §8.4 (несуществующая
-  зависимость при non-goal), blocked при втором блокере, spec → blocked,
-  невалидный блокер → failed, частичный diff не закрывает карточку.
+**Как проверить?**
+- `node --import tsx --test src/__tests__/v2/stack.test.ts`
+- Ожидаемо:
+  - mechanical → вызов `implementer-local`, exploratory/без kind → `implementer`;
+  - BLOCKED needs-exploration → ровно один платный вызов, `cardRework=0`,
+    `cardPlanRework=0`, артефакт содержит обоих агентов;
+  - падение после эскалации → resume не вызывает локала повторно;
+  - BLOCKED needs-exploration от платного → `replanning`;
+  - verify fail на mechanical → rework платным;
+  - mechanical без локала → `failed` до reviewer, `PLAN.md` не перезаписан;
+  - legacy-чекпоинт без `cardEscalated`/`kind` → всё на платном, без падений.
 
-**Проверка:** targeted stack tests + `npm run typecheck`.
+**Откат:** вернуть `planSteps(plan, string)`, убрать `cardEscalated` и ветку
+эскалации; поля `kind`/`needs-exploration` можно оставить неиспользуемыми.
 
-**Откат:** убрать ветку `blocked` из `runChangeStep`; парсер остаётся
-неиспользуемым.
+## C5. Локальный агент, документация и полная верификация
 
-**Деградация:** implementer без машинного контракта работает как раньше —
-обычные diff/gate/rework.
+**Зачем?** Фича бесполезна, пока в проекте нет агента, которого можно вызвать;
+доки и инварианты должны объяснять новый маршрут.
 
-## C6. Промпты агентов, документация, полная верификация
+**Что?**
+- `.opencode/agents/implementer-local.md` в deus: `kind: mechanical`, запрет
+  править SPEC/PLAN, JSON `needs-exploration`, модель `bonsai/bonsai#xhigh`.
+- `role` не задаётся, чтобы default model profile не подменил frontmatter-модель
+  на платную.
+- `SYSTEM_INVARIANTS.md` — раздел C13.
+- `src/v2/README.md` — маршрут, эскалация, A4.
+- `ARCHITECTURE.md` — `kind` и локальный исполнитель в строке `stack.ts`.
+- `.context/next-steps-deus.md` и `Project-Systems/INDEX.md` — статус задачи.
 
-**Зависимости:** C1–C5.
+**Как?**
+1. Создать `.opencode/agents/implementer-local.md` по контракту из
+   `gemini-skills`, но с JSON-блоком вместо текстового.
+2. Обновить доки (кратко, без новых файлов).
+3. Прогнать typecheck, полный suite, `git diff --check`; записать evidence в
+   `.context/code-verification-report-implementer-split.md`.
 
-**Файлы:**
-- `.opencode/agents/verifier.md`: классификация `defect`, запрет ложного `pass`
-  при нарушении SPEC карточкой, граница «блокер vs мнение».
-- `.opencode/agents/implementer.md`: машинный BLOCKED вместо свободного
-  «остановись и опиши конфликт», запрет правки PLAN/SPEC, граница факта и мнения.
-- `src/v2/README.md`: stack lifecycle, новая фаза, контракты verdict/BLOCKED,
-  лимиты, resume, legacy.
-- `src/v2/pipeline.ts`: `run.md` показывает hash/счётчики и текущую карточку для
-  фазы `replanning`.
-- `SYSTEM_INVARIANTS.md`: инварианты defect routing, hash/checkpoint, fail-closed.
-- `.context/next-steps-deus.md`: статус задачи и следующие шаги.
-- `.context/code-verification-report.md`: evidence после прогонов.
+**Зависимости:** C1–C4.
 
-**Проверка:**
-- `npm run typecheck`
-- `npm test` (полный suite)
-- `git diff --check`
-- точечный stack-сценарий C5 на `opencode-go/deepseek-v4.1-flash#high` или
-  `opencode-go/hy4-flash-free#high` (только эти модели), если доступен live.
+**Как проверить?**
+- `npm run typecheck` — exit 0.
+- `npm test -- --test-reporter=dot` — все тесты, fail 0.
+- `git diff --check` — exit 0.
+- `opencode models | grep bonsai` подтверждает `bonsai/bonsai`; если локальный
+  сервер поднят, отдельный smoke, иначе зафиксировать ограничение.
 
-**Откат:** документация возвращается вместе с кодом C1–C5.
-
-**Деградация:** без live-модели задача остаётся `implemented`, но не
-`verified`; это фиксируется в отчёте, а не выдаётся за зелёный прогон.
+**Откат:** удалить файл агента и вернуть доки; код C1–C4 остаётся рабочим, но
+mechanical-карточки будут падать по A4 — это ожидаемо.
 
 ## Матрица проверок по фазам
 
-| После | Минимум |
-|---|---|
-| C1 | verdict tests, typecheck |
-| C2 | block tests, typecheck |
-| C3 | stack model tests, typecheck |
-| C4 | stack routing/replan tests, typecheck |
-| C5 | stack blocked scenario, typecheck |
-| C6 | full suite, diff check, docs delta |
+| После | Команда | Ожидание |
+|---|---|---|
+| C1 | `node --import tsx --test src/__tests__/v2/stack-plan.test.ts` | legacy-рендер идентичен, kind валидируется |
+| C2 | `node --import tsx --test src/__tests__/v2/roles.test.ts src/__tests__/v2/pricing.test.ts` | optional local, free-модель |
+| C3 | `node --import tsx --test src/__tests__/v2/block.test.ts` | новый класс, fail-closed |
+| C4 | `node --import tsx --test src/__tests__/v2/stack.test.ts` | A1–A4 + resume + rework |
+| C5 | `npm run typecheck && npm test -- --test-reporter=dot` | 0 ошибок, fail 0 |
 
 ## Риски плана
 
-- **Слишком широкая ветка C4.** Держим planner/reviewer в отдельных функциях и
-  не трогаем обычные `plan`/`plan-review` шаги.
-- **Двойной счётчик.** `cardPlanRework` сбрасывается только при переходе на
-  следующую карточку; в `replanning` всегда 1, второй дефект — blocked.
-- **Старый verify.** Без `verifiedPlanHash` возможен ложный pass после правки
-  плана; поле вводится в C3 до wiring C4.
-- **Потеря плана при crash.** Файлы пишутся только после targeted review pass;
-  до этого старый план валиден, а planner-шаг переиспользуется из checkpoint.
+1. **Двойной расход при resume эскалации.** Если pending-маркер не записать до
+   платного вызова, падение снова запустит локала или посчитает карточку
+   выполненной. Снимается тем же приёмом, что gate retry: `failed` +
+   `escalation pending` в чекпоинте.
+2. **Ломающий hash для активных прогонов.** Снимается optional `kind` и условной
+   строкой `Тип:`; тест `readCheckedPlan` на legacy-плане обязателен.
+3. **Локал пишет частичный diff.** Платный исполнитель стартует поверх него;
+   gate/verifier это ловят. Отдельный reset worktree не вводим — это дороже и
+   конфликтует с resume.
+4. **Модель локала недоступна.** Это runtime-ошибка сессии; A4 её не ловит.
+   Отдельный preflight модели не добавляем, чтобы не дублировать provider.
+5. **Planner ставит `mechanical` слишком оптимистично.** Первый verify fail
+   автоматически возвращает карточку платному; это ограничивает ущерб одним
+   локальным прогоном.
