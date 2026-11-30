@@ -302,3 +302,13 @@
 - **Rule:** Built-in `build/fix/audit` keep their agents and advisory review steps unless `pipelineAgents` says otherwise; structured verdicts stay a stack-only contract.
   **Why:** Switching review steps to strict verdicts without transition rules would break backward compatibility.
   **Check:** Absent field leaves `getPipeline` output unchanged; existing pipeline/stack/team suites stay green.
+
+## Orchestration C11 — verification gate
+
+- **Rule:** Orchestration is `verified` only when typecheck, the full test suite, service smoke and controlled stack/team/swarm runs have real exit codes, artifacts and session traces; an unavailable live service leaves the task blocked.
+  **Why:** Unit tests cannot prove CLI wiring, permission decisions, resume, merge or read-only guarantees against the real service.
+  **Check:** `.context/code-verification-report.md` C11 and `.context/c11-smoke/` contain the commands, outputs, run artifacts and 13 collected session traces.
+
+- **Rule:** Controlled live runs use only operator-approved models and temp git repositories; HungerG is excluded, and swarm/limit evidence must include an unchanged git fingerprint.
+  **Why:** Verification must not silently select a paid profile model or mutate the development repository.
+  **Check:** C11 stack/team/swarm logs name Hy4 Free or DeepSeek V4.1 Flash `high`; `swarm-handoff.json` and `swarm-limit.json` both record `git.changed=false`.

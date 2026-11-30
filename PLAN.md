@@ -631,6 +631,11 @@ compatibility и вводит verdict без transition contract; отклоне
 
 ### C11. Полная верификация и controlled smoke
 
+**Статус:** done, 2026-11-30. A13–A16 подтверждены: typecheck 0, 663/663 тестов,
+`v2:smoke` на Hy4 Free и DeepSeek V4.1 Flash `high`, controlled stack/team/swarm
+в temp git-репозиториях, artifacts и 13 session traces. Evidence:
+`.context/code-verification-report.md`, `.context/c11-smoke/`.
+
 **Зачем.** Нельзя объявлять orchestration готовой по unit-тестам одного модуля.
 
 **Что.** Сквозная проверка stack/team/swarm и evidence.
@@ -642,8 +647,9 @@ compatibility и вводит verdict без transition contract; отклоне
 4. `git diff --check`.
 5. В temp git repo выполнить controlled stack с approve/resume, team с
    assignee/model/policy и swarm с handoff/limit; для live прогонов использовать
-   явный `--model opencode-go/hungerg-free`, чтобы profile override не включал платную
-   модель; собрать artifacts/session trace.
+   явно одобренные модели `opencode-go/hy4-flash-free#high` и
+   `opencode-go/deepseek-v4.1-flash#high`; HungerG исключён пользователем.
+   Собрать artifacts/session trace.
 6. Записать `.context/code-verification-report.md` с командами, exit codes и
    ограничениями live smoke.
 

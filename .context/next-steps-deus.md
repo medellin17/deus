@@ -1,12 +1,13 @@
-# deus: что дальше (состояние на 2026-11-29)
+# deus: что дальше (состояние на 2026-11-30)
 
-> Точка входа для продолжения работы. Baseline commit: `320dd9c` (C0–C7 запушены);
-> Runtime P1/P1b — `6e71206`. Текущие тесты: 663, `typecheck` 0, `v2:smoke` ok,
-> live same-id probe OpenCode 2.4.2 — один durable admission.
+> Точка входа для продолжения работы. Baseline commit: `301285e` (C0–C10 запушены);
+> Runtime P1/P1b — `6e71206`. Текущие тесты: 663, `typecheck` 0, `v2:smoke` ok
+> на Hy4 Free и DeepSeek V4.1 Flash `high`, live same-id probe OpenCode 2.4.2 —
+> один durable admission.
 
 ## Где мы сейчас
 
-Закрыты кирпичи C0–C9, аудит и два runtime-усиления:
+Закрыты кирпичи C0–C11, аудит и два runtime-усиления:
 
 | Кирпич | Коммит |
 |---|---|
@@ -24,9 +25,10 @@
 | Orchestration C5 | done, `eddbd3c`; cards/gate/verify/close |
 | Orchestration C6 | done, `f7cab87`; CLI/artifacts/safe apply, live Hy4 + DeepSeek |
 | Orchestration C7 | done, `320dd9c`; schema v5 task model, agent/policy routing |
-| Orchestration C8 | done, не закоммичена; team resume, team.json, безопасный retry |
-| Orchestration C9 | done, не закоммичена; bounded read-only swarm, fingerprint, partial report |
-| Orchestration C10 | done, не закоммичена; opt-in pipelineAgents, live agent check, docs delta |
+| Orchestration C8 | done, `512ebe1`; team resume, team.json, безопасный retry |
+| Orchestration C9 | done, `512ebe1`; bounded read-only swarm, fingerprint, partial report |
+| Orchestration C10 | done, `301285e`; opt-in pipelineAgents, live agent check, docs delta |
+| Orchestration C11 | done, 2026-11-30; полная верификация и controlled stack/team/swarm smoke |
 
 Аудит: `.context/deep-audit-report.md` (4 направления, TOP-3 угрозы).
 Планы P1: `.context/plan-06…09-*.md`. Дорожная карта:
@@ -60,36 +62,27 @@
 - read-only v3 status, миграция/backfill и prune orphan batches;
 - claim-lost race не включает kill-switch.
 
-## Активная задача
+## Завершённая задача
 
 `SPEC.md + PLAN.md`: пятиролевый pipeline, model routing, teams и
 bounded swarm. SPEC активирован, PLAN готов после ручного review без `[Critical]`/`[Major]`;
-отчёт `.context/plan-review-report.md`. C0–C7 запушены; C5 — `eddbd3c`, C6 —
-`f7cab87`, C7 — `320dd9c`. C6 (stack CLI/artifacts/apply integration) завершён: CLI печатает точную
-resume-команду, сохраняет явный `--model`, отклоняет несовместимые stack-флаги и
-возвращает `2` при ожидающем merge. `run.md` содержит phase/hashes/current card/verdict,
-а `applyRun` сам отказывает не-`succeeded` checkpoint. Контролируемые stack-циклы
-Hy4 Free и DeepSeek V4.1 Flash `high` прошли approval → plan review → card → gate →
-verify → close → merge. HungerG исключён пользователем.
+отчёт `.context/plan-review-report.md`. C0–C10 запушены; C8+C9 — `512ebe1`,
+C10 — `301285e`. HungerG исключён пользователем.
 
-C7 (team task agent/model и policy) завершён: schema v5 `board_tasks.model`,
-`--board-model`, `assignee` → agent, приоритет `--model` → task model → agent model →
-run model, `--policy` в team-run и preflight эффективных моделей. 607 тестов,
-typecheck 0.
+C11 (полная верификация) завершён 2026-11-30: typecheck 0, 663/663 тестов,
+`v2:smoke` на Hy4 Free и DeepSeek V4.1 Flash `high`, `git diff --check` чистый.
+Controlled smoke в temp git-репозиториях подтвердил:
 
-C8 (team resume и безопасный retry) завершён: `--team-run --resume <runId>`
-переиспользует run id и `.deus/runs/<runId>/team.json`, чужие checkpoint'ы и pipeline
-`run.json` отвергаются, потерянные `running` задачи своего прогона уходят в `blocked`,
-`done` не повторяется, retry берёт diff прошлой ветки из git. 619 тестов, typecheck 0.
-C9 (bounded read-only swarm) завершён: `--swarm` с allowlist, `continue/handoff/final`,
-лимитами, loop detection, partial/final `swarm.json`/`swarm.md` и git fingerprint;
-board/worktree/git не трогаются. 648 тестов, typecheck 0; controlled smoke на Hy4 Free —
-1 узел, `final`, exit 0, дерево unchanged.
-C10 (совместимость пайплайнов) завершён: opt-in `deus.json.pipelineAgents`, валидация
-step id и live `agent.list`, mapping до model resolver; built-ins не переключены.
-663 теста, typecheck 0; живой build-прогон на Hy4 Free — `review` выполнил `reviewer`,
-live-отказ на `ghost` — до worktree и сессии. Следующий шаг — C11 (полная верификация
-и controlled stack/team/swarm smoke). `workspace/budget/reports_to` остаются follow-up.
+- stack: discover → SPEC approval → resume → plan review → card → gate → verify →
+  close → merge; успешный run `run-20261130T092551607Z`, apply `merged`;
+- team: `assignee=implementer`, task model `deepseek-v4.1-flash#high`, custom policy,
+  gate/merge и `done`; resume не переиграл готовую задачу;
+- swarm: `architect → reviewer` handoff и strict final, exit 0; отдельный
+  `maxIterations=1` без final дал ожидаемый exit 1 и partial report;
+- git fingerprint swarm неизменён; собрано 13 session traces.
+
+Evidence: `.context/code-verification-report.md` и `.context/c11-smoke/`.
+`workspace/budget/reports_to` остаются follow-up.
 
 ## Отложенные follow-up
 
@@ -102,6 +95,8 @@ live-отказ на `ghost` — до worktree и сессии. Следующи
 7. Разрезать `cli.ts` и `team.ts` до второго раннера.
 8. Логи с `runId`/`taskId`; `--board` печатает lease/blocked reason/ветки.
 9. `workspace.path`, `budget` и runtime-поведение `reports_to` агентов.
+10. Усилить stack planner prompt: явно перечислять runner-owned `SPEC.md`/`PLAN.md`/
+    `plan.json` как исключённые из diff и критериев чистоты git.
 
 ## Осознанно не чиним (при выбранной модели угроз)
 
