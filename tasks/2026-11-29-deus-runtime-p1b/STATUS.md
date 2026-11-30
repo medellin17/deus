@@ -34,7 +34,7 @@ commit: pending
 
 ## Следующий шаг
 
-`tasks/2026-11-29-deus-orchestration/SPEC.md` после решения по коммиту Runtime P1/P1b.
+`tasks/2026-11-30-deus-orchestration/SPEC.md` после решения по коммиту Runtime P1/P1b.
 Оптимизация followUp polling и автоматический backup перед миграциями остаются follow-up.
 
 ## Решение не делать в P1b

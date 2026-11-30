@@ -1,4 +1,5 @@
 export type VerdictName = "pass" | "changes_requested" | "blocked";
+export type VerdictDefect = "code" | "plan" | "spec" | "environment" | "none";
 export type FindingSeverity = "critical" | "major" | "minor" | "info";
 
 export interface VerdictFinding {
@@ -11,8 +12,25 @@ export interface VerdictFinding {
 
 export interface Verdict {
   verdict: VerdictName;
+  defect: VerdictDefect;
   findings: VerdictFinding[];
   evidence: string[];
+}
+
+const ALLOWED_DEFECTS: Record<VerdictName, ReadonlySet<VerdictDefect>> = {
+  pass: new Set(["none"]),
+  changes_requested: new Set(["code", "plan", "spec"]),
+  blocked: new Set(["code", "spec", "environment"]),
+};
+
+/**
+ * Old checkpoints stored verdicts before `defect` existed. Only reading those
+ * is lenient; every new agent response must name the class explicitly.
+ */
+export function legacyVerdictDefect(name: VerdictName): VerdictDefect {
+  if (name === "pass") return "none";
+  if (name === "changes_requested") return "code";
+  return "environment";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -83,6 +101,23 @@ export function parseVerdict(text: string): Verdict {
   if (name !== "pass" && name !== "changes_requested" && name !== "blocked") {
     throw new Error('verdict.verdict must be "pass", "changes_requested" or "blocked"');
   }
+  const defect = raw.defect;
+  if (
+    defect !== "code" &&
+    defect !== "plan" &&
+    defect !== "spec" &&
+    defect !== "environment" &&
+    defect !== "none"
+  ) {
+    throw new Error(
+      'verdict.defect must be "code", "plan", "spec", "environment" or "none"',
+    );
+  }
+  if (!ALLOWED_DEFECTS[name].has(defect)) {
+    throw new Error(
+      `verdict ${name} cannot carry defect "${defect}"; allowed: ${[...ALLOWED_DEFECTS[name]].join(", ")}`,
+    );
+  }
   if (!Array.isArray(raw.findings)) throw new Error("verdict.findings must be an array");
   if (!Array.isArray(raw.evidence)) throw new Error("verdict.evidence must be an array");
 
@@ -99,11 +134,18 @@ export function parseVerdict(text: string): Verdict {
     throw new Error("blocked requires a finding or evidence");
   }
 
-  return { verdict: name, findings, evidence };
+  return { verdict: name, defect, findings, evidence };
+}
+
+/** New responses must name `defect`; this only upgrades an old checkpoint. */
+export function normalizeLegacyVerdict(verdict: Verdict): Verdict {
+  if (verdict.defect !== undefined) return verdict;
+  return { ...verdict, defect: legacyVerdictDefect(verdict.verdict) };
 }
 
 export function formatVerdict(verdict: Verdict): string {
-  const lines = [`Verdict: ${verdict.verdict}`];
+  const defect = verdict.defect ?? legacyVerdictDefect(verdict.verdict);
+  const lines = [`Verdict: ${verdict.verdict}`, `Defect: ${defect}`];
   if (verdict.findings.length > 0) {
     lines.push("", "Findings:");
     for (const finding of verdict.findings) {

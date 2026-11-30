@@ -1,0 +1,3 @@
+team: baseline: passed
+team: merged=0 review=0 blocked=0 errors=0 skipped=0 waiting=0 rounds=0 cost=~$0.0000 lead=~$0.0000 run=run-20261130T093228065Z
+artifacts: /tmp/opencode/deus-c11/team-repo/.deus/runs/run-20261130T093228065Z

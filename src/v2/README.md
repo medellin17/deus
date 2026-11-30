@@ -151,7 +151,8 @@ checkpoint выполняется без него. Если исходный run
    пересчитывает SHA-256 текущего файла, сохраняет approval timestamp/hash и сразу
    продолжает `planning`. Изменённый после approval SPEC блокирует следующий resume.
 6. `planner` возвращает `StackPlan` из 1–8 карточек. Runner атомарно пишет `PLAN.md`
-   и `plan.json`, сохраняет plan hash и передаёт план `reviewer`.
+   и `plan.json`, сохраняет plan hash и передаёт план `reviewer`. Prompt явно исключает
+   runner-owned `SPEC.md`, `PLAN.md`, `plan.json` из diff карточек и критериев чистоты git.
 7. `pass` переводит checkpoint в `implementing`. `changes_requested` возвращает
    findings planner один раз; второй `changes_requested` или `blocked` останавливает
    run. Невалидный plan/verdict — `failed`, а не implicit pass.
@@ -159,16 +160,31 @@ checkpoint выполняется без него. Если исходный run
    `implement-<card-id>` шаг с утверждёнными SPEC/PLAN и контекстом карточки.
 9. Перед каждой paid-попыткой сохраняется fingerprint worktree. Runner-owned
    `SPEC.md`, `PLAN.md`, `plan.json` и `.deus/**` не считаются изменением карточки;
-   пустой diff в git-worktree даёт `step produced no changes`.
+   пустой diff в git-worktree даёт `step produced no changes`. После plan-rework
+   это требование для пересмотренной карточки снимается: дефект был в карточке,
+   а gate и verifier остаются.
 10. После implement запускается существующий gate с baseline. Gate retry имеет
     отдельный лимит попыток и не расходует verifier rework. Verifier получает
     SPEC, PLAN, diff с содержимым новых файлов, gate evidence и строгий verdict
-    contract. `changes_requested` возвращает карточку implementer один раз;
-    повторный verdict или `blocked` останавливает run.
-11. После последней карточки implementer выполняет close: документация и
+    contract с полем `defect`.
+11. `defect` разветвляет verifier-вердикт:
+    - `code` — `changes_requested` возвращает карточку implementer один раз;
+    - `plan` — фаза `replanning`: planner пересматривает ровно одну карточку,
+      targeted reviewer проверяет только её, затем implementer получает новую
+      карточку. Это отдельный `cardPlanRework` 0→1, `cardRework` не тратится;
+    - `spec`/`environment` — run останавливается `blocked` без planner и кода;
+    - `blocked` останавливает run; повторный plan-дефект по карточке — `blocked`.
+12. Implementer может вернуть машинный `BLOCKED` с `defect: impossible|plan|spec`.
+    `impossible`/`plan` уходят в `replanning`, `spec` — в `blocked`; частичный diff
+    не считается выполнением карточки.
+13. `PLAN.md`/`plan.json` пишет только runner и только после targeted review pass:
+    до этого старый принятый план и его hash остаются валидными для resume.
+    Planner обязан сохранить goal, порядок, id и все нетронутые карточки; иначе
+    run закрывается `blocked`, а не принимает переписанный план.
+14. После последней карточки implementer выполняет close: документация и
     инварианты без обязательного diff. Runner сам пишет `close-report.md`, ещё раз
     проверяет hashes и gate, и только затем возвращает `succeeded` в CLI.
-12. Apply вызывается существующим CLI только после `succeeded` и повторной проверки
+15. Apply вызывается существующим CLI только после `succeeded` и повторной проверки
     SPEC/PLAN hashes. `waiting`, `blocked`, `failed` и `interrupted` не коммитят,
     не мержат и не принимают изменения.
 

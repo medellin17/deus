@@ -360,6 +360,7 @@ export function writeRunSummary(runDir: string, state: RunState): void {
     (state.stack.phase === "plan_review" ||
       state.stack.phase === "implementing" ||
       state.stack.phase === "verifying" ||
+      state.stack.phase === "replanning" ||
       state.stack.phase === "closing")
       ? `- PLAN hash: \`${state.stack.plan.hash}\``
       : undefined,
@@ -368,18 +369,21 @@ export function writeRunSummary(runDir: string, state: RunState): void {
       state.stack.phase === "plan_review" ||
       state.stack.phase === "implementing" ||
       state.stack.phase === "verifying" ||
+      state.stack.phase === "replanning" ||
       state.stack.phase === "closing")
       ? `- Plan rework: ${state.stack.planRework}/1`
       : undefined,
     state.stack &&
     (state.stack.phase === "implementing" ||
       state.stack.phase === "verifying" ||
+      state.stack.phase === "replanning" ||
       state.stack.phase === "closing")
       ? `- PLAN accepted: ${state.stack.acceptedAt}`
       : undefined,
     state.stack &&
     (state.stack.phase === "implementing" ||
       state.stack.phase === "verifying" ||
+      state.stack.phase === "replanning" ||
       state.stack.phase === "closing") &&
     state.stack.currentCard !== undefined
       ? `- Current card: ${state.stack.currentCard + 1}/${state.plan?.length ?? "?"}`
@@ -390,6 +394,14 @@ export function writeRunSummary(runDir: string, state: RunState): void {
       state.stack.phase === "closing") &&
     state.stack.cardRework !== undefined
       ? `- Card rework: ${state.stack.cardRework}/1`
+      : undefined,
+    state.stack &&
+    (state.stack.phase === "implementing" ||
+      state.stack.phase === "verifying" ||
+      state.stack.phase === "replanning" ||
+      state.stack.phase === "closing") &&
+    state.stack.cardPlanRework !== undefined
+      ? `- Card plan rework: ${state.stack.cardPlanRework}/1`
       : undefined,
     state.stack?.phase === "closing" && state.stack.closedAt
       ? `- Closed at: ${state.stack.closedAt}`

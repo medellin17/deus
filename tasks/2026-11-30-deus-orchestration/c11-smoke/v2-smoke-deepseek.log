@@ -1,0 +1,5 @@
+
+> agentic-orchestrator-v2@2.0.0 v2:smoke
+> node --import tsx src/v2/cli.ts --smoke --model opencode-go/deepseek-v4.1-flash#high
+
+smoke: ok

@@ -1,0 +1,4 @@
+swarm: entry architect; allowlist architect; models architect=opencode-go/hy4-flash-free#high
+swarm: node 1: architect continue cost=~$0.0000
+swarm: status=failed iterations=1 handoffs=0 cost=~$0.0000 reason=no final report after 1 iteration(s)
+artifacts: /tmp/opencode/deus-c11/swarm-repo/.deus/runs/run-20261130T093518861Z

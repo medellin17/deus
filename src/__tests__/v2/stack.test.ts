@@ -8,10 +8,13 @@ import { after, describe, it } from "node:test";
 
 import { loadRunState, runDirFor } from "../../v2/pipeline.ts";
 import type { StackRole } from "../../v2/roles.ts";
-import type { StackPlanCard } from "../../v2/stack-plan.ts";
+import type { StackPlan, StackPlanCard } from "../../v2/stack-plan.ts";
 import {
+  assertSingleCardRevision,
   assertStackDocumentsUnchanged,
   buildArchitectPrompt,
+  buildStackCardPlanPrompt,
+  buildStackCardReviewPrompt,
   buildStackClosePrompt,
   buildStackImplementPrompt,
   buildStackPlannerPrompt,
@@ -111,6 +114,23 @@ function stackPlan(goal = "Build the example", cards: StackPlanCard[] = [planCar
   return JSON.stringify({ goal, cards });
 }
 
+function revisedPlan(what = "Implement the card using only the standard library"): string {
+  return stackPlan("Build the example", [
+    { ...planCard("implement"), what, how: ["Use the standard library", "Add a focused check"] },
+  ]);
+}
+
+function blockedReport(card = "implement", defect: "impossible" | "plan" | "spec" = "plan"): string {
+  return JSON.stringify({
+    status: "blocked",
+    defect,
+    card,
+    evidence: ["package.json:1 — the required package is absent and the SPEC forbids new dependencies"],
+    conflict: "The card requires an external package that the SPEC non-goals forbid",
+    minimal_fix: "Revise the card to use the standard library",
+  });
+}
+
 function stopImplementation(input: ExecutorInput): StepExecution {
   return {
     ...ok(input, ""),
@@ -122,9 +142,15 @@ function stopImplementation(input: ExecutorInput): StepExecution {
 function review(
   verdict: "pass" | "changes_requested" | "blocked",
   problem = "The plan misses an acceptance check",
+  defect: "code" | "plan" | "spec" | "environment" | "none" = verdict === "pass"
+    ? "none"
+    : verdict === "blocked"
+      ? "spec"
+      : "plan",
 ): string {
   return JSON.stringify({
     verdict,
+    defect,
     findings:
       verdict === "pass"
         ? []
@@ -144,9 +170,15 @@ function review(
 function verifyVerdict(
   verdict: "pass" | "changes_requested" | "blocked",
   problem = "The implementation misses an acceptance check",
+  defect: "code" | "plan" | "spec" | "environment" | "none" = verdict === "pass"
+    ? "none"
+    : verdict === "blocked"
+      ? "environment"
+      : "code",
 ): string {
   return JSON.stringify({
     verdict,
+    defect,
     findings:
       verdict === "pass"
         ? []
@@ -716,6 +748,9 @@ void describe("runStack planner and plan review", () => {
     assert.match(planner, /cards/);
     assert.match(planner, /dependsOn/);
     assert.match(planner, /changes_requested/);
+    assert.match(planner, /SPEC\.md, PLAN\.md и plan\.json — runner-owned артефакты/);
+    assert.match(planner, /Не включай их в diff карточек/);
+    assert.match(planner, /не требуй их отсутствия, неизменности или чистого git status/);
 
     const reviewer = buildStackReviewerPrompt("# SPEC", "# PLAN", "a".repeat(64));
     assert.match(reviewer, /# SPEC/);
@@ -1059,6 +1094,8 @@ void describe("runStack cards, gate, verify and close", () => {
     if (legacy.stack?.phase !== "implementing") assert.fail("expected implementing checkpoint");
     delete legacy.stack.currentCard;
     delete legacy.stack.cardRework;
+    delete legacy.stack.cardPlanRework;
+    delete legacy.stack.verifiedPlanHash;
     delete legacy.stack.gateAttempt;
     delete legacy.stack.preCardFingerprint;
     delete legacy.stack.reworkFeedback;
@@ -1208,8 +1245,326 @@ void describe("runStack cards, gate, verify and close", () => {
     assert.match(verifier, /Status: passed/);
     assert.match(verifier, /changes_requested/);
 
+    const reworkPlan = buildStackCardPlanPrompt("Task", "# SPEC", "# PLAN", card, 0, "Verdict: changes_requested\nDefect: plan");
+    assert.match(reworkPlan, /Измени ровно одну карточку/);
+    assert.match(reworkPlan, /"defect":"spec"/);
+    assert.match(reworkPlan, /Defect: plan/);
+
+    const reworkReview = buildStackCardReviewPrompt("# SPEC", "# PLAN", card, 0, "Defect: plan");
+    assert.match(reworkReview, /проверяешь только пересмотренную карточку/);
+    assert.match(reworkReview, /defect=plan/);
+
     const close = buildStackClosePrompt("Task", "# SPEC", "# PLAN", "Verdict: pass", "### git diff");
     assert.match(close, /Evidence принятых карточек/);
     assert.match(close, /close не требует обязательного diff/);
+  });
+});
+
+void describe("assertSingleCardRevision", () => {
+  function plan(cards: StackPlanCard[] = [planCard("one"), planCard("two")], goal = "Goal"): StackPlan {
+    return JSON.parse(stackPlan(goal, cards)) as StackPlan;
+  }
+
+  void it("accepts exactly one changed card", () => {
+    const before = plan();
+    const after = plan([planCard("one"), { ...planCard("two"), what: "A revised card" }]);
+    assert.doesNotThrow(() => assertSingleCardRevision(before, after, 1));
+  });
+
+  void it("rejects goal, order, count and unrelated changes", () => {
+    const before = plan();
+    assert.throws(
+      () => assertSingleCardRevision(before, plan([planCard("one"), planCard("two")], "Other"), 1),
+      /plan goal/,
+    );
+    assert.throws(
+      () => assertSingleCardRevision(before, plan([planCard("two"), planCard("one")]), 1),
+      /card 1 id/,
+    );
+    assert.throws(
+      () => assertSingleCardRevision(before, plan([planCard("one")]), 0),
+      /number of cards/,
+    );
+    assert.throws(
+      () =>
+        assertSingleCardRevision(
+          before,
+          plan([{ ...planCard("one"), what: "unrelated" }, { ...planCard("two"), what: "target" }]),
+          1,
+        ),
+      /unrelated card "one"/,
+    );
+    assert.throws(() => assertSingleCardRevision(before, plan(), 1), /unchanged/);
+  });
+});
+
+void describe("runStack defect routing", () => {
+  async function discover(dir: string): Promise<RunStackOptions> {
+    const options = baseOptions(new FakeExecutor((input) => ok(input, draft())), {
+      projectDir: dir,
+      workDir: dir,
+    });
+    await runStack(options);
+    return options;
+  }
+
+  void it("routes a plan defect to one planner revision and re-verifies the card", async () => {
+    const dir = gitRepo();
+    const options = await discover(dir);
+    let implementCalls = 0;
+    let verifyCalls = 0;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, stackPlan());
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-implement") {
+        implementCalls++;
+        if (implementCalls === 1) fs.writeFileSync(path.join(dir, "implementation.txt"), "old card\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id === "verify-implement") {
+        verifyCalls++;
+        return ok(
+          input,
+          verifyVerdict(
+            verifyCalls === 1 ? "changes_requested" : "pass",
+            "The card requires work outside the SPEC",
+            verifyCalls === 1 ? "plan" : "none",
+          ),
+        );
+      }
+      if (input.step.id === "card-plan-implement") return ok(input, revisedPlan());
+      if (input.step.id === "card-plan-review-implement") return ok(input, review("pass"));
+      return ok(input, "Closed");
+    });
+
+    const result = await runStack({
+      ...options,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    assert.equal(executor.calls.filter((id) => id === "card-plan-implement").length, 1);
+    assert.equal(executor.calls.filter((id) => id === "card-plan-review-implement").length, 1);
+    assert.equal(implementCalls, 2);
+    assert.equal(verifyCalls, 2);
+    assert.equal(executor.calls.includes("close"), true);
+    const plannerInput = executor.inputs.find((input) => input.step.id === "card-plan-implement");
+    assert.match(plannerInput?.prompt ?? "", /Измени ровно одну карточку/);
+    assert.match(plannerInput?.prompt ?? "", /defect: plan/i);
+    assert.equal(result.state.stack?.phase, "closing");
+  });
+
+  void it("blocks a second plan defect on the same card without a second planner", async () => {
+    const dir = gitRepo();
+    const options = await discover(dir);
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, stackPlan());
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-implement") {
+        fs.writeFileSync(path.join(dir, "implementation.txt"), "implementation\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id === "verify-implement") {
+        return ok(input, verifyVerdict("changes_requested", "Still a bad card", "plan"));
+      }
+      if (input.step.id === "card-plan-implement") return ok(input, revisedPlan());
+      if (input.step.id === "card-plan-review-implement") return ok(input, review("pass"));
+      return ok(input, "Closed");
+    });
+
+    const result = await runStack({
+      ...options,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+
+    assert.equal(result.state.status, "blocked");
+    assert.match(result.state.error ?? "", /card plan rework limit reached/);
+    assert.equal(executor.calls.filter((id) => id === "card-plan-implement").length, 1);
+    assert.equal(executor.calls.includes("close"), false);
+  });
+
+  void it("blocks verifier spec and environment defects without planner or implementer", async () => {
+    for (const defect of ["spec", "environment"] as const) {
+      const dir = gitRepo();
+      const options = await discover(dir);
+      let implementCalls = 0;
+      const executor = new FakeExecutor((input) => {
+        if (input.step.id === "plan") return ok(input, stackPlan());
+        if (input.step.id === "plan-review") return ok(input, review("pass"));
+        if (input.step.id === "implement-implement") {
+          implementCalls++;
+          fs.writeFileSync(path.join(dir, "implementation.txt"), "implementation\n", "utf-8");
+          return ok(input, "implemented");
+        }
+        if (input.step.id === "verify-implement") {
+          return ok(
+            input,
+            defect === "spec"
+              ? verifyVerdict("changes_requested", "A spec conflict", "spec")
+              : verifyVerdict("blocked", "Gate evidence is missing", "environment"),
+          );
+        }
+        return ok(input, "must not run");
+      });
+
+      const result = await runStack({
+        ...options,
+        executor,
+        resume: loadRunState(dir, options.runId),
+        approveSpec: true,
+      });
+
+      assert.equal(result.state.status, "blocked");
+      assert.match(
+        result.state.error ?? "",
+        defect === "spec" ? /card verify defect: spec/ : /Defect: environment/,
+      );
+      assert.equal(implementCalls, 1);
+      assert.equal(executor.calls.some((id) => id.startsWith("card-plan")), false);
+      assert.equal(executor.calls.includes("close"), false);
+    }
+  });
+
+  void it("rejects a planner that changes the goal and keeps the accepted plan", async () => {
+    const dir = gitRepo();
+    const options = await discover(dir);
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, stackPlan());
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-implement") {
+        fs.writeFileSync(path.join(dir, "implementation.txt"), "implementation\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id === "verify-implement") {
+        return ok(input, verifyVerdict("changes_requested", "Bad card", "plan"));
+      }
+      if (input.step.id === "card-plan-implement") {
+        const card = { ...planCard("implement"), what: "Revised" };
+        return ok(input, stackPlan("A different goal", [card]));
+      }
+      return ok(input, "must not run");
+    });
+
+    const result = await runStack({
+      ...options,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+
+    assert.equal(result.state.status, "blocked");
+    assert.match(result.state.error ?? "", /changed the plan goal/);
+    assert.equal(executor.calls.includes("card-plan-review-implement"), false);
+    assert.doesNotThrow(() => assertStackDocumentsUnchanged(result.state));
+  });
+
+  void it("routes an implementer BLOCKED report through the planner", async () => {
+    const dir = gitRepo();
+    const options = await discover(dir);
+    let implementCalls = 0;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, stackPlan());
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-implement") {
+        implementCalls++;
+        if (implementCalls === 1) return ok(input, blockedReport());
+        fs.writeFileSync(path.join(dir, "implementation.txt"), "standard library\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id === "card-plan-implement") return ok(input, revisedPlan());
+      if (input.step.id === "card-plan-review-implement") return ok(input, review("pass"));
+      if (input.step.id === "verify-implement") return ok(input, verifyVerdict("pass"));
+      return ok(input, "Closed");
+    });
+
+    const result = await runStack({
+      ...options,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    assert.equal(implementCalls, 2);
+    assert.equal(executor.calls.filter((id) => id === "card-plan-implement").length, 1);
+    const plannerInput = executor.inputs.find((input) => input.step.id === "card-plan-implement");
+    assert.match(plannerInput?.prompt ?? "", /defect: plan/);
+  });
+
+  void it("resumes replanning without paying the planner twice", async () => {
+    const dir = gitRepo();
+    const options = await discover(dir);
+    const first = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, stackPlan());
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-implement") {
+        fs.writeFileSync(path.join(dir, "implementation.txt"), "implementation\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id === "verify-implement") {
+        return ok(input, verifyVerdict("changes_requested", "Bad card", "plan"));
+      }
+      if (input.step.id === "card-plan-implement") return ok(input, revisedPlan());
+      if (input.step.id === "card-plan-review-implement") {
+        return { ...ok(input, ""), status: "failed", error: "reviewer provider failed" };
+      }
+      return ok(input, "must not run");
+    });
+    const failed = await runStack({
+      ...options,
+      executor: first,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+    assert.equal(failed.state.status, "failed");
+    assert.equal(failed.state.stack?.phase, "replanning");
+    assert.equal(first.calls.filter((id) => id === "card-plan-implement").length, 1);
+
+    const second = new FakeExecutor((input) => {
+      if (input.step.id === "card-plan-review-implement") return ok(input, review("pass"));
+      if (input.step.id === "implement-implement") return ok(input, "implemented");
+      if (input.step.id === "verify-implement") return ok(input, verifyVerdict("pass"));
+      return ok(input, "Closed");
+    });
+    const resumed = await runStack({
+      ...options,
+      executor: second,
+      resume: loadRunState(dir, options.runId),
+    });
+
+    assert.equal(resumed.state.status, "succeeded", resumed.state.error ?? "unexpected status");
+    assert.deepEqual(second.calls, [
+      "card-plan-review-implement",
+      "implement-implement",
+      "verify-implement",
+      "close",
+    ]);
+  });
+
+  void it("blocks an implementer SPEC report without planner", async () => {
+    const dir = gitRepo();
+    const options = await discover(dir);
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, stackPlan());
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-implement") return ok(input, blockedReport("implement", "spec"));
+      return ok(input, "must not run");
+    });
+
+    const result = await runStack({
+      ...options,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+
+    assert.equal(result.state.status, "blocked");
+    assert.match(result.state.error ?? "", /Implementer blocked card implement/);
+    assert.equal(executor.calls.some((id) => id.startsWith("card-plan")), false);
+    assert.equal(executor.calls.includes("verify-implement"), false);
   });
 });

@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { applyBaseline, runGate } from "./gate.ts";
 import { isCostKnown, isStepCostKnown, preflightCostCap } from "./pricing.ts";
@@ -34,7 +35,8 @@ import type {
   RunState,
   StepExecution,
 } from "./types.ts";
-import { formatVerdict, parseVerdict, type Verdict } from "./verdict.ts";
+import { formatVerdict, normalizeLegacyVerdict, parseVerdict, type Verdict } from "./verdict.ts";
+import { formatImplementerBlock, parseImplementerBlock, type ImplementerBlock } from "./block.ts";
 
 export const STACK_SPEC_PATH = "SPEC.md";
 const MAX_SPEC_CHARS = 200_000;
@@ -77,6 +79,10 @@ interface StackCardProgress {
   currentCard: number;
   /** Verifier reworks already used for this card. */
   cardRework: number;
+  /** Planner corrections already used for this card. */
+  cardPlanRework: number;
+  /** Plan hash the latest verifier verdict was produced against. */
+  verifiedPlanHash?: string;
   /** Snapshot before the latest implement/close attempt; absent outside git. */
   preCardFingerprint?: string;
   /** Actionable verifier findings for the next implement attempt. */
@@ -113,6 +119,12 @@ export type StackState =
     })
   | (AcceptedStackCore & { phase: "implementing" } & Partial<StackCardProgress>)
   | (AcceptedStackCore & { phase: "verifying" } & StackCardProgress)
+  | (AcceptedStackCore & {
+      phase: "replanning";
+      currentCard: number;
+      cardPlanRework: number;
+      reworkFeedback?: string;
+    })
   | (AcceptedStackCore & { phase: "closing" } & StackCardProgress & { closedAt?: string });
 
 export type StackPhase = StackState["phase"];
@@ -239,6 +251,10 @@ function assertCardProgress(value: Record<string, unknown>): void {
     throw new Error("stack checkpoint currentCard must be an integer between 0 and 7");
   }
   assertRework(value.cardRework, "cardRework");
+  if (value.cardPlanRework !== undefined) assertRework(value.cardPlanRework, "cardPlanRework");
+  if (value.verifiedPlanHash !== undefined && !isHash(value.verifiedPlanHash)) {
+    throw new Error("stack checkpoint verifiedPlanHash is invalid");
+  }
   if (!Number.isInteger(value.gateAttempt) || (value.gateAttempt as number) < 0) {
     throw new Error("stack checkpoint gateAttempt must be a non-negative integer");
   }
@@ -247,6 +263,18 @@ function assertCardProgress(value: Record<string, unknown>): void {
   }
   if (value.reworkFeedback !== undefined) requiredString(value.reworkFeedback, "stack checkpoint reworkFeedback");
   if (value.gateFeedback !== undefined) requiredString(value.gateFeedback, "stack checkpoint gateFeedback");
+}
+
+function assertReplanProgress(value: Record<string, unknown>): void {
+  if (!Number.isInteger(value.currentCard) || (value.currentCard as number) < 0 || (value.currentCard as number) > 7) {
+    throw new Error("stack checkpoint currentCard must be an integer between 0 and 7");
+  }
+  if (value.cardPlanRework !== 1) {
+    throw new Error("stack checkpoint cardPlanRework must be 1 while replanning");
+  }
+  if (value.reworkFeedback !== undefined) {
+    requiredString(value.reworkFeedback, "stack checkpoint reworkFeedback");
+  }
 }
 
 function assertStackState(value: unknown): asserts value is StackState {
@@ -269,6 +297,7 @@ function assertStackState(value: unknown): asserts value is StackState {
     value.phase !== "plan_review" &&
     value.phase !== "implementing" &&
     value.phase !== "verifying" &&
+    value.phase !== "replanning" &&
     value.phase !== "closing"
   ) {
     throw new Error(`stack checkpoint has unknown phase "${String(value.phase)}"`);
@@ -285,10 +314,16 @@ function assertStackState(value: unknown): asserts value is StackState {
   assertPlanRef(value.plan);
   if (value.phase === "plan_review") return;
   requiredString(value.acceptedAt, "stack checkpoint acceptedAt");
+  if (value.phase === "replanning") {
+    assertReplanProgress(value);
+    return;
+  }
   if (value.phase === "implementing") {
     const hasProgress =
       value.currentCard !== undefined ||
       value.cardRework !== undefined ||
+      value.cardPlanRework !== undefined ||
+      value.verifiedPlanHash !== undefined ||
       value.gateAttempt !== undefined ||
       value.preCardFingerprint !== undefined ||
       value.reworkFeedback !== undefined ||
@@ -389,6 +424,7 @@ ${specMarkdown}
 - Каждая карточка должна быть отдельно проверяемой и иметь откат.
 - dependsOn может ссылаться только на более раннюю карточку.
 - checks — конкретные команды или проверяемые сценарии. Не выдумывай агентов и права.
+- SPEC.md, PLAN.md и plan.json — runner-owned артефакты. Не включай их в diff карточек и не требуй их отсутствия, неизменности или чистого git status: они появляются до реализации и не являются изменениями карточки.
 - Не добавляй работу вне SPEC.${rework}
 
 ## Формат ответа
@@ -422,9 +458,9 @@ ${planMarkdown}
 - Не включай стилистические придирки. Найди реальные дыры.
 - Верни ТОЛЬКО один JSON-объект по контракту ниже.
 
-{"verdict":"pass|changes_requested|blocked","findings":[{"severity":"critical|major|minor|info","file":"PLAN.md","line":1,"problem":"...","required_change":"..."}],"evidence":["..."]}
+{"verdict":"pass|changes_requested|blocked","defect":"code|plan|spec|environment|none","findings":[{"severity":"critical|major|minor|info","file":"PLAN.md","line":1,"problem":"...","required_change":"..."}],"evidence":["..."]}
 
-pass требует пустой findings. changes_requested требует хотя бы один actionable finding. blocked требует finding или evidence.`;
+pass требует пустой findings и defect=none. changes_requested требует хотя бы один actionable finding и defect=code|plan|spec. blocked требует finding или evidence и defect=code|spec|environment. Для ревью плана изменения карточек — defect=plan; противоречие самого SPEC — defect=spec; отсутствие evidence от окружения — defect=environment.`;
 }
 
 export function buildStackImplementPrompt(
@@ -504,9 +540,95 @@ ${formatGateEvidence(gate)}
 - Не принимай сообщение implementer как доказательство: опирайся на diff и gate evidence.
 - Верни ТОЛЬКО один JSON-объект по контракту ниже.
 
-{"verdict":"pass|changes_requested|blocked","findings":[{"severity":"critical|major|minor|info","file":"path/to/file","line":1,"problem":"...","required_change":"..."}],"evidence":["..."]}
+{"verdict":"pass|changes_requested|blocked","defect":"code|plan|spec|environment|none","findings":[{"severity":"critical|major|minor|info","file":"path/to/file","line":1,"problem":"...","required_change":"..."}],"evidence":["..."]}
 
-pass требует пустой findings. changes_requested требует хотя бы один actionable finding. blocked требует finding или evidence.`;
+pass требует пустой findings и defect=none. changes_requested требует хотя бы один actionable finding и defect=code|plan|spec. blocked требует finding или evidence и defect=code|spec|environment.
+Классифицируй дефект:
+- code — реализация не соответствует карточке или SPEC;
+- plan — реализация соответствует карточке, но карточка нарушает acceptance или non-goals SPEC;
+- spec — противоречие в самом SPEC (критерий невозможен или конфликтует с non-goals);
+- environment — gate/провайдер/зависимость не дали evidence.
+Запрещено возвращать pass, если карточка нарушает acceptance или non-goals SPEC: это changes_requested с defect=plan.`;
+}
+
+export function buildStackCardPlanPrompt(
+  task: string,
+  specMarkdown: string,
+  planMarkdown: string,
+  card: StackPlanCard,
+  cardIndex: number,
+  feedback: string,
+): string {
+  return `Ты пересматриваешь одну карточку уже утверждённого PLAN stack pipeline. Не выполняй работу и не меняй файлы.
+
+## Исходная задача
+
+${task}
+
+## Утверждённый SPEC
+
+${specMarkdown}
+
+## Текущий утверждённый PLAN
+
+${planMarkdown}
+
+## Карточка ${cardIndex + 1}
+
+${JSON.stringify(card, null, 2)}
+
+## Причина пересмотра
+
+${feedback || "Карточка признана дефектной."}
+
+## Правила
+
+- Верни ТОЛЬКО один JSON-объект целого StackPlan: {\"goal\":\"...\",\"cards\":[...]}.
+- Сохрани goal, количество карточек, порядок и id. Измени ровно одну карточку — текущую.
+- Остальные карточки верни байт-в-байт как в текущем PLAN (те же поля и значения).
+- Карточка должна стать выполнимой и соответствовать SPEC: acceptance, non-goals, инварианты.
+- Не включай runner-owned файлы (SPEC.md, PLAN.md, plan.json) в diff карточки и проверки.
+- Не добавляй новые карточки, не переписывай весь план, не меняй SPEC.
+- Если противоречие в самом SPEC, верни вместо плана: {\"defect\":\"spec\",\"reason\":\"...\"}.`;
+}
+
+export function buildStackCardReviewPrompt(
+  specMarkdown: string,
+  planMarkdown: string,
+  card: StackPlanCard,
+  cardIndex: number,
+  feedback: string,
+): string {
+  return `Ты проверяешь только пересмотренную карточку ${cardIndex + 1} утверждённого PLAN stack pipeline. Не исправляй файлы.
+
+## Утверждённый SPEC
+
+${specMarkdown}
+
+## PLAN после точечной правки
+
+${planMarkdown}
+
+## Пересмотренная карточка ${cardIndex + 1}
+
+${JSON.stringify(card, null, 2)}
+
+## Причина пересмотра
+
+${feedback || "Карточка признана дефектной."}
+
+## Правила
+
+- Проверь только эту карточку: выполнимость, соответствие SPEC, acceptance, non-goals, зависимости, проверки, откат.
+- Не читай PLAN.md с диска: ниже пересмотренный план, а файл обновится только после твоего pass.
+- Не пересматривай остальные карточки и не требуй полного re-review плана.
+- Верни ТОЛЬКО один JSON-объект по контракту ниже.
+
+{"verdict":"pass|changes_requested|blocked","defect":"code|plan|spec|environment|none","findings":[{"severity":"critical|major|minor|info","file":"PLAN.md","line":1,"problem":"...","required_change":"..."}],"evidence":["..."]}
+
+pass требует пустой findings и defect=none. Изменённая карточка принимается только если она выполнима и не нарушает SPEC.
+Если карточка всё ещё противоречит SPEC — changes_requested с defect=plan.
+Если противоречие в самом SPEC — changes_requested с defect=spec.`;
 }
 
 export function buildStackClosePrompt(
@@ -582,6 +704,7 @@ function readSpec(state: RunState): { text: string; hash: string } {
     state.stack?.phase !== "plan_review" &&
     state.stack?.phase !== "implementing" &&
     state.stack?.phase !== "verifying" &&
+    state.stack?.phase !== "replanning" &&
     state.stack?.phase !== "closing"
   ) {
     throw new Error("stack checkpoint has no SPEC");
@@ -604,6 +727,7 @@ function readApprovedSpec(state: RunState): { text: string; hash: string } {
       stack.phase !== "plan_review" &&
       stack.phase !== "implementing" &&
       stack.phase !== "verifying" &&
+      stack.phase !== "replanning" &&
       stack.phase !== "closing")
   ) {
     throw new Error("stack checkpoint has no approved SPEC");
@@ -622,6 +746,7 @@ function readCheckedPlan(state: RunState): { plan: StackPlan; markdown: string; 
     state.stack?.phase !== "plan_review" &&
     state.stack?.phase !== "implementing" &&
     state.stack?.phase !== "verifying" &&
+    state.stack?.phase !== "replanning" &&
     state.stack?.phase !== "closing"
   ) {
     throw new Error("stack checkpoint has no accepted PLAN");
@@ -800,6 +925,32 @@ function writePlanFiles(workDir: string, plan: StackPlan): string {
   return hashBytes(Buffer.from(markdown, "utf-8"));
 }
 
+/** Card rework returns either a full plan or a strict SPEC conflict report. */
+function parseCardPlanResponse(
+  text: string,
+): { kind: "plan"; plan: StackPlan } | { kind: "spec"; reason: string } {
+  const body = stripFence(text);
+  if (!body.startsWith("{") || !body.endsWith("}")) {
+    throw new Error("card planner must return one JSON object, optionally in one json fence");
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(body);
+  } catch (error) {
+    throw new Error(`card planner returned invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (isRecord(raw) && raw.defect !== undefined) {
+    if (raw.defect !== "spec") {
+      throw new Error('card planner defect must be "spec" when it refuses to revise the card');
+    }
+    if (raw.cards !== undefined || raw.goal !== undefined) {
+      throw new Error("card planner cannot combine a SPEC conflict report with plan cards");
+    }
+    return { kind: "spec", reason: requiredString(raw.reason, "card planner reason") };
+  }
+  return { kind: "plan", plan: parseStackPlan(text) };
+}
+
 function planSteps(plan: StackPlan, agent: string): PlanStep[] {
   return plan.cards.map((card) => ({
     id: card.id,
@@ -807,6 +958,67 @@ function planSteps(plan: StackPlan, agent: string): PlanStep[] {
     mode: "change",
     task: `${card.title}: ${card.what}`,
   }));
+}
+
+/**
+ * A card rework may revise exactly one card. Order, ids, goal and every other
+ * card stay byte-identical, so a planner cannot smuggle in a whole-plan rewrite.
+ */
+export function assertSingleCardRevision(
+  before: StackPlan,
+  after: StackPlan,
+  cardIndex: number,
+): void {
+  if (!Number.isInteger(cardIndex) || cardIndex < 0 || cardIndex >= before.cards.length) {
+    throw new Error("card rework index is outside the accepted plan");
+  }
+  if (before.goal !== after.goal) {
+    throw new Error("card rework changed the plan goal");
+  }
+  if (before.cards.length !== after.cards.length) {
+    throw new Error("card rework changed the number of cards");
+  }
+  for (const [index, oldCard] of before.cards.entries()) {
+    const newCard = after.cards[index];
+    if (newCard.id !== oldCard.id) {
+      throw new Error(`card rework changed card ${index + 1} id from "${oldCard.id}" to "${newCard.id}"`);
+    }
+    if (index === cardIndex) {
+      if (isDeepStrictEqual(newCard, oldCard)) {
+        throw new Error(`card rework returned card "${oldCard.id}" unchanged`);
+      }
+      continue;
+    }
+    if (!isDeepStrictEqual(newCard, oldCard)) {
+      throw new Error(`card rework changed unrelated card "${oldCard.id}"`);
+    }
+  }
+}
+
+function writeCardPlanReviewArtifact(
+  runDir: string,
+  cardId: string,
+  result: StepExecution,
+  verdict: Verdict,
+  planHash: string,
+): void {
+  fs.writeFileSync(
+    path.join(runDir, `card-plan-review-${cardId}.md`),
+    `${[
+      `# Card plan review — ${cardId}`,
+      "",
+      `- Agent: \`${result.agent}\``,
+      `- Model: \`${result.model ?? "unknown"}\``,
+      `- Session: \`${result.sessionID || "none"}\``,
+      `- PLAN hash: \`${planHash}\``,
+      "",
+      "## Verdict",
+      "",
+      formatVerdict(verdict),
+      "",
+    ].join("\n")}\n`,
+    "utf-8",
+  );
 }
 
 function writePlanReviewArtifact(runDir: string, result: StepExecution, verdict: Verdict, planHash: string): void {
@@ -1166,10 +1378,23 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
     return {
       currentCard: stack.currentCard,
       cardRework: stack.cardRework,
+      cardPlanRework: stack.cardPlanRework ?? 0,
+      verifiedPlanHash: stack.verifiedPlanHash,
       gateAttempt: stack.gateAttempt,
       preCardFingerprint: stack.preCardFingerprint,
       reworkFeedback: stack.reworkFeedback,
       gateFeedback: stack.gateFeedback,
+    };
+  };
+  const replanProgress = (): { currentCard: number; cardPlanRework: number; reworkFeedback?: string } => {
+    const stack = state.stack;
+    if (stack === undefined || stack.phase !== "replanning") {
+      throw new Error("stack checkpoint is not replanning");
+    }
+    return {
+      currentCard: stack.currentCard,
+      cardPlanRework: stack.cardPlanRework,
+      reworkFeedback: stack.reworkFeedback,
     };
   };
   const updateCardProgress = (patch: Partial<StackCardProgress>): void => {
@@ -1185,6 +1410,7 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
     initialFeedback: string,
   ): Promise<
     | { kind: "ready"; result: StepExecution; gate: GateResult; diff: string }
+    | { kind: "blocked"; result: StepExecution; report: ImplementerBlock }
     | { kind: "failed"; error: string; interrupted: boolean }
   > => {
     let index = state.steps.findIndex((item) => item.stepId === step.id);
@@ -1247,6 +1473,16 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       }
 
       if (result === undefined) throw new Error("stack change attempt produced no result");
+      try {
+        const report = parseImplementerBlock(result.text);
+        if (report) return { kind: "blocked", result, report };
+      } catch (error) {
+        result.status = "failed";
+        result.error = error instanceof Error ? error.message : String(error);
+        writeStepArtifact(runDir, index, step, result);
+        persistRunState(runDir, state);
+        return { kind: "failed", error: result.error, interrupted: false };
+      }
       if (step.requireChanges && result.gate === undefined) {
         const before = cardProgress().preCardFingerprint;
         const after = stackFingerprint(state.workDir);
@@ -1488,6 +1724,7 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
         ...state.stack,
         currentCard: 0,
         cardRework: 0,
+        cardPlanRework: 0,
         gateAttempt: 0,
         preCardFingerprint: stackFingerprint(state.workDir),
       };
@@ -1510,9 +1747,33 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       ),
       permissions: stackPermissions("implementer"),
       gate: true,
-      requireChanges: true,
+      // A revised card may already be satisfied by the existing diff; gate and
+      // verifier still decide, so an empty diff is not itself a failure.
+      requireChanges: progress.cardPlanRework === 0,
     };
     const outcome = await runChangeStep(step, progress.gateFeedback ?? "");
+    if (outcome.kind === "blocked") {
+      const report = outcome.report;
+      if (report.defect === "spec") {
+        return finish("blocked", formatImplementerBlock(report));
+      }
+      if (progress.cardPlanRework >= 1) {
+        return finish(
+          "blocked",
+          `card plan rework limit reached\n\n${formatImplementerBlock(report)}`,
+        );
+      }
+      state.stack = {
+        ...state.stack,
+        phase: "replanning",
+        currentCard: progress.currentCard,
+        cardPlanRework: 1,
+        reworkFeedback: formatImplementerBlock(report),
+      };
+      options.onProgress?.({ type: "phase-change", phase: "replanning" });
+      persistRunState(runDir, state);
+      return runStack({ ...options, resume: state, approveSpec: false });
+    }
     if (outcome.kind === "failed") {
       return finish(outcome.interrupted ? "interrupted" : "failed", outcome.error);
     }
@@ -1537,12 +1798,153 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       phase: "verifying",
       currentCard: completedProgress.currentCard,
       cardRework: completedProgress.cardRework,
+      cardPlanRework: completedProgress.cardPlanRework,
+      verifiedPlanHash: completedProgress.verifiedPlanHash,
       gateAttempt: completedProgress.gateAttempt,
       preCardFingerprint: completedProgress.preCardFingerprint,
       reworkFeedback: completedProgress.reworkFeedback,
       gateFeedback: completedProgress.gateFeedback,
     };
     options.onProgress?.({ type: "phase-change", phase: "verifying" });
+    persistRunState(runDir, state);
+    return runStack({ ...options, resume: state, approveSpec: false });
+  }
+
+  if (state.stack?.phase === "replanning") {
+    let spec: { text: string; hash: string };
+    let checkedPlan: { plan: StackPlan; markdown: string; hash: string };
+    let progress: { currentCard: number; cardPlanRework: number; reworkFeedback?: string };
+    try {
+      spec = readApprovedSpec(state);
+      checkedPlan = readCheckedPlan(state);
+      progress = replanProgress();
+    } catch (error) {
+      return finish("failed", error instanceof Error ? error.message : String(error));
+    }
+    const card = checkedPlan.plan.cards[progress.currentCard];
+    if (!card) return finish("failed", "stack checkpoint currentCard is outside the accepted PLAN");
+
+    const planStep: PipelineStepDef = {
+      id: `card-plan-${card.id}`,
+      agent: options.agents.planner,
+      task: buildStackCardPlanPrompt(
+        state.task,
+        spec.text,
+        checkedPlan.markdown,
+        card,
+        progress.currentCard,
+        progress.reworkFeedback ?? "",
+      ),
+      permissions: stackPermissions("planner"),
+    };
+    let plannerIndex = state.steps.findIndex((item) => item.stepId === planStep.id);
+    let plannerResult = plannerIndex === -1 ? undefined : state.steps[plannerIndex];
+    if (plannerResult?.status !== "succeeded") {
+      const outcome = await executeStackStep(options, state, runDir, planStep, "planner");
+      if (outcome.kind === "error") return finish("failed", outcome.error);
+      plannerIndex = outcome.index;
+      plannerResult = outcome.result;
+      if (plannerResult.status !== "succeeded") {
+        return finish(
+          options.signal?.aborted ? "interrupted" : "failed",
+          plannerResult.error ?? "card planner failed",
+        );
+      }
+    }
+
+    let revised: StackPlan;
+    try {
+      const parsed = parseCardPlanResponse(plannerResult.text);
+      if (parsed.kind === "spec") {
+        return finish("blocked", `card planner reported a SPEC conflict\n\n${parsed.reason}`);
+      }
+      revised = parsed.plan;
+    } catch (error) {
+      plannerResult.status = "failed";
+      plannerResult.error = `card planner returned invalid plan: ${error instanceof Error ? error.message : String(error)}`;
+      writeStepArtifact(runDir, plannerIndex, planStep, plannerResult);
+      return finish("failed", plannerResult.error);
+    }
+
+    try {
+      assertSingleCardRevision(checkedPlan.plan, revised, progress.currentCard);
+    } catch (error) {
+      return finish(
+        "blocked",
+        `card plan rework rejected: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    const revisedMarkdown = renderStackPlanMarkdown(revised);
+    const reviewStep: PipelineStepDef = {
+      id: `card-plan-review-${card.id}`,
+      agent: options.agents.reviewer,
+      task: buildStackCardReviewPrompt(
+        spec.text,
+        revisedMarkdown,
+        revised.cards[progress.currentCard],
+        progress.currentCard,
+        progress.reworkFeedback ?? "",
+      ),
+      permissions: stackPermissions("reviewer"),
+    };
+    let reviewIndex = state.steps.findIndex((item) => item.stepId === reviewStep.id);
+    let reviewResult = reviewIndex === -1 ? undefined : state.steps[reviewIndex];
+    let verdict = reviewResult?.status === "succeeded" ? reviewResult.verdict : undefined;
+    if (!verdict) {
+      if (reviewResult?.status !== "succeeded") {
+        const outcome = await executeStackStep(options, state, runDir, reviewStep, "reviewer");
+        if (outcome.kind === "error") return finish("failed", outcome.error);
+        reviewIndex = outcome.index;
+        reviewResult = outcome.result;
+        if (reviewResult.status !== "succeeded") {
+          return finish(
+            options.signal?.aborted ? "interrupted" : "failed",
+            reviewResult.error ?? "card plan reviewer failed",
+          );
+        }
+      }
+      try {
+        verdict = parseVerdict(reviewResult.text);
+      } catch (error) {
+        reviewResult.status = "failed";
+        reviewResult.error = `card plan reviewer returned invalid verdict: ${
+          error instanceof Error ? error.message : String(error)
+        }`;
+        writeStepArtifact(runDir, reviewIndex, reviewStep, reviewResult);
+        return finish("failed", reviewResult.error);
+      }
+    } else {
+      verdict = normalizeLegacyVerdict(verdict);
+    }
+
+    if (reviewResult === undefined) throw new Error("card plan reviewer produced no result");
+    reviewResult.verdict = verdict;
+    writeStepArtifact(runDir, reviewIndex, reviewStep, reviewResult);
+    const revisedHash = hashBytes(Buffer.from(revisedMarkdown, "utf-8"));
+    writeCardPlanReviewArtifact(runDir, card.id, reviewResult, verdict, revisedHash);
+    persistRunState(runDir, state);
+
+    if (verdict.verdict !== "pass") {
+      return finish("blocked", `card plan rework limit reached\n\n${formatVerdict(verdict)}`);
+    }
+
+    const planHash = writePlanFiles(state.workDir, revised);
+    state.plan = planSteps(revised, options.agents.implementer);
+    state.stack = {
+      ...state.stack,
+      phase: "implementing",
+      plan: { path: STACK_PLAN_PATH, hash: planHash },
+      currentCard: progress.currentCard,
+      cardRework: 0,
+      cardPlanRework: 1,
+      verifiedPlanHash: undefined,
+      gateAttempt: 0,
+      preCardFingerprint: stackFingerprint(state.workDir),
+      reworkFeedback: undefined,
+      gateFeedback: undefined,
+    };
+    options.onProgress?.({ type: "phase-change", phase: "implementing" });
     persistRunState(runDir, state);
     return runStack({ ...options, resume: state, approveSpec: false });
   }
@@ -1592,7 +1994,8 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
     const staleReworkVerdict =
       result?.status === "succeeded" &&
       result.verdict !== undefined &&
-      (result.attempt ?? 1) !== progress.cardRework + 1;
+      ((result.attempt ?? 1) !== progress.cardRework + 1 ||
+        progress.verifiedPlanHash !== state.stack.plan.hash);
     if (result?.status !== "succeeded" || staleReworkVerdict) {
       const outcome = await executeStackStep(options, state, runDir, step, "verifier");
       if (outcome.kind === "error") return finish("failed", outcome.error);
@@ -1613,6 +2016,8 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
         writeStepArtifact(runDir, index, step, result);
         return finish("failed", result.error);
       }
+    } else {
+      verdict = normalizeLegacyVerdict(verdict);
     }
     try {
       assertStackDocumentsUnchanged(state);
@@ -1631,12 +2036,34 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
     }
 
     result.verdict = verdict;
+    updateCardProgress({ verifiedPlanHash: state.stack.plan.hash });
     writeStepArtifact(runDir, index, step, result);
     writeCardVerificationArtifact(runDir, progress.currentCard, card, result, verdict, implement.gate, diffArtifact);
     persistRunState(runDir, state);
 
     if (verdict.verdict === "blocked") return finish("blocked", formatVerdict(verdict));
     if (verdict.verdict === "changes_requested") {
+      if (verdict.defect === "spec" || verdict.defect === "environment") {
+        return finish(
+          "blocked",
+          `card verify defect: ${verdict.defect}\n\n${formatVerdict(verdict)}`,
+        );
+      }
+      if (verdict.defect === "plan") {
+        if (progress.cardPlanRework >= 1) {
+          return finish("blocked", `card plan rework limit reached\n\n${formatVerdict(verdict)}`);
+        }
+        state.stack = {
+          ...state.stack,
+          phase: "replanning",
+          currentCard: progress.currentCard,
+          cardPlanRework: 1,
+          reworkFeedback: formatVerdict(verdict),
+        };
+        options.onProgress?.({ type: "phase-change", phase: "replanning" });
+        persistRunState(runDir, state);
+        return runStack({ ...options, resume: state, approveSpec: false });
+      }
       if (progress.cardRework === 1) {
         return finish("blocked", `card rework limit reached\n\n${formatVerdict(verdict)}`);
       }
@@ -1645,6 +2072,8 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
         ...state.stack,
         phase: "implementing",
         cardRework: 1,
+        cardPlanRework: progress.cardPlanRework,
+        verifiedPlanHash: undefined,
         gateAttempt: 0,
         preCardFingerprint: stackFingerprint(state.workDir),
         reworkFeedback: formatVerdict(verdict),
@@ -1661,6 +2090,8 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       phase: lastCard ? "closing" : "implementing",
       currentCard: lastCard ? progress.currentCard : progress.currentCard + 1,
       cardRework: 0,
+      cardPlanRework: 0,
+      verifiedPlanHash: undefined,
       gateAttempt: 0,
       preCardFingerprint: stackFingerprint(state.workDir),
       reworkFeedback: undefined,
@@ -1700,6 +2131,9 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       gate: true,
     };
     const outcome = await runChangeStep(step, progress.gateFeedback ?? "");
+    if (outcome.kind === "blocked") {
+      return finish("blocked", formatImplementerBlock(outcome.report));
+    }
     if (outcome.kind === "failed") {
       return finish(outcome.interrupted ? "interrupted" : "failed", outcome.error);
     }

@@ -237,7 +237,7 @@ void describe("stack CLI", () => {
       status: "succeeded",
       text: "verified",
       transcript: "verified",
-      verdict: { verdict: "pass", findings: [], evidence: ["gate passed"] },
+      verdict: { verdict: "pass", defect: "none", findings: [], evidence: ["gate passed"] },
       startedAt: now,
       endedAt: now,
       durationMs: 1,

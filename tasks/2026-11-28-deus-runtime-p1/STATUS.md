@@ -34,7 +34,7 @@ R1–R4 реализованы и верифицированы в рабочем
 ## Следующий шаг
 
 Runtime P1b завершён в `tasks/2026-11-29-deus-runtime-p1b/`. Следующая задача —
-`tasks/2026-11-29-deus-orchestration/SPEC.md`. Оптимизация followUp polling оставлена
+`tasks/2026-11-30-deus-orchestration/SPEC.md`. Оптимизация followUp polling оставлена
 отдельным performance follow-up.
 
 ## Решение не делать в P1

@@ -63,5 +63,5 @@ Run: `run-20261129T114759900Z`.
 ## Итог
 
 **Runtime P1 реализован и верифицирован в рабочем дереве.** Следующая задача —
-`tasks/2026-11-29-deus-orchestration/SPEC.md` (после PLAN + независимого review).
+`tasks/2026-11-30-deus-orchestration/SPEC.md` (после PLAN + независимого review).
 Коммит и push не создавались.

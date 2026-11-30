@@ -897,7 +897,7 @@ void describe("run summary", () => {
     text: "verified",
     transcript: "verified",
     model: "test/model#high",
-    verdict: { verdict: "pass", findings: [], evidence: ["gate passed"] },
+    verdict: { verdict: "pass", defect: "none", findings: [], evidence: ["gate passed"] },
     gate: { status: "passed", checks: [], durationMs: 1 },
     startedAt: now,
     endedAt: now,

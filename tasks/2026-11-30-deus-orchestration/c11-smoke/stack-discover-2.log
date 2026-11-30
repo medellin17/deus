@@ -1,0 +1,15 @@
+worktree: /tmp/opencode/deus-c11/stack-repo/.deus/worktrees/run-20261130T092551607Z (base b58109d)
+[stack] discover — attempt 1 ...
+[stack] discover — ok (1m 1s, $0.0000)
+[stack] phase: awaiting_spec
+run waiting: run-20261130T092551607Z
+
+run:      run-20261130T092551607Z
+status:   waiting
+pipeline: stack
+model:    opencode-go/hy4-flash-free#high
+workdir:  /tmp/opencode/deus-c11/stack-repo/.deus/worktrees/run-20261130T092551607Z
+cost:     ~$0.0000
+stack:    awaiting_spec
+resume:   '/home/medellin17/.local/share/mise/installs/node/26.13.1/bin/node' --import tsx '/mnt/disk-e/vibecoding/Project-Systems/deus/src/v2/cli.ts' --cwd '/tmp/opencode/deus-c11/stack-repo' --pipeline stack --resume 'run-20261130T092551607Z' --model 'opencode-go/hy4-flash-free#high' --approve-spec
+artifacts: /tmp/opencode/deus-c11/stack-repo/.deus/runs/run-20261130T092551607Z

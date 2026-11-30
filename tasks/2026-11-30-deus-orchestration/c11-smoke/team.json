@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "kind": "team",
+  "runId": "run-20261130T093228065Z",
+  "teamId": "team-5e0f3e900c92",
+  "model": "opencode-go/hy4-flash-free#high",
+  "checks": [
+    {
+      "name": "smoke",
+      "command": "test -f README.md && test ! -f broken.txt"
+    }
+  ],
+  "createdAt": "2026-11-30T09:32:52.784Z",
+  "updatedAt": "2026-11-30T09:33:35.354Z",
+  "status": "succeeded",
+  "tasks": [
+    {
+      "boardTaskId": "bt-0da9d927180c",
+      "title": "Create team greeting",
+      "status": "merged",
+      "boardStatus": "done",
+      "agent": "implementer",
+      "model": "opencode-go/deepseek-v4.1-flash#high",
+      "branch": "deus/t-bt-0da9d927180c-a1-39adeed521",
+      "commit": "ab0683d",
+      "sessionID": "ses_dd4338fa6ffez2i9PfM4bnTmAI"
+    }
+  ],
+  "summary": {
+    "merged": 1,
+    "review": 0,
+    "blocked": 0,
+    "errors": 0,
+    "skipped": 0,
+    "waiting": 0,
+    "rounds": 1,
+    "cost": 0.003379566,
+    "costKnown": true,
+    "leadCost": 0,
+    "leadCostKnown": true,
+    "costCapped": false
+  }
+}

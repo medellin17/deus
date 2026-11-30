@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "kind": "swarm",
+  "runId": "run-20261130T093518861Z",
+  "task": "Negative bounded test: не исследуй файлы. Верни ровно continue с context limit probe. Не возвращай final и не делай handoff.",
+  "entryAgent": "architect",
+  "agents": [
+    "architect"
+  ],
+  "models": {
+    "architect": "opencode-go/hy4-flash-free#high"
+  },
+  "limits": {
+    "maxHandoffs": 1,
+    "maxIterations": 1,
+    "executionTimeoutMs": 180000,
+    "nodeTimeoutMs": 120000
+  },
+  "status": "failed",
+  "nodes": [
+    {
+      "index": 1,
+      "agent": "architect",
+      "model": "opencode-go/hy4-flash-free#high",
+      "sessionID": "ses_dd430f4a4ffeTwWw55gQpLb2sP",
+      "status": "succeeded",
+      "evidence": [],
+      "cost": 0,
+      "costKnown": true,
+      "durationMs": 4082,
+      "action": "continue",
+      "report": "Context limit probe: узел работает в read-only режиме, файлы не исследовались намеренно (negative bounded test). Подтверждено выполнение единственной допустимой опции — continue; final и handoff не используются. Конкурирующие гипотезы не проверялись, поскольку чтение запрещено условием теста."
+    }
+  ],
+  "iterations": 1,
+  "handoffs": 0,
+  "cost": 0,
+  "costKnown": true,
+  "git": {
+    "before": "4e1a8c079a5886018e8af2ae3599f2a9e0e84d047c3a3906dca5561e7092894f",
+    "changed": false,
+    "after": "4e1a8c079a5886018e8af2ae3599f2a9e0e84d047c3a3906dca5561e7092894f"
+  },
+  "startedAt": "2026-11-30T09:35:18.871Z",
+  "updatedAt": "2026-11-30T09:35:22.963Z",
+  "reason": "no final report after 1 iteration(s)"
+}

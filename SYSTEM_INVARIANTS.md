@@ -137,6 +137,9 @@
 - **Rule:** StackPlan is a strict 1–8 card schema with unique ids and dependencies only on earlier cards; `PLAN.md` and `plan.json` are deterministic runner-owned artifacts.
   **Why:** C5 executes a linear card sequence and must not infer agents, permissions or ordering from model prose.
   **Check:** `src/__tests__/v2/stack-plan.test.ts`.
+- **Rule:** The stack planner prompt excludes runner-owned `SPEC.md`, `PLAN.md` and `plan.json` from card diffs and clean-git criteria.
+  **Why:** These files exist before implementation; treating them as card changes creates impossible acceptance criteria and false rework.
+  **Check:** `stack.test.ts` planner prompt assertions and a controlled planner run whose checks do not require a clean git status.
 - **Rule:** Planner and reviewer attempts are checkpointed with role, attempt, prior cost and cost knowledge before output parsing; invalid plan/verdict fails the run.
   **Why:** Paid attempts must survive crashes, and malformed model output must never authorize implementation.
   **Check:** `stack.test.ts` invalid-output, resume and cost-carry tests.
@@ -176,6 +179,27 @@
 - **Rule:** Implement, verify, close and gate retries preserve role, actual model, attempt, prior cost, cost knowledge and resumable feedback; a pending retry marker is checkpointed before session creation.
   **Why:** Paid attempts must survive crashes without duplication, reuse of a stale passed gate or turning unknown spend into zero.
   **Check:** pending gate/card rework assertions, gate cost-carry, verifier resume and close resume tests.
+
+## Orchestration C12 — defect class in verify
+
+- **Rule:** Every new verifier verdict names `defect`; `pass` allows only `none`, `changes_requested` allows `code|plan|spec`, `blocked` allows `code|spec|environment`. Missing or unknown values fail the phase.
+  **Why:** A missing class silently routes a bad card back to implementer or accepts it as `pass`.
+  **Check:** `src/__tests__/v2/verdict.test.ts` matrix.
+- **Rule:** `changes_requested + plan` enters `replanning`, not implementer rework; `spec`/`environment` stop the run as `blocked`. `cardPlanRework` and `cardRework` are separate 0→1 budgets per card, and a second plan defect blocks.
+  **Why:** Re-running implementer against an impossible card burns budget and can end in a false `pass`.
+  **Check:** `runStack defect routing` tests in `src/__tests__/v2/stack.test.ts`.
+- **Rule:** Replanning changes exactly one card: same goal, count, order and ids; all other cards deep-equal. Runner writes `PLAN.md`/`plan.json` only after targeted reviewer `pass`, so the old accepted hash stays valid through a crash.
+  **Why:** A planner must not smuggle a whole-plan rewrite, and a crash must not strand the checkpoint without a valid plan.
+  **Check:** `assertSingleCardRevision` tests, planner-goal-change test and resume tests.
+- **Rule:** The verifier verdict stores `verifiedPlanHash`; a plan change invalidates a previous successful verify step even after `cardRework` reset.
+  **Why:** Without it, a post-replan run can reuse a `changes_requested` or `pass` verdict produced against the old plan.
+  **Check:** plan-defect routing test asserts a second verifier call.
+- **Rule:** An implementer `BLOCKED` report is one strict JSON object with evidence; prose is not a blocker, invalid blocked JSON fails the phase. `impossible|plan` route to replanning, `spec` to `blocked`, and no partial diff counts as card completion.
+  **Why:** The implementer is a signal source, not the judge; a malformed claim must not be read as progress.
+  **Check:** `src/__tests__/v2/block.test.ts` and BLOCKED routing tests.
+- **Rule:** Legacy checkpoints without `cardPlanRework`/`verifiedPlanHash` read as `0`/unknown; legacy verdicts without `defect` normalize only when read (`pass→none`, `changes_requested→code`, `blocked→environment`).
+  **Why:** Old runs must resume, while new agent output stays fail-closed.
+  **Check:** legacy C4 checkpoint test and `formatVerdict` legacy test.
 
 ## Orchestration C6 — stack CLI, artifacts and safe apply
 
@@ -307,7 +331,7 @@
 
 - **Rule:** Orchestration is `verified` only when typecheck, the full test suite, service smoke and controlled stack/team/swarm runs have real exit codes, artifacts and session traces; an unavailable live service leaves the task blocked.
   **Why:** Unit tests cannot prove CLI wiring, permission decisions, resume, merge or read-only guarantees against the real service.
-  **Check:** `.context/code-verification-report.md` C11 and `.context/c11-smoke/` contain the commands, outputs, run artifacts and 13 collected session traces.
+  **Check:** `tasks/2026-11-30-deus-orchestration/code-verification-report.md` C11 and `tasks/2026-11-30-deus-orchestration/c11-smoke/` contain the commands, outputs, run artifacts and 13 collected session traces.
 
 - **Rule:** Controlled live runs use only operator-approved models and temp git repositories; HungerG is excluded, and swarm/limit evidence must include an unchanged git fingerprint.
   **Why:** Verification must not silently select a paid profile model or mutate the development repository.

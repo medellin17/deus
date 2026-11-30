@@ -1,6 +1,6 @@
 # deus: что дальше (состояние на 2026-11-30)
 
-> Точка входа для продолжения работы. Baseline commit: `301285e` (C0–C10 запушены);
+> Точка входа для продолжения работы. Baseline commit: `5221883` (C0–C11 запушены);
 > Runtime P1/P1b — `6e71206`. Текущие тесты: 663, `typecheck` 0, `v2:smoke` ok
 > на Hy4 Free и DeepSeek V4.1 Flash `high`, live same-id probe OpenCode 2.4.2 —
 > один durable admission.
@@ -65,9 +65,9 @@
 ## Завершённая задача
 
 `SPEC.md + PLAN.md`: пятиролевый pipeline, model routing, teams и
-bounded swarm. SPEC активирован, PLAN готов после ручного review без `[Critical]`/`[Major]`;
-отчёт `.context/plan-review-report.md`. C0–C10 запушены; C8+C9 — `512ebe1`,
-C10 — `301285e`. HungerG исключён пользователем.
+bounded swarm. Архив: `tasks/2026-11-30-deus-orchestration/` (`STATUS.md: done`,
+commit `5221883`). Там же лежат `SPEC.md`, `PLAN.md`, `plan-review-report.md`,
+`code-verification-report.md` и `c11-smoke/`.
 
 C11 (полная верификация) завершён 2026-11-30: typecheck 0, 663/663 тестов,
 `v2:smoke` на Hy4 Free и DeepSeek V4.1 Flash `high`, `git diff --check` чистый.
@@ -81,8 +81,30 @@ Controlled smoke в temp git-репозиториях подтвердил:
   `maxIterations=1` без final дал ожидаемый exit 1 и partial report;
 - git fingerprint swarm неизменён; собрано 13 session traces.
 
-Evidence: `.context/code-verification-report.md` и `.context/c11-smoke/`.
-`workspace/budget/reports_to` остаются follow-up.
+Evidence: `tasks/2026-11-30-deus-orchestration/code-verification-report.md` и
+`tasks/2026-11-30-deus-orchestration/c11-smoke/`.
+
+## Prompt hardening: завершён
+
+Planner prompt явно исключает runner-owned `SPEC.md`, `PLAN.md`, `plan.json` из diff
+карточек и критериев чистоты git. Публичный контракт не менялся.
+
+- typecheck 0, полный suite 663/663, stack suite 36/36;
+- controlled stack `run-20261130T102121902Z` на Hy4 Free: plan review `pass` с первой
+  попытки, rework 0/1, gate/verify/close успешны;
+- 6 session traces подтверждают новый prompt в реальной planner-сессии;
+- evidence: `.context/code-verification-report.md`, `.context/planner-hardening-smoke/`.
+
+## Defect class in verify: реализован
+
+- `SPEC.md` / `PLAN.md` в корне `deus`: classify `code|plan|spec|environment|none`.
+- Plan review: `.context/plan-review-report.md` — готов после внесённых правок.
+- C1–C6 реализованы; typecheck 0, full suite 678/678, stack/verdict/block 57/57.
+- Evidence: `.context/code-verification-report-defect-class.md`.
+- Live provider-прогон не выполнялся: сценарии покрыты детерминированным executor.
+
+Следующая отдельная SPEC — `workspace.path`, `budget` и runtime `reports_to`;
+после неё вернуться к отложенным follow-up.
 
 ## Отложенные follow-up
 
@@ -94,9 +116,8 @@ Evidence: `.context/code-verification-report.md` и `.context/c11-smoke/`.
 6. Санитайз всех заметок (CLI/БД/wake), не только авто-лида.
 7. Разрезать `cli.ts` и `team.ts` до второго раннера.
 8. Логи с `runId`/`taskId`; `--board` печатает lease/blocked reason/ветки.
-9. `workspace.path`, `budget` и runtime-поведение `reports_to` агентов.
-10. Усилить stack planner prompt: явно перечислять runner-owned `SPEC.md`/`PLAN.md`/
-    `plan.json` как исключённые из diff и критериев чистоты git.
+9. `workspace.path`, `budget` и runtime-поведение `reports_to` агентов — отдельная
+   SPEC после текущей задачи defect class.
 
 ## Осознанно не чиним (при выбранной модели угроз)
 
