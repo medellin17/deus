@@ -1693,6 +1693,9 @@ async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number
     preflightCostCap(flags.maxCost, [options.model], "team");
     // Policy errors must fail before discovery, exactly like the pipeline path.
     const policy = loadPolicy(resolvePolicyPath(options, config, projectDir));
+    // Team sessions run in per-task worktrees, but the agent header lives in
+    // the project: that is where workspace and budget are declared.
+    const policies = agentPolicies(loadRegistry(projectDir));
     const client = await createOpenCodeClient(signal);
     // Assignees are agent ids: the live list validates them and supplies the
     // agent's own model before any task session is opened.
@@ -1710,6 +1713,7 @@ async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number
       checks,
       agents,
       policy,
+      policies,
       timeoutMs: options.timeoutSeconds * 1_000,
       signal,
       onProgress: (line) => log(`team: ${line}`),

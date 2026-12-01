@@ -33,6 +33,15 @@ import { acquireProjectLock, clearCrashMarker, readCrashMarker } from "./lock.ts
 import { assertModelRef } from "./model.ts";
 import type { PermissionPolicy } from "./permissions.ts";
 import { isCostKnown, preflightCostCap } from "./pricing.ts";
+import {
+  addAgentUsage,
+  agentBudgetError,
+  clampBudget,
+  emptyAgentUsage,
+  usageOf,
+  type AgentPolicies,
+  type AgentUsage,
+} from "./registry.ts";
 import { recordStepSession } from "./sessions.ts";
 import {
   loadTeamRun,
@@ -83,6 +92,8 @@ export interface CodingTeamOptions {
   modelExplicit?: boolean;
   /** Permission policy for worker sessions; defaults to the built-in policy. */
   policy?: PermissionPolicy;
+  /** Agent workspace and budget policies from the run's registry. */
+  policies?: AgentPolicies;
   maxParallel?: number;
   /** Attempts a task may have before the runner blocks it. */
   maxAttempts?: number;
@@ -281,12 +292,13 @@ function planTeamTasks(
 
 /** Kept separate from the run loop so the wiring is provable in tests. */
 export function teamSessionOptions(
-  options: Pick<CodingTeamOptions, "model" | "policy">,
+  options: Pick<CodingTeamOptions, "model" | "policy" | "policies">,
 ): SessionExecutorOptions {
   return {
     model: options.model,
     modelFor: (step) => step.model ?? options.model,
     policy: options.policy,
+    workspaceFor: options.policies?.workspaceFor,
   };
 }
 
@@ -470,6 +482,8 @@ interface Deps {
   mergeLock: <T>(fn: () => Promise<T> | T) => Promise<T>;
   count: { value: number };
   budget: TeamBudget;
+  /** Per-agent spend and sessions, including the resumed attempt. */
+  agentUsage: Record<string, AgentUsage>;
   preserveWorktrees: Set<string>;
 }
 
@@ -547,6 +561,33 @@ async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResul
     model,
     costKnown: true,
   };
+
+  // An agent budget is checked before the claim: a blocked task must not leave
+  // a lease behind. Like the run cap it is soft — parallel tasks already picked
+  // for this round may overshoot by at most one session each.
+  const agentBudget = clampBudget(options.policies?.budgetFor(agent), options.maxCost);
+  if (agentBudget !== undefined) {
+    const budgetError = agentBudgetError(
+      agentBudget,
+      usageOf(deps.agentUsage, agent),
+      agent,
+      task.boardTaskId,
+    );
+    if (budgetError !== undefined) {
+      try {
+        board.block(task.boardTaskId, actor, budgetError.slice(0, 500));
+      } catch {
+        // The board moved under us; the result still reports the budget stop.
+      }
+      return {
+        ...base,
+        status: "blocked",
+        boardStatus: board.getTask(task.boardTaskId)?.status,
+        reason: budgetError,
+      };
+    }
+  }
+
   let claim: ReturnType<Board["claim"]>;
   try {
     claim = board.claim(task.boardTaskId, actor);
@@ -728,6 +769,9 @@ async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResul
     sessionID = execution.sessionID || undefined;
     cost = execution.cost ?? 0;
     costKnown = isCostKnown(execution);
+    // Only a created session counts toward maxSteps; its spend counts even when
+    // the attempt failed, exactly like the stack runner's own usage.
+    if (sessionID !== undefined) addAgentUsage(deps.agentUsage, agent, cost, costKnown);
 
     // Even a failed session must be findable: messageTask and the board use it.
     if (sessionID) {
@@ -1120,6 +1164,14 @@ export async function runCodingTeam(
     throw new TeamError("invalid_input", error instanceof Error ? error.message : String(error));
   }
 
+  for (const agent of options.policies?.missing([
+    ...new Set([...settings.values()].map((entry) => entry.agent)),
+  ]) ?? []) {
+    options.onProgress?.(
+      `agent "${agent}" has no entry in .opencode/agents; workspace and budget are not applied`,
+    );
+  }
+
   const parallel = Math.min(
     MAX_PARALLEL,
     Math.max(1, Math.trunc(options.maxParallel ?? DEFAULT_MAX_PARALLEL)),
@@ -1151,6 +1203,22 @@ export async function runCodingTeam(
         `resume ${options.runId}: model ${options.model} (checkpoint recorded ${resumeRecord.model})`,
       );
     }
+  }
+
+  // Agent budgets are per run, so a resumed attempt must continue its counts,
+  // not restart them. A checkpoint from before usage was recorded cannot do
+  // that: say so instead of pretending the spend is zero.
+  const agentUsage = emptyAgentUsage();
+  if (resumeRecord?.agentUsage !== undefined) {
+    Object.assign(agentUsage, resumeRecord.agentUsage);
+  } else if (
+    resumeRecord !== undefined &&
+    resumeRecord.tasks.length > 0 &&
+    [...settings.values()].some((entry) => options.policies?.budgetFor(entry.agent) !== undefined)
+  ) {
+    options.onProgress?.(
+      "warn: the checkpoint has no agent usage; agent budgets start from zero",
+    );
   }
 
   const lock = acquireProjectLock(projectDir, options.runId, "team");
@@ -1306,6 +1374,7 @@ export async function runCodingTeam(
       mergeLock,
       count: { value: 0 },
       budget,
+      agentUsage,
       preserveWorktrees,
     };
 
@@ -1392,6 +1461,7 @@ export async function runCodingTeam(
           status,
           tasks,
           summary,
+          agentUsage: { ...agentUsage },
         });
       } catch (error) {
         if (recordWarning) return;

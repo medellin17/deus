@@ -5,7 +5,17 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { agentModel, agentPolicies, clampBudget, loadRegistry } from "../../v2/registry.ts";
+import {
+  addAgentUsage,
+  agentBudgetError,
+  agentModel,
+  agentPolicies,
+  clampBudget,
+  emptyAgentUsage,
+  loadRegistry,
+  readAgentUsage,
+  usageOf,
+} from "../../v2/registry.ts";
 
 const tempDirs: string[] = [];
 
@@ -290,6 +300,59 @@ void describe("clampBudget", () => {
     assert.equal(clampBudget(undefined, 0.2), undefined);
   });
 });
+void describe("agent budget usage", () => {
+  void it("adds only sessions that spent a finite, known cost", () => {
+    const usage = emptyAgentUsage();
+    addAgentUsage(usage, "fixer", 0.25, true);
+    addAgentUsage(usage, "fixer", 0.25, true);
+    assert.deepEqual(usageOf(usage, "fixer"), { cost: 0.5, costKnown: true, sessions: 2 });
+
+    addAgentUsage(usage, "fixer", undefined, false);
+    assert.deepEqual(usageOf(usage, "fixer"), { cost: 0.5, costKnown: false, sessions: 3 });
+    assert.deepEqual(usageOf(usage, "other"), { cost: 0, costKnown: true, sessions: 0 });
+  });
+
+  void it("ignores a prototype key instead of writing to one", () => {
+    const usage = emptyAgentUsage();
+    addAgentUsage(usage, "__proto__", 1, true);
+    assert.deepEqual(Object.keys(usage), []);
+    assert.deepEqual(usageOf(usage, "__proto__"), { cost: 0, costKnown: true, sessions: 0 });
+  });
+
+  void it("reports the step limit before the spend limit", () => {
+    const usage = { cost: 0.5, costKnown: false, sessions: 2 };
+    assert.match(
+      agentBudgetError({ maxCost: 0.1, maxSteps: 2 }, usage, "fixer", "bt-1") ?? "",
+      /agent step limit reached before bt-1: fixer 2 >= 2/,
+    );
+    assert.match(
+      agentBudgetError({ maxCost: 0.1 }, usage, "fixer", "bt-1") ?? "",
+      /agent cost is unknown for fixer before bt-1/,
+    );
+    assert.match(
+      agentBudgetError({ maxCost: 0.1 }, { cost: 0.1, costKnown: true, sessions: 1 }, "fixer", "bt-1") ?? "",
+      /agent budget reached before bt-1: fixer ~\$0\.1000 >= \$0\.1000/,
+    );
+    assert.equal(agentBudgetError(undefined, usage, "fixer", "bt-1"), undefined);
+  });
+
+  void it("rejects a malformed checkpoint map but accepts a legacy one", () => {
+    assert.equal(readAgentUsage(undefined, "team checkpoint"), undefined);
+    assert.deepEqual(
+      readAgentUsage({ fixer: { cost: 0.2, costKnown: true, sessions: 1 } }, "team checkpoint"),
+      { fixer: { cost: 0.2, costKnown: true, sessions: 1 } },
+    );
+    assert.throws(
+      () => readAgentUsage({ fixer: { cost: -1, costKnown: true, sessions: 1 } }, "team checkpoint"),
+      /team checkpoint agentUsage\.fixer\.cost is invalid/,
+    );
+    assert.throws(
+      () => readAgentUsage({ constructor: { cost: 0, costKnown: true, sessions: 0 } }, "team checkpoint"),
+      /reserved key: constructor/,
+    );
+  });
+});
+
 void describe("agentPolicies", () => {
   void it("exposes workspace and budget from the workdir registry", () => {
     const dir = tempDir();

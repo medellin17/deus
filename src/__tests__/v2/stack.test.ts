@@ -575,6 +575,22 @@ void describe("runStack planner and plan review", () => {
     assert.deepEqual(executor.calls, ["plan", "plan-review", "plan", "plan-review", "implement-implement"]);
     assert.match(executor.inputs[2].prompt, /missing acceptance check/);
     assert.match(fs.readFileSync(path.join(options.workDir, "PLAN.md"), "utf-8"), /Revised goal/);
+
+    // The canonical artifact is the latest attempt; the attempt it replaced
+    // must survive under its own name, or the reason for the rework is lost.
+    const runDir = runDirFor(options.projectDir, options.runId);
+    assert.match(
+      fs.readFileSync(path.join(runDir, "step-01-plan-attempt-1.md"), "utf-8"),
+      /Initial goal/,
+    );
+    assert.match(
+      fs.readFileSync(path.join(runDir, "step-02-plan-review-attempt-1.md"), "utf-8"),
+      /changes_requested/,
+    );
+    assert.match(
+      fs.readFileSync(path.join(runDir, "step-02-plan-review.md"), "utf-8"),
+      /Verdict: pass/,
+    );
     if (result.state.stack?.phase !== "implementing") assert.fail("expected implementing phase");
     assert.equal(result.state.stack.planRework, 1);
     const plan = result.state.steps.find((step) => step.stepId === "plan");
@@ -2068,6 +2084,126 @@ void describe("runStack implementer split", () => {
     const implement = resumed.inputs.find((input) => input.step.id === "implement-mech");
     assert.equal(implement?.step.agent, "implementer-local");
     assert.equal(result.state.plan?.[0].agent, "implementer-local");
+  });
+});
+
+void describe("runStack card ceiling", () => {
+  async function started(dir: string): Promise<RunStackOptions> {
+    const options = baseOptions(new FakeExecutor((input) => ok(input, draft())), {
+      projectDir: dir,
+      workDir: dir,
+    });
+    const first = await runStack(options);
+    assert.equal(first.state.status, "waiting");
+    return options;
+  }
+
+  function cards(count: number): StackPlanCard[] {
+    return Array.from({ length: count }, (_, index) => planCard(`card-${index + 1}`));
+  }
+
+  function flow(dir: string, planText: () => string): FakeExecutor {
+    return new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, planText());
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id.startsWith("implement-")) {
+        fs.writeFileSync(path.join(dir, `${input.step.id}.txt`), "x\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id.startsWith("verify-")) return ok(input, verifyVerdict("pass"));
+      return ok(input, "closed");
+    });
+  }
+
+  void it("turns too many cards into one plan rework instead of a failed run", async () => {
+    const dir = gitRepo();
+    const options = await started(dir);
+    let plannerCalls = 0;
+    const executor = flow(dir, () => {
+      plannerCalls++;
+      return plannerCalls === 1
+        ? stackPlan("Nine cards", cards(9))
+        : stackPlan("Two cards", [planCard("card-1"), planCard("card-2")]);
+    });
+
+    const result = await runStack({
+      ...options,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    assert.equal(plannerCalls, 2);
+    const secondPrompt = executor.inputs.filter((input) => input.step.id === "plan")[1]?.prompt ?? "";
+    assert.match(secondPrompt, /9 карточек при потолке 8/);
+    assert.match(secondPrompt, /Объедини связанные карточки/);
+    if (result.state.stack?.phase !== "closing") assert.fail("expected closing phase");
+    assert.equal(result.state.stack.planRework, 0);
+    assert.equal(
+      result.state.stack.planLimitRework,
+      true,
+      "the card-limit rework must not consume the reviewer rework budget",
+    );
+  });
+
+  void it("keeps the reviewer plan rework after a card-limit rework", async () => {
+    const dir = gitRepo();
+    const options = await started(dir);
+    let plannerCalls = 0;
+    let reviews = 0;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") {
+        plannerCalls++;
+        return ok(
+          input,
+          plannerCalls === 1 ? stackPlan("Nine cards", cards(9)) : stackPlan("One card", [planCard("card-1")]),
+        );
+      }
+      if (input.step.id === "plan-review") {
+        reviews++;
+        return ok(input, reviews === 1 ? review("changes_requested") : review("pass"));
+      }
+      if (input.step.id.startsWith("implement-")) {
+        fs.writeFileSync(path.join(dir, `${input.step.id}.txt`), "x\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id.startsWith("verify-")) return ok(input, verifyVerdict("pass"));
+      return ok(input, "closed");
+    });
+
+    const result = await runStack({
+      ...options,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    assert.equal(plannerCalls, 3);
+    assert.equal(reviews, 2);
+    if (result.state.stack?.phase !== "closing") assert.fail("expected closing phase");
+    assert.equal(result.state.stack.planRework, 1);
+  });
+
+  void it("blocks on the second plan that still exceeds the ceiling", async () => {
+    const dir = gitRepo();
+    const options = await started(dir);
+    const executor = flow(dir, () => stackPlan("Nine cards", cards(9)));
+
+    const result = await runStack({
+      ...options,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+
+    assert.equal(result.state.status, "blocked");
+    assert.match(result.state.error ?? "", /plan rework limit reached/);
+    assert.equal(
+      executor.inputs.filter((input) => input.step.id === "plan").length,
+      2,
+    );
   });
 });
 

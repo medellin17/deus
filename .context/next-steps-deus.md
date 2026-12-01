@@ -124,6 +124,21 @@ Planner prompt явно исключает runner-owned `SPEC.md`, `PLAN.md`, `p
 
 Следующая отдельная SPEC — `workspace.path`, `budget` и runtime `reports_to`
 (сейчас это только разобранные и провалидированные поля реестра).
+## Миссии (multi-plan) — запрос на будущее
+
+Запрос пользователя 2026-12-01: большая задача на несколько дней не помещается в один
+план из 8 карточек. Хочется несколько последовательных планов/фаз с общим контекстом
+и resume.
+
+- Сейчас: один прогон = один линейный план ≤ 8 карточек; цепочка прогонов делается
+  вручную, а `SPEC.md`/`PLAN.md` пишутся в корень рабочей директории и перезаписывают
+  предыдущие.
+- Дешёвый предшественник (предпочтительно): хранить runner-owned `SPEC.md`/`PLAN.md`
+  в `.deus/runs/<runId>/` или автоматически архивировать, чтобы цепочка прогонов не
+  конфликтовала. Миссии/фазы при этом не нужны.
+- Полные миссии (фазы, общий checkpoint, бюджеты на фазу, apply по фазам) — отдельная
+  SPEC, только после live smoke и team parity и только при реальном сценарии на 2–3 дня.
+
 ## Отложенные follow-up
 
 1. Оптимизация/pagination followUp transcript polling после замера нагрузки.
@@ -134,9 +149,14 @@ Planner prompt явно исключает runner-owned `SPEC.md`, `PLAN.md`, `p
 6. Санитайз всех заметок (CLI/БД/wake), не только авто-лида.
 7. Разрезать `cli.ts` и `team.ts` до второго раннера.
 8. Логи с `runId`/`taskId`; `--board` печатает lease/blocked reason/ветки.
-9. `workspace`/`budget` в team и legacy-бюджет: сейчас workspace действует в stack
-   и legacy pipelines, `budget` — только в stack. Team — следующий кандидат.
+9. `workspace`/`budget` в team — сделано 2026-12-01: workspace ставит cwd внутри
+   worktree задачи, budget проверяется до claim и блокирует только задачи этого
+   агента, `agentUsage` живёт в `team.json` и переживает resume. Legacy-бюджет
+   (старый `--max-cost` без per-agent) — по-прежнему только общий потолок.
 10. Runtime-маршрут `reports_to` — когда в прогоне появятся суб-оркестраторы.
+11. `--approve-spec` не меняет `SPEC.md`: файл остаётся `Status: draft`, и живой reviewer
+    дважды отклонил план из-за этого. Варианты: при approval переписывать строку статуса
+    в SPEC.md или передавать reviewer'у approval явно как факт, а не выводить из файла.
 
 ## Agent policy runtime: реализован
 
@@ -144,8 +164,14 @@ Planner prompt явно исключает runner-owned `SPEC.md`, `PLAN.md`, `p
   ошибка до `session.create`, стоимость 0.
 - `workspace: read-only` на write-шаге — fail-fast; apply-resolver идёт с
   `workspace: inherit`.
-- `budget.maxCost`/`maxSteps` — stack, накопленно по агенту, clamp к `--max-cost`,
-  мягкий лимит; `state.stack.agentUsage` пишется до перезаписи шага.
+- `budget.maxCost`/`maxSteps` — stack и team, накопленно по агенту, clamp к
+  `--max-cost`, мягкий лимит; `state.stack.agentUsage` пишется до перезаписи шага,
+  `team.json.agentUsage` — после каждой задачи и переживает resume.
+- Общие хелперы бюджета — `registry.ts` (`agentBudgetError`, `addAgentUsage`,
+  `readAgentUsage`), чтобы stack и team не расходились в сообщениях и подсчёте.
+- Live smoke 2026-12-02: stack succeeded (2 mechanical карточки, `agentUsage` с реальными
+  ценами), team — read-only `blocked` без сессии, workspace-задача влита из `services/api`.
+  Evidence: `.context/live-smoke-team-parity.md`; суммарно ~$0.082.
 - `reports_to` остаётся метаданными.
 - Evidence: `.context/code-verification-report-agent-policy-runtime.md`.
 

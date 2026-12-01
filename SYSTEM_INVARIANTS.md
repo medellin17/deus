@@ -134,15 +134,15 @@
 
 ## Orchestration C4 — planner and plan review
 
-- **Rule:** StackPlan is a strict 1–8 card schema with unique ids and dependencies only on earlier cards; `kind?: mechanical|exploratory` is optional (legacy plans have no field), and `PLAN.md`/`plan.json` are deterministic runner-owned artifacts.
-  **Why:** C5 executes a linear card sequence and must not infer agents, permissions or ordering from model prose; printing a default `kind` would break legacy plan hashes.
-  **Check:** `src/__tests__/v2/stack-plan.test.ts` golden bytes/hash test.
+- **Rule:** StackPlan is a strict 1–8 card schema with unique ids and dependencies only on earlier cards; `kind?: mechanical|exploratory` is optional (legacy plans have no field), and `PLAN.md`/`plan.json` are deterministic runner-owned artifacts. The ceiling is a guard, not a target: the planner prompt asks for cards that fit one implementer session, and a 9+ card plan is a plan defect that gets one rework (`planLimitRework`), then `blocked` on a second attempt, without consuming the reviewer's `planRework`.
+  **Why:** C5 executes a linear card sequence and must not infer agents, permissions or ordering from model prose; a valid but oversized plan must not fail the run and burn planner retries, and two different plan corrections must not share one budget silently.
+  **Check:** `stack-plan.test.ts` golden bytes/hash test and `stack.test.ts` card-ceiling rework/block tests.
 - **Rule:** The stack planner prompt excludes runner-owned `SPEC.md`, `PLAN.md` and `plan.json` from card diffs and clean-git criteria.
   **Why:** These files exist before implementation; treating them as card changes creates impossible acceptance criteria and false rework.
   **Check:** `stack.test.ts` planner prompt assertions and a controlled planner run whose checks do not require a clean git status.
-- **Rule:** Planner and reviewer attempts are checkpointed with role, attempt, prior cost and cost knowledge before output parsing; invalid plan/verdict fails the run.
-  **Why:** Paid attempts must survive crashes, and malformed model output must never authorize implementation.
-  **Check:** `stack.test.ts` invalid-output, resume and cost-carry tests.
+- **Rule:** Planner and reviewer attempts are checkpointed with role, attempt, prior cost and cost knowledge before output parsing; invalid plan/verdict fails the run. The unsuffixed step artifact is the latest attempt, and the attempt it replaces is kept as `*-attempt-<n>.md`.
+  **Why:** Paid attempts must survive crashes, malformed model output must never authorize implementation, and a reworked plan or review must keep the evidence of why the run went back.
+  **Check:** `stack.test.ts` invalid-output, resume, cost-carry and rework-artifact tests.
 - **Rule:** Plan review allows exactly one persisted `planRework`; the first `changes_requested` returns formatted findings to planner, the second blocks.
   **Why:** The retry budget belongs to the checkpoint, not to prompt text or model memory.
   **Check:** stack rework and second-changes tests.
@@ -221,18 +221,18 @@
 
 ## Orchestration C14 — agent workspace and budget
 
-- **Rule:** `workspace: <path>` sets the session cwd to `<workDir>/<path>`, validated with `realpath` and containment before `session.create`; a missing directory, a file, or a symlink escape fails the step before any session and costs nothing.
+- **Rule:** `workspace: <path>` sets the session cwd to `<workDir>/<path>` (in team `<workDir>` is the task's worktree), validated with `realpath` and containment before `session.create`; a missing directory, a file, or a symlink escape fails the step before any session and costs nothing.
   **Why:** A field that silently changes nothing makes the agent header lie, and a pre-session failure must not poison `--max-cost` or per-agent budgets.
   **Check:** `workspace.test.ts` and the pre-session executor test (`cost: 0`, `costKnown: true`).
 - **Rule:** `workspace: read-only` on a write-enabled step fails before the session; a read-only step is an overlay with `edit * deny` and no wider `edit`/`shell` rule, so `deny *` plus a narrow `allow` is still write. `step.workspace` overrides the agent policy, and the apply resolver uses `inherit`.
   **Why:** `read-only` must not be bypassed by a narrow allow, and conflict resolution must run where the merge happens.
   **Check:** `isWriteStep` tests, the two read-only executor tests and the apply resolver assertion.
-- **Rule:** Per-agent `budget.maxCost`/`maxSteps` apply only in stack; the effective cost cap is `clampBudget(agent, run cap)`, checked before each session. Exceeding it fails the run with the agent, spend and cap in the reason. The limit is soft: one session may overshoot, and the first session on an unknown-price model is a probe.
-  **Why:** A per-agent claim that can raise the run ceiling would defeat `--max-cost`, and a hard post-session stop would kill a card that already passed.
-  **Check:** budget stop, lower-agent-cap and clamp tests.
-- **Rule:** `state.stack.agentUsage` is written by `executeStackStep` per attempt, before a retry can overwrite the step entry. Only `sessionID !== ""` counts a session, and `recordAgentUsage` uses `isCostKnown` of the attempt, not `isStepCostKnown` with a foreign `priorCost`.
-  **Why:** Escalation rewrites the card entry, so deriving spend from `state.steps` charges the local model's cost to the paid one and can stop the wrong agent.
-  **Check:** escalation attribution tests, local-unknown/paid-known test and the pre-session resume test.
+- **Rule:** Per-agent `budget.maxCost`/`maxSteps` apply in stack and team; the effective cost cap is `clampBudget(agent, run cap)`, checked before each session. In stack an exceeded budget fails the run with the agent, spend and cap in the reason; in team it blocks only that agent's tasks, because another assignee can still finish the board. The limit is soft: one session (in team, the already-selected pool) may overshoot, and the first session on an unknown-price model is a probe.
+  **Why:** A per-agent claim that can raise the run ceiling would defeat `--max-cost`, and a hard post-session stop would kill work that already passed; a spent implementer must not abort tasks owned by another agent.
+  **Check:** budget stop, lower-agent-cap, clamp, team budget-block and team `maxSteps` tests.
+- **Rule:** `state.stack.agentUsage` is written by `executeStackStep` per attempt, before a retry can overwrite the step entry; `team.json` `agentUsage` is written after every task and resumed from the checkpoint. Only a created session counts, and usage uses `isCostKnown` of the attempt, not `isStepCostKnown` with a foreign `priorCost`. A legacy checkpoint is rebuilt in stack (approximate) or starts from zero in team with a warning.
+  **Why:** Escalation rewrites the card entry, so deriving spend from `state.steps` charges the local model's cost to the paid one and can stop the wrong agent; a resumed team run must not reset an agent's budget.
+  **Check:** escalation attribution tests, local-unknown/paid-known test, pre-session resume test, team resume-usage and legacy-warning tests.
 - **Rule:** A legacy checkpoint without `agentUsage` is rebuilt from `state.steps` with a warning; cost and sessions are approximate because escalation has already rewritten the entry.
   **Why:** Old runs must resume, but their attribution cannot be reconstructed exactly.
   **Check:** legacy rebuild test.

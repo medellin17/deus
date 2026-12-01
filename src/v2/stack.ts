@@ -16,9 +16,20 @@ import {
   writeStepArtifact,
 } from "./pipeline.ts";
 import { IMPLEMENTER_LOCAL, STACK_ROLES, stackPermissions, type StackAgents, type StackRole } from "./roles.ts";
-import { clampBudget, type AgentBudget } from "./registry.ts";
+import {
+  addAgentUsage,
+  agentBudgetError,
+  clampBudget,
+  emptyAgentUsage,
+  isReservedUsageKey,
+  readAgentUsage,
+  usageOf,
+  type AgentBudget,
+  type AgentUsage,
+} from "./registry.ts";
 import {
   parseStackPlan,
+  PlanCardLimitError,
   renderStackPlanMarkdown,
   serializeStackPlan,
   STACK_PLAN_JSON_PATH,
@@ -45,8 +56,6 @@ const MAX_STACK_DIFF_CHARS = 30_000;
 const MAX_UNTRACKED_FILE_CHARS = 100_000;
 const MAX_QUESTIONS = 20;
 const MAX_QUESTION_CHARS = 2_000;
-/** Keys that would mutate a prototype when used on a plain object. */
-const RESERVED_USAGE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export interface StackSpec {
   /** Relative to the stack work directory. */
@@ -73,16 +82,12 @@ interface StackCore {
   agentUsage?: Record<string, AgentUsage>;
 }
 
-export interface AgentUsage {
-  cost: number;
-  costKnown: boolean;
-  sessions: number;
-}
-
 interface ApprovedStackCore extends StackCore {
   spec: StackSpec;
   questions: string[];
   approval: StackApproval;
+  /** The oversized-plan rework was already used; reviewer rework stays separate. */
+  planLimitRework?: boolean;
 }
 
 interface StackCardProgress {
@@ -249,44 +254,14 @@ function assertQuestions(value: unknown): asserts value is string[] {
 }
 
 function assertAgentUsage(value: unknown): asserts value is Record<string, AgentUsage> {
-  if (!isRecord(value)) throw new Error("stack checkpoint agentUsage is not an object");
-  for (const [agent, usage] of Object.entries(value)) {
-    if (RESERVED_USAGE_KEYS.has(agent)) {
-      throw new Error(`stack checkpoint agentUsage has a reserved key: ${agent}`);
-    }
-    if (!isRecord(usage)) {
-      throw new Error(`stack checkpoint agentUsage.${agent} is not an object`);
-    }
-    if (typeof usage.cost !== "number" || !Number.isFinite(usage.cost) || usage.cost < 0) {
-      throw new Error(`stack checkpoint agentUsage.${agent}.cost is invalid`);
-    }
-    if (typeof usage.costKnown !== "boolean") {
-      throw new Error(`stack checkpoint agentUsage.${agent}.costKnown is invalid`);
-    }
-    if (!Number.isInteger(usage.sessions) || (usage.sessions as number) < 0) {
-      throw new Error(`stack checkpoint agentUsage.${agent}.sessions is invalid`);
-    }
-  }
-}
-
-/** Agent spend so far; a missing entry means nothing has run yet. */
-function usageOf(state: RunState, agent: string): AgentUsage {
-  const usage = state.stack?.agentUsage;
-  if (usage !== undefined && Object.hasOwn(usage, agent)) return usage[agent];
-  return { cost: 0, costKnown: true, sessions: 0 };
+  readAgentUsage(value, "stack checkpoint");
 }
 
 /** Records one attempt before a retry can overwrite the step entry. */
 function recordAgentUsage(state: RunState, result: StepExecution): void {
   if (result.sessionID === "" || state.stack === undefined) return;
-  state.stack.agentUsage ??= Object.create(null) as Record<string, AgentUsage>;
-  const current = usageOf(state, result.agent);
-  const finite = Number.isFinite(result.cost);
-  state.stack.agentUsage[result.agent] = {
-    cost: current.cost + (finite ? (result.cost as number) : 0),
-    costKnown: current.costKnown && isCostKnown(result) && finite,
-    sessions: current.sessions + 1,
-  };
+  state.stack.agentUsage ??= emptyAgentUsage();
+  addAgentUsage(state.stack.agentUsage, result.agent, result.cost, isCostKnown(result));
 }
 
 /**
@@ -295,9 +270,9 @@ function recordAgentUsage(state: RunState, result: StepExecution): void {
  * entry, so prior attempts are attributed to the last agent.
  */
 function deriveAgentUsage(steps: readonly StepExecution[]): Record<string, AgentUsage> {
-  const usage = Object.create(null) as Record<string, AgentUsage>;
+  const usage = emptyAgentUsage();
   for (const step of steps) {
-    if (RESERVED_USAGE_KEYS.has(step.agent)) continue;
+    if (isReservedUsageKey(step.agent)) continue;
     const current = usage[step.agent] ?? { cost: 0, costKnown: true, sessions: 0 };
     const cost = (step.cost ?? 0) + (step.priorCost ?? 0);
     const finite = Number.isFinite(cost);
@@ -400,6 +375,9 @@ function assertStackState(value: unknown): asserts value is StackState {
   assertSpecRef(value.spec);
   assertQuestions(value.questions);
   assertApproval(value.approval);
+  if (value.planLimitRework !== undefined && typeof value.planLimitRework !== "boolean") {
+    throw new Error("stack checkpoint planLimitRework is invalid");
+  }
   assertRework(value.planRework);
   if (value.phase === "planning") {
     if (value.planRework === 1) requiredString(value.reworkFeedback, "stack checkpoint reworkFeedback");
@@ -501,7 +479,7 @@ export function buildStackPlannerPrompt(
   reworkFeedback?: string,
 ): string {
   const rework = reworkFeedback
-    ? `\n\n## Rework reviewer findings\n\n${reworkFeedback}\n\nИсправь план по этим findings. Верни только исправленный JSON.`
+    ? `\n\n## Rework findings\n\n${reworkFeedback}\n\nИсправь план по этим findings. Верни только исправленный JSON.`
     : "";
   return `Ты выполняешь фазу planning stack pipeline. Преврати утверждённый SPEC в атомарные карточки для implementer.
 
@@ -516,7 +494,8 @@ ${specMarkdown}
 ## Правила
 
 - Только чтение: не изменяй файлы и не запускай команды.
-- От 1 до 8 карточек, в линейном порядке. DAG и joins не нужны.
+- От 1 до 8 карточек, в линейном порядке. DAG и joins не нужны. 8 — это потолок, а не цель: карточек должно быть столько, сколько нужно по смыслу.
+- Карточка должна помещаться в одну сессию implementer'а. mechanical — один связный дифф, обычно 1–3 файла, проверки уже известны; если нужна разведка, это exploratory. exploratory — одна неопределённость на карточку.
 - Каждая карточка должна быть отдельно проверяемой и иметь откат.
 - dependsOn может ссылаться только на более раннюю карточку.
 - checks — конкретные команды или проверяемые сценарии. Не выдумывай агентов и права.
@@ -552,6 +531,7 @@ ${planMarkdown}
 
 - Только чтение: не изменяй файлы и не запускай команды.
 - Проверь соответствие SPEC, полноту acceptance-критериев, атомарность карточек, зависимости, проверки, откат и деградацию.
+- Атомарность — это размер, а не слово: card должна помещаться в одну сессию implementer'а. mechanical — один связный дифф, ориентир 1–3 файла; exploratory — одна неопределённость. Слишком крупная карточка — это plan-дефект, требуй разделить; слишком мелкая и искусственно разрезанная — требуй склеить.
 - Не включай стилистические придирки. Найди реальные дыры.
 - Верни ТОЛЬКО один JSON-объект по контракту ниже.
 
@@ -1397,30 +1377,13 @@ async function executeStackStep(
 
   const budget = clampBudget(options.budgetFor?.(step.agent), options.maxCost);
   if (budget !== undefined) {
-    const usage = usageOf(state, step.agent);
-    if (budget.maxSteps !== undefined && usage.sessions >= budget.maxSteps) {
-      return {
-        kind: "error",
-        index,
-        error: `agent step limit reached before ${step.id}: ${step.agent} ${usage.sessions} >= ${budget.maxSteps}`,
-      };
-    }
-    if (budget.maxCost !== undefined) {
-      if (!usage.costKnown) {
-        return {
-          kind: "error",
-          index,
-          error: `agent cost is unknown for ${step.agent} before ${step.id}; budget cannot be enforced safely`,
-        };
-      }
-      if (usage.cost >= budget.maxCost) {
-        return {
-          kind: "error",
-          index,
-          error: `agent budget reached before ${step.id}: ${step.agent} ~$${usage.cost.toFixed(4)} >= $${budget.maxCost.toFixed(4)}`,
-        };
-      }
-    }
+    const error = agentBudgetError(
+      budget,
+      usageOf(state.stack?.agentUsage, step.agent),
+      step.agent,
+      step.id,
+    );
+    if (error !== undefined) return { kind: "error", index, error };
   }
 
   if (options.maxCost !== undefined) {
@@ -1806,6 +1769,22 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
     try {
       plan = parseStackPlan(result.text);
     } catch (error) {
+      if (error instanceof PlanCardLimitError && state.stack.phase === "planning") {
+        result.status = "failed";
+        result.error = `planner returned too many cards: ${error.message}`;
+        writeStepArtifact(runDir, index, step, result);
+        if (state.stack.planRework === 0 && state.stack.planLimitRework !== true) {
+          const feedback = `План содержит ${error.count} карточек при потолке 8. Объедини связанные карточки и верни не больше восьми. Если задача не помещается в восемь карточек, сократи скоуп до SPEC, а не дроби карточки ниже одной сессии.`;
+          state.stack = {
+            ...state.stack,
+            planLimitRework: true,
+            reworkFeedback: feedback,
+          };
+          persistRunState(runDir, state);
+          return runStack({ ...options, resume: state, approveSpec: false });
+        }
+        return finish("blocked", `plan rework limit reached\n\n${result.error}`);
+      }
       result.status = "failed";
       result.error = `planner returned invalid stack plan: ${error instanceof Error ? error.message : String(error)}`;
       writeStepArtifact(runDir, index, step, result);

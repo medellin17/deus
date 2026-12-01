@@ -8,6 +8,16 @@ const MAX_TEXT_CHARS = 4_000;
 const MAX_LIST_ITEMS = 20;
 const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
+/**
+ * A structurally valid plan that exceeds the card ceiling. The runner turns
+ * this into a plan rework instead of a failed run: the planner can merge cards.
+ */
+export class PlanCardLimitError extends Error {
+  constructor(readonly count: number) {
+    super(`cards must contain 1..${MAX_CARDS} items, got ${count}`);
+  }
+}
+
 export type StackPlanKind = "mechanical" | "exploratory";
 
 export interface StackPlanCard {
@@ -65,8 +75,11 @@ function stringList(
 export function validateStackPlan(value: unknown): StackPlan {
   if (!isRecord(value)) throw new Error("stack plan must be a JSON object");
   const goal = singleLine(value.goal, "goal", MAX_GOAL_CHARS);
-  if (!Array.isArray(value.cards) || value.cards.length < 1 || value.cards.length > MAX_CARDS) {
+  if (!Array.isArray(value.cards) || value.cards.length < 1) {
     throw new Error(`cards must contain 1..${MAX_CARDS} items`);
+  }
+  if (value.cards.length > MAX_CARDS) {
+    throw new PlanCardLimitError(value.cards.length);
   }
 
   const seen = new Set<string>();

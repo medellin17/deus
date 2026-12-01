@@ -11,7 +11,16 @@ import Database from "better-sqlite3";
 import { BoardError, openBoard, type Board } from "../../v2/board.ts";
 import type { OpenCodeClient } from "../../v2/client.ts";
 import { RunBusyError } from "../../v2/lock.ts";
-import { runCodingTeam, resolveTaskAgent, resolveTaskModel, selectReadyTasks, teamExitCode, TeamError } from "../../v2/team.ts";
+import {
+  runCodingTeam,
+  resolveTaskAgent,
+  resolveTaskModel,
+  selectReadyTasks,
+  teamExitCode,
+  teamSessionOptions,
+  TeamError,
+} from "../../v2/team.ts";
+import type { AgentPolicies } from "../../v2/registry.ts";
 import { loadTeamRun, writeTeamRecord, type TeamRunRecord } from "../../v2/team-state.ts";
 import type { LeadAdvisor, LeadDecision, LeadEvidence } from "../../v2/lead.ts";
 import type { Executor, ExecutorInput, StepExecution } from "../../v2/types.ts";
@@ -118,6 +127,15 @@ const LEAD_NOTE = "remove broken.txt and create a.txt instead";
 
 const ALWAYS_OK = [{ name: "readme", command: "test -f readme.md" }];
 const NO_BROKEN = [{ name: "clean", command: "test ! -f broken.txt" }];
+
+function agentPolicies(overrides: Partial<AgentPolicies> = {}): AgentPolicies {
+  return {
+    workspaceFor: () => undefined,
+    budgetFor: () => undefined,
+    missing: () => [],
+    ...overrides,
+  };
+}
 
 function teamOptions(repo: string, teamId: string, runId: string, executor: Executor) {
   return {
@@ -1435,8 +1453,17 @@ void describe("team task agent and model", () => {
       assignee: "fixer",
       model: TASK_MODEL,
     }).boardTaskId;
+    fs.mkdirSync(path.join(repo, "services", "api"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "services", "api", ".keep"), "", "utf-8");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-qm", "api workspace");
 
-    const creates: Array<{ agent: string; model: unknown; permissions: unknown[] }> = [];
+    const creates: Array<{
+      agent: string;
+      model: unknown;
+      permissions: unknown[];
+      directory: string;
+    }> = [];
     const replies: Array<{ decision: string }> = [];
     let gets = 0;
     const client = {
@@ -1451,6 +1478,7 @@ void describe("team task agent and model", () => {
             agent: input.agent,
             model: input.model,
             permissions: input.permissions,
+            directory: input.location.directory,
           });
           fs.writeFileSync(path.join(input.location.directory, "feature.txt"), "x\n", "utf-8");
           return { id: "ses-team" };
@@ -1497,6 +1525,10 @@ void describe("team task agent and model", () => {
       timeoutMs: 5_000,
       agents: [{ id: "fixer" }],
       policy,
+      policies: agentPolicies({
+        workspaceFor: (agent) =>
+          agent === "fixer" ? { kind: "path", path: "services/api" } : undefined,
+      }),
     });
 
     assert.equal(result.merged, 1);
@@ -1504,6 +1536,11 @@ void describe("team task agent and model", () => {
     assert.equal(result.tasks[0].model, TASK_MODEL);
     assert.equal(creates.length, 1);
     assert.equal(creates[0].agent, "fixer");
+    // The session runs inside the agent's workspace, not at the worktree root.
+    assert.ok(
+      creates[0].directory.endsWith(path.join("services", "api")),
+      `unexpected session directory: ${creates[0].directory}`,
+    );
     assert.deepEqual(creates[0].model, {
       providerID: "opencode-go",
       id: "hy4-flash-free",
@@ -1664,6 +1701,233 @@ function emptyRecord(runId: string, teamId: string): TeamRunRecord {
     },
   };
 }
+
+void describe("team agent workspace", () => {
+  void it("blocks a task whose agent is read-only before any session", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = board.createTask({
+      teamId,
+      title: "read only",
+      goal: "this agent must not write",
+      actor: "lead",
+      assignee: "reader",
+    }).boardTaskId;
+
+    // No executor: the runner's own SessionExecutor must refuse the session
+    // before it touches the client, so an empty client is enough.
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      projectDir: repo,
+      teamId,
+      runId: "run-readonly",
+      model: "opencode-go/deepseek-v4.1-flash",
+      checks: ALWAYS_OK,
+      timeoutMs: 5_000,
+      policies: agentPolicies({
+        workspaceFor: (agent) => (agent === "reader" ? { kind: "read-only" } : undefined),
+      }),
+    });
+
+    assert.equal(result.tasks.length, 1);
+    assert.equal(result.tasks[0].status, "blocked");
+    assert.match(
+      result.tasks[0].reason ?? "",
+      /reader: workspace is read-only, but step bt-.* requires write access/,
+    );
+    assert.equal(result.tasks[0].sessionID, undefined);
+    assert.equal(result.cost, 0, "a pre-session failure must cost nothing");
+    assert.equal(result.costKnown, true);
+    assert.equal(board.getTask(taskId)?.status, "blocked");
+    assert.deepEqual(
+      loadTeamRun(repo, "run-readonly")?.agentUsage,
+      {},
+      "a refused session must not count toward maxSteps",
+    );
+  });
+});
+
+void describe("team agent budgets", () => {
+  function assignedTask(board: Board, teamId: string, title: string, assignee = "capped"): string {
+    return board.createTask({
+      teamId,
+      title,
+      goal: `goal for ${title}`,
+      actor: "lead",
+      assignee,
+    }).boardTaskId;
+  }
+
+  void it("blocks the next task when its agent budget is spent", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const first = assignedTask(board, teamId, "first");
+    const second = assignedTask(board, teamId, "second");
+    const executor: Executor = {
+      async run(input) {
+        fs.writeFileSync(path.join(input.workDir, `${input.step.id}.txt`), "x\n", "utf-8");
+        return { ...ok(input), cost: 0.2, costKnown: true };
+      },
+    };
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-agentcap", executor),
+      maxParallel: 1,
+      policies: agentPolicies({
+        budgetFor: (agent) => (agent === "capped" ? { maxCost: 0.1 } : undefined),
+      }),
+    });
+
+    assert.equal(result.merged, 1);
+    assert.equal(result.blocked, 1);
+    const blocked = result.tasks.find((task) => task.status === "blocked");
+    assert.match(blocked?.reason ?? "", /agent budget reached before bt-.* capped ~\$0\.2000 >= \$0\.1000/);
+    assert.equal(board.getTask(second)?.status, "blocked");
+    assert.equal(board.getTask(first)?.status, "done");
+    assert.deepEqual(loadTeamRun(repo, "run-agentcap")?.agentUsage?.capped, {
+      cost: 0.2,
+      costKnown: true,
+      sessions: 1,
+    });
+  });
+
+  void it("counts agent sessions toward maxSteps", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    assignedTask(board, teamId, "first");
+    assignedTask(board, teamId, "second");
+    const { executor, calls } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, `${input.step.id}.txt`), "x\n", "utf-8"),
+    });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-agentsteps", executor),
+      maxParallel: 1,
+      policies: agentPolicies({
+        budgetFor: (agent) => (agent === "capped" ? { maxSteps: 1 } : undefined),
+      }),
+    });
+
+    assert.equal(calls.length, 1);
+    assert.equal(result.blocked, 1);
+    assert.match(
+      result.tasks.find((task) => task.status === "blocked")?.reason ?? "",
+      /agent step limit reached before bt-.* capped 1 >= 1/,
+    );
+  });
+
+  void it("blocks when the agent spend is unknown", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    assignedTask(board, teamId, "first");
+    assignedTask(board, teamId, "second");
+    const executor: Executor = {
+      async run(input) {
+        fs.writeFileSync(path.join(input.workDir, `${input.step.id}.txt`), "x\n", "utf-8");
+        return { ...ok(input), cost: undefined, costKnown: false };
+      },
+    };
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-agentunknown", executor),
+      maxParallel: 1,
+      policies: agentPolicies({
+        budgetFor: (agent) => (agent === "capped" ? { maxCost: 1 } : undefined),
+      }),
+    });
+
+    assert.equal(result.blocked, 1);
+    assert.match(
+      result.tasks.find((task) => task.status === "blocked")?.reason ?? "",
+      /agent cost is unknown for capped before bt-/,
+    );
+    assert.equal(loadTeamRun(repo, "run-agentunknown")?.agentUsage?.capped?.costKnown, false);
+  });
+
+  void it("continues agent usage across a resume", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const first = assignedTask(board, teamId, "first");
+    const { executor } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, `${input.step.id}.txt`), "x\n", "utf-8"),
+    });
+    const policies = agentPolicies({
+      budgetFor: (agent) => (agent === "capped" ? { maxSteps: 1 } : undefined),
+    });
+
+    const initial = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-agentresume", executor),
+      policies,
+    });
+    assert.equal(initial.merged, 1);
+    assert.equal(board.getTask(first)?.status, "done");
+
+    const second = assignedTask(board, teamId, "second");
+    const resumed = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-agentresume", executor),
+      resume: true,
+      policies,
+    });
+
+    assert.equal(resumed.blocked, 1);
+    assert.equal(board.getTask(second)?.status, "blocked");
+    assert.match(
+      resumed.tasks.find((task) => task.status === "blocked")?.reason ?? "",
+      /agent step limit reached before bt-.* capped 1 >= 1/,
+    );
+  });
+
+  void it("warns when a legacy checkpoint cannot report agent usage", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = assignedTask(board, teamId, "legacy");
+    const { executor } = fakeExecutor({ run: () => undefined });
+    writeTeamRecord(repo, {
+      version: 1,
+      kind: "team",
+      runId: "run-agentlegacy",
+      teamId,
+      model: "opencode-go/deepseek-v4.1-flash",
+      checks: ALWAYS_OK,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      status: "succeeded",
+      tasks: [
+        {
+          boardTaskId: taskId,
+          title: "legacy",
+          status: "merged",
+          agent: "capped",
+        },
+      ],
+      summary: {
+        merged: 1,
+        review: 0,
+        blocked: 0,
+        errors: 0,
+        skipped: 0,
+        waiting: 0,
+        rounds: 1,
+        cost: 0.5,
+        costKnown: true,
+        leadCost: 0,
+        leadCostKnown: true,
+        costCapped: false,
+      },
+    });
+    const progress: string[] = [];
+
+    await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-agentlegacy", executor),
+      resume: true,
+      policies: agentPolicies({
+        budgetFor: (agent) => (agent === "capped" ? { maxSteps: 5 } : undefined),
+      }),
+      onProgress: (line) => progress.push(line),
+    });
+
+    assert.match(progress.join("\n"), /no agent usage; agent budgets start from zero/);
+  });
+});
 
 void describe("team resume", () => {
   void it("reuses the run id and never replays a finished task", async () => {

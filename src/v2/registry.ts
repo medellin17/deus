@@ -303,6 +303,114 @@ export function clampBudget(
   return { ...budget, maxCost: Math.min(budget.maxCost, runMaxCost) };
 }
 
+/** Spend and session count of one agent within a run. */
+export interface AgentUsage {
+  cost: number;
+  costKnown: boolean;
+  sessions: number;
+}
+
+/** Keys that would mutate a prototype when used on a plain object. */
+const RESERVED_USAGE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/** Agent ids come from file names, so a usage map never trusts its keys. */
+export function isReservedUsageKey(agent: string): boolean {
+  return RESERVED_USAGE_KEYS.has(agent);
+}
+
+/** A usage map without a prototype, so a hostile agent id cannot reach one. */
+export function emptyAgentUsage(): Record<string, AgentUsage> {
+  return Object.create(null) as Record<string, AgentUsage>;
+}
+
+/** Agent spend so far; a missing entry means nothing has run yet. */
+export function usageOf(
+  usage: Record<string, AgentUsage> | undefined,
+  agent: string,
+): AgentUsage {
+  if (usage !== undefined && Object.hasOwn(usage, agent)) return usage[agent];
+  return { cost: 0, costKnown: true, sessions: 0 };
+}
+
+/** Adds one finished session; a non-finite cost is unknown, never free. */
+export function addAgentUsage(
+  usage: Record<string, AgentUsage>,
+  agent: string,
+  cost: number | undefined,
+  costKnown: boolean,
+): void {
+  if (isReservedUsageKey(agent)) return;
+  const current = usageOf(usage, agent);
+  const finite = typeof cost === "number" && Number.isFinite(cost);
+  usage[agent] = {
+    cost: current.cost + (finite ? (cost as number) : 0),
+    costKnown: current.costKnown && costKnown && finite,
+    sessions: current.sessions + 1,
+  };
+}
+
+/**
+ * Why the agent may not start this step, or undefined when it may. A missing
+ * budget is unrestricted; an unknown spend cannot be capped safely.
+ */
+export function agentBudgetError(
+  budget: AgentBudget | undefined,
+  usage: AgentUsage,
+  agent: string,
+  where: string,
+): string | undefined {
+  if (budget === undefined) return undefined;
+  if (budget.maxSteps !== undefined && usage.sessions >= budget.maxSteps) {
+    return `agent step limit reached before ${where}: ${agent} ${usage.sessions} >= ${budget.maxSteps}`;
+  }
+  if (budget.maxCost !== undefined) {
+    if (!usage.costKnown) {
+      return `agent cost is unknown for ${agent} before ${where}; budget cannot be enforced safely`;
+    }
+    if (usage.cost >= budget.maxCost) {
+      return `agent budget reached before ${where}: ${agent} ~$${usage.cost.toFixed(4)} >= $${budget.maxCost.toFixed(4)}`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Validates a checkpoint `agentUsage` map. Absent data is fine (legacy
+ * checkpoints); a malformed map is an error with the checkpoint's own label.
+ */
+export function readAgentUsage(
+  value: unknown,
+  label: string,
+): Record<string, AgentUsage> | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) throw new Error(`${label} agentUsage is not an object`);
+
+  const usage = emptyAgentUsage();
+  for (const [agent, entry] of Object.entries(value)) {
+    if (isReservedUsageKey(agent)) {
+      throw new Error(`${label} agentUsage has a reserved key: ${agent}`);
+    }
+    if (!isRecord(entry)) {
+      throw new Error(`${label} agentUsage.${agent} is not an object`);
+    }
+    if (typeof entry.cost !== "number" || !Number.isFinite(entry.cost) || entry.cost < 0) {
+      throw new Error(`${label} agentUsage.${agent}.cost is invalid`);
+    }
+    if (typeof entry.costKnown !== "boolean") {
+      throw new Error(`${label} agentUsage.${agent}.costKnown is invalid`);
+    }
+    if (!Number.isInteger(entry.sessions) || (entry.sessions as number) < 0) {
+      throw new Error(`${label} agentUsage.${agent}.sessions is invalid`);
+    }
+    usage[agent] = {
+      cost: entry.cost,
+      costKnown: entry.costKnown,
+      sessions: entry.sessions as number,
+    };
+  }
+  return usage;
+}
+
 /** Ways to ask the registry for policy while a run resolves agents. */
 export interface AgentPolicies {
   workspaceFor: (agent: string) => AgentWorkspace | undefined;

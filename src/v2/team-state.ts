@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { runDirFor } from "./pipeline.ts";
+import { readAgentUsage, type AgentUsage } from "./registry.ts";
 import type { CheckCommand } from "./types.ts";
 
 /**
@@ -55,6 +56,8 @@ export interface TeamRunRecord {
   status: TeamRunStatus;
   tasks: TeamTaskRecord[];
   summary: TeamRunSummary;
+  /** Per-agent spend and session count; absent in checkpoints written before it. */
+  agentUsage?: Record<string, AgentUsage>;
 }
 
 /** A checkpoint the operator pointed at that cannot be continued as a team. */
@@ -134,6 +137,16 @@ export function loadTeamRun(projectDir: string, runId: string): TeamRunRecord | 
     throw new TeamRecordError(
       "invalid_checkpoint",
       `${file} is not a team checkpoint for ${runId}`,
+    );
+  }
+  try {
+    // A malformed usage map would make an agent budget NaN-based; refuse it
+    // here, where the operator can still see which file is wrong.
+    readAgentUsage(raw.agentUsage, "team checkpoint");
+  } catch (error) {
+    throw new TeamRecordError(
+      "invalid_checkpoint",
+      `${file}: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
   return raw;

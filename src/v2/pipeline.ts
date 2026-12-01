@@ -236,7 +236,20 @@ export function writeStepArtifact(
   result: StepExecution,
   suffix = "",
 ): void {
-  const name = `${stepFileName(index, step.id).replace(/\.md$/, "")}${suffix}.md`;
+  const base = stepFileName(index, step.id).replace(/\.md$/, "");
+  const name = `${base}${suffix}.md`;
+
+  // The unsuffixed file always holds the latest attempt. Before attempt N
+  // replaces it, the attempt it displaces must keep its own name: a reworked
+  // plan or review is the evidence of why the run went back, and overwriting
+  // it leaves only the retry.
+  if (suffix === "" && result.attempt !== undefined && result.attempt > 1) {
+    const previous = path.join(runDir, `${base}-attempt-${result.attempt - 1}.md`);
+    const current = path.join(runDir, `${base}.md`);
+    if (!fs.existsSync(previous) && fs.existsSync(current)) {
+      fs.copyFileSync(current, previous);
+    }
+  }
   const lines: Array<string | undefined> = [
     `# Step ${String(index).padStart(2, "0")} — ${step.id}`,
     "",
