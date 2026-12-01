@@ -7,7 +7,7 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 
 import { loadRunState, runDirFor } from "../../v2/pipeline.ts";
-import type { StackRole } from "../../v2/roles.ts";
+import type { StackAgents, StackRole } from "../../v2/roles.ts";
 import type { StackPlan, StackPlanCard } from "../../v2/stack-plan.ts";
 import {
   assertSingleCardRevision,
@@ -20,11 +20,12 @@ import {
   buildStackPlannerPrompt,
   buildStackReviewerPrompt,
   buildStackVerifierPrompt,
+  mergeSingleCardRevision,
   parseArchitectDraft,
   runStack,
   type RunStackOptions,
 } from "../../v2/stack.ts";
-import type { Executor, ExecutorInput, StepExecution } from "../../v2/types.ts";
+import type { Executor, ExecutorInput, RunState, StepExecution } from "../../v2/types.ts";
 
 const tempDirs: string[] = [];
 const agents: Record<StackRole, string> = {
@@ -33,6 +34,12 @@ const agents: Record<StackRole, string> = {
   reviewer: "reviewer",
   implementer: "implementer",
   verifier: "verifier",
+};
+
+const localAgents: StackAgents = {
+  ...agents,
+  implementerLocal: "implementer-local",
+  implementerLocalModel: "bonsai/bonsai#xhigh",
 };
 
 function tempDir(): string {
@@ -114,13 +121,20 @@ function stackPlan(goal = "Build the example", cards: StackPlanCard[] = [planCar
   return JSON.stringify({ goal, cards });
 }
 
+function mechanicalCard(id: string): StackPlanCard {
+  return { ...planCard(id), kind: "mechanical" };
+}
+
 function revisedPlan(what = "Implement the card using only the standard library"): string {
   return stackPlan("Build the example", [
     { ...planCard("implement"), what, how: ["Use the standard library", "Add a focused check"] },
   ]);
 }
 
-function blockedReport(card = "implement", defect: "impossible" | "plan" | "spec" = "plan"): string {
+function blockedReport(
+  card = "implement",
+  defect: "impossible" | "plan" | "spec" | "needs-exploration" = "plan",
+): string {
   return JSON.stringify({
     status: "blocked",
     defect,
@@ -1296,6 +1310,25 @@ void describe("assertSingleCardRevision", () => {
     );
     assert.throws(() => assertSingleCardRevision(before, plan(), 1), /unchanged/);
   });
+
+  void it("accepts a legacy rework where the planner tags untouched cards", () => {
+    const before = plan();
+    const after = plan([
+      { ...planCard("one"), kind: "exploratory" },
+      { ...planCard("two"), what: "A revised card" },
+    ]);
+    assert.doesNotThrow(() => assertSingleCardRevision(before, after, 1));
+    const merged = mergeSingleCardRevision(before, after, 1);
+    assert.equal(merged.cards[0].kind, undefined);
+    assert.equal(merged.cards[1].what, "A revised card");
+    assert.equal(merged.cards[0].id, "one");
+  });
+
+  void it("accepts a kind-only reclassification of the target card", () => {
+    const before = plan([mechanicalCard("one"), planCard("two")]);
+    const after = plan([{ ...mechanicalCard("one"), kind: "exploratory" }, planCard("two")]);
+    assert.doesNotThrow(() => assertSingleCardRevision(before, after, 0));
+  });
 });
 
 void describe("runStack defect routing", () => {
@@ -1566,5 +1599,474 @@ void describe("runStack defect routing", () => {
     assert.match(result.state.error ?? "", /Implementer blocked card implement/);
     assert.equal(executor.calls.some((id) => id.startsWith("card-plan")), false);
     assert.equal(executor.calls.includes("verify-implement"), false);
+  });
+});
+
+void describe("runStack implementer split", () => {
+  async function startedRun(dir: string): Promise<RunStackOptions> {
+    const options = baseOptions(new FakeExecutor((input) => ok(input, draft())), {
+      projectDir: dir,
+      workDir: dir,
+    });
+    const first = await runStack(options);
+    assert.equal(first.state.status, "waiting");
+    return options;
+  }
+
+  void it("routes mechanical cards to the local agent and others to the paid one", async () => {
+    const dir = gitRepo();
+    const options = await startedRun(dir);
+    const plan = stackPlan("Build the example", [
+      mechanicalCard("mech"),
+      { ...planCard("explore"), kind: "exploratory" },
+      planCard("legacy"),
+    ]);
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, plan);
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id.startsWith("implement-")) {
+        fs.writeFileSync(path.join(dir, `${input.step.id}.txt`), "implemented\n", "utf-8");
+        return { ...ok(input, "implemented"), model: input.step.model ?? "test/model#high" };
+      }
+      if (input.step.id.startsWith("verify-")) return ok(input, verifyVerdict("pass"));
+      return ok(input, "Closed");
+    });
+
+    const result = await runStack({
+      ...options,
+      agents: localAgents,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    const implement = executor.inputs.filter((input) => input.step.id.startsWith("implement-"));
+    assert.deepEqual(
+      implement.map((input) => [input.step.id, input.step.agent]),
+      [
+        ["implement-mech", "implementer-local"],
+        ["implement-explore", "implementer"],
+        ["implement-legacy", "implementer"],
+      ],
+    );
+    const artifact = fs.readFileSync(
+      path.join(runDirFor(dir, options.runId), "card-01-mech-diff.md"),
+      "utf-8",
+    );
+    assert.match(artifact, /Implementer: `implementer-local`/);
+    assert.match(artifact, /Model: `bonsai\/bonsai#xhigh`/);
+  });
+
+  void it("escalates one local block, checkpoints the paid call and carries feedback", async () => {
+    const dir = gitRepo();
+    const options = await startedRun(dir);
+    const plan = stackPlan("Build the example", [mechanicalCard("mech")]);
+    let pendingState: RunState | undefined;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, plan);
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-mech") {
+        if (input.step.agent === "implementer-local") {
+          return ok(input, blockedReport("mech", "needs-exploration"));
+        }
+        pendingState = loadRunState(dir, options.runId);
+        fs.writeFileSync(path.join(dir, "paid.txt"), "implemented\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id.startsWith("verify-")) return ok(input, verifyVerdict("pass"));
+      return ok(input, "Closed");
+    });
+
+    const result = await runStack({
+      ...options,
+      agents: localAgents,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    assert.equal(
+      executor.inputs.filter((input) => input.step.id === "implement-mech").length,
+      2,
+    );
+    assert.equal(pendingState?.stack?.phase, "implementing");
+    assert.equal(
+      pendingState?.stack?.phase === "implementing" ? pendingState.stack.cardEscalated : undefined,
+      true,
+    );
+    const pendingStep = pendingState?.steps.find((step) => step.stepId === "implement-mech");
+    assert.equal(pendingStep?.status, "failed");
+    assert.equal(pendingStep?.error, "escalation pending");
+    const paid = executor.inputs.filter((input) => input.step.id === "implement-mech").at(-1);
+    assert.match(paid?.prompt ?? "", /Escalation feedback/);
+    assert.match(paid?.prompt ?? "", /required package is absent/);
+    const escalationArtifact = fs.readFileSync(
+      path.join(runDirFor(dir, options.runId), "step-03-implement-mech-escalation-pending.md"),
+      "utf-8",
+    );
+    assert.match(escalationArtifact, /escalation pending/);
+  });
+
+  void it("resumes an escalation without calling the local agent again", async () => {
+    const dir = gitRepo();
+    const options = await startedRun(dir);
+    const plan = stackPlan("Build the example", [mechanicalCard("mech")]);
+    const first = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, plan);
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-mech") {
+        if (input.step.agent === "implementer-local") {
+          return ok(input, blockedReport("mech", "needs-exploration"));
+        }
+        return { ...ok(input, ""), status: "failed", error: "paid provider failed" };
+      }
+      return ok(input, "must not run");
+    });
+    const failed = await runStack({
+      ...options,
+      agents: localAgents,
+      executor: first,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+    assert.equal(failed.state.status, "failed");
+    assert.equal(failed.state.stack?.phase, "implementing");
+    const failedStack = failed.state.stack;
+    assert.equal(
+      failedStack?.phase === "implementing" ? failedStack.cardEscalated : undefined,
+      true,
+    );
+
+    const second = new FakeExecutor((input) => {
+      if (input.step.id === "implement-mech") {
+        fs.writeFileSync(path.join(dir, "paid.txt"), "implemented\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id.startsWith("verify-")) return ok(input, verifyVerdict("pass"));
+      return ok(input, "Closed");
+    });
+    const resumed = await runStack({
+      ...options,
+      agents: localAgents,
+      executor: second,
+      resume: loadRunState(dir, options.runId),
+    });
+
+    assert.equal(resumed.state.status, "succeeded", resumed.state.error ?? "unexpected status");
+    assert.equal(second.calls.includes("implement-mech"), true);
+    assert.equal(
+      second.inputs.some(
+        (input) => input.step.id === "implement-mech" && input.step.agent === "implementer-local",
+      ),
+      false,
+    );
+  });
+
+  void it("gives the paid implementer a fresh gate retry after a local escalation", async () => {
+    const dir = gitRepo();
+    const options = await startedRun(dir);
+    const plan = stackPlan("Build the example", [mechanicalCard("mech")]);
+    let localCalls = 0;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, plan);
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-mech") {
+        if (input.step.agent === "implementer-local") {
+          localCalls++;
+          if (localCalls === 1) {
+            fs.writeFileSync(path.join(dir, "local.txt"), "local\n", "utf-8");
+            return ok(input, "local attempt");
+          }
+          return ok(input, blockedReport("mech", "needs-exploration"));
+        }
+        const paidCalls = executor.inputs.filter(
+          (item) => item.step.id === "implement-mech" && item.step.agent === "implementer",
+        ).length;
+        fs.writeFileSync(path.join(dir, `paid-${paidCalls}.txt`), "paid\n", "utf-8");
+        return ok(input, "paid attempt");
+      }
+      if (input.step.id.startsWith("verify-")) return ok(input, verifyVerdict("pass"));
+      return ok(input, "Closed");
+    });
+
+    const result = await runStack({
+      ...options,
+      agents: localAgents,
+      executor,
+      checks: [{ name: "paid-second-attempt", command: "test -f paid-2.txt" }],
+      baseline: false,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    assert.equal(localCalls, 2);
+    assert.equal(
+      executor.inputs.filter(
+        (input) => input.step.id === "implement-mech" && input.step.agent === "implementer",
+      ).length,
+      2,
+    );
+  });
+
+  void it("does not fail the paid call for an empty diff after a local attempt", async () => {
+    const dir = gitRepo();
+    const options = await startedRun(dir);
+    const plan = stackPlan("Build the example", [mechanicalCard("mech")]);
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, plan);
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-mech") {
+        if (input.step.agent === "implementer-local") {
+          fs.writeFileSync(path.join(dir, "local.txt"), "local\n", "utf-8");
+          return ok(input, blockedReport("mech", "needs-exploration"));
+        }
+        return ok(input, "accepted the local diff");
+      }
+      if (input.step.id.startsWith("verify-")) return ok(input, verifyVerdict("pass"));
+      return ok(input, "Closed");
+    });
+
+    const result = await runStack({
+      ...options,
+      agents: localAgents,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    assert.equal(
+      executor.calls.filter((id) => id === "implement-mech").length,
+      2,
+    );
+  });
+
+  void it("routes a paid needs-exploration report to one plan rework", async () => {
+    const dir = gitRepo();
+    const options = await startedRun(dir);
+    const plan = stackPlan("Build the example", [mechanicalCard("mech")]);
+    const revised = stackPlan("Build the example", [
+      { ...mechanicalCard("mech"), kind: "exploratory" },
+    ]);
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, plan);
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-mech") {
+        if (input.step.agent === "implementer-local") {
+          return ok(input, blockedReport("mech", "needs-exploration"));
+        }
+        if (!executor.calls.includes("card-plan-mech")) {
+          return ok(input, blockedReport("mech", "needs-exploration"));
+        }
+        fs.writeFileSync(path.join(dir, "paid.txt"), "implemented\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id === "card-plan-mech") return ok(input, revised);
+      if (input.step.id === "card-plan-review-mech") return ok(input, review("pass"));
+      if (input.step.id.startsWith("verify-")) return ok(input, verifyVerdict("pass"));
+      return ok(input, "Closed");
+    });
+
+    const result = await runStack({
+      ...options,
+      agents: localAgents,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    assert.equal(executor.calls.filter((id) => id === "card-plan-mech").length, 1);
+    assert.equal(executor.calls.filter((id) => id === "implement-mech").length, 3);
+  });
+
+  void it("sends a mechanical verify failure to the paid implementer", async () => {
+    const dir = gitRepo();
+    const options = await startedRun(dir);
+    const plan = stackPlan("Build the example", [mechanicalCard("mech")]);
+    let verifies = 0;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, plan);
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-mech") {
+        const name = input.step.agent === "implementer-local" ? "local" : "paid";
+        fs.writeFileSync(path.join(dir, `${name}.txt`), "implemented\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id === "verify-mech") {
+        verifies++;
+        return ok(input, verifies === 1 ? verifyVerdict("changes_requested", "Bad", "code") : verifyVerdict("pass"));
+      }
+      return ok(input, "Closed");
+    });
+
+    const result = await runStack({
+      ...options,
+      agents: localAgents,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    const implement = executor.inputs.filter((input) => input.step.id === "implement-mech");
+    assert.deepEqual(implement.map((input) => input.step.agent), ["implementer-local", "implementer"]);
+  });
+
+  void it("fails at planning when a mechanical card has no local agent or model", async () => {
+    const dir = gitRepo();
+    const options = await startedRun(dir);
+    const plan = stackPlan("Build the example", [mechanicalCard("mech")]);
+    const noAgent = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, plan);
+      return ok(input, "must not run");
+    });
+    const failed = await runStack({
+      ...options,
+      executor: noAgent,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+    assert.equal(failed.state.status, "failed");
+    assert.match(failed.state.error ?? "", /implementer-local.*not available/);
+    assert.equal(noAgent.calls.includes("plan-review"), false);
+    assert.equal(fs.existsSync(path.join(dir, "plan.json")), false);
+
+    const noModel = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, plan);
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      return ok(input, "Closed");
+    });
+    const modelFailure = await runStack({
+      ...options,
+      agents: { ...agents, implementerLocal: "implementer-local" },
+      executor: noModel,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+    assert.equal(modelFailure.state.status, "failed");
+    assert.match(modelFailure.state.error ?? "", /has no model/);
+
+    const explicit = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, plan);
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      return { ...ok(input, ""), status: "failed", error: "stop after review" };
+    });
+    const explicitRun = await runStack({
+      ...options,
+      agents: { ...agents, implementerLocal: "implementer-local" },
+      executor: explicit,
+      modelExplicit: true,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+    assert.equal(explicit.calls.includes("plan-review"), true);
+    assert.notEqual(explicitRun.state.error, modelFailure.state.error);
+  });
+
+  void it("checks A4 again on a plan_review and implementing resume", async () => {
+    const dir = gitRepo();
+    const options = await startedRun(dir);
+    const plan = stackPlan("Build the example", [mechanicalCard("mech")]);
+    const reviewFailure = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, plan);
+      if (input.step.id === "plan-review") return { ...ok(input, ""), status: "failed", error: "review failed" };
+      return ok(input, "must not run");
+    });
+    const atReview = await runStack({
+      ...options,
+      agents: localAgents,
+      executor: reviewFailure,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+    assert.equal(atReview.state.stack?.phase, "plan_review");
+
+    const resumeReview = new FakeExecutor((input) => ok(input, "must not run"));
+    const reviewBlocked = await runStack({
+      ...options,
+      executor: resumeReview,
+      resume: loadRunState(dir, options.runId),
+    });
+    assert.equal(reviewBlocked.state.status, "failed");
+    assert.match(reviewBlocked.state.error ?? "", /implementer-local.*not available/);
+    assert.equal(resumeReview.calls.includes("plan-review"), false);
+
+    const implementFailure = new FakeExecutor((input) => {
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-mech") {
+        return { ...ok(input, ""), status: "failed", error: "local provider failed" };
+      }
+      return ok(input, "must not run");
+    });
+    const atImplement = await runStack({
+      ...options,
+      agents: localAgents,
+      executor: implementFailure,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+    assert.equal(atImplement.state.stack?.phase, "implementing");
+
+    const resumeImplement = new FakeExecutor((input) => ok(input, "must not run"));
+    const implementBlocked = await runStack({
+      ...options,
+      executor: resumeImplement,
+      resume: loadRunState(dir, options.runId),
+    });
+    assert.equal(implementBlocked.state.status, "failed");
+    assert.match(implementBlocked.state.error ?? "", /implementer-local.*not available/);
+    assert.equal(resumeImplement.calls.includes("implement-mech"), false);
+  });
+
+  void it("repairs a stale plan mirror from the checkpoint route", async () => {
+    const dir = gitRepo();
+    const options = await startedRun(dir);
+    const plan = stackPlan("Build the example", [mechanicalCard("mech")]);
+    const failedLocal = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, plan);
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-mech") {
+        return { ...ok(input, ""), status: "failed", error: "local provider failed" };
+      }
+      return ok(input, "must not run");
+    });
+    await runStack({
+      ...options,
+      agents: localAgents,
+      executor: failedLocal,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+
+    const runFile = path.join(runDirFor(dir, options.runId), "run.json");
+    const raw = JSON.parse(fs.readFileSync(runFile, "utf-8")) as {
+      plan: Array<{ agent: string }>;
+    };
+    raw.plan[0].agent = "implementer";
+    fs.writeFileSync(runFile, `${JSON.stringify(raw, null, 2)}\n`, "utf-8");
+
+    const resumed = new FakeExecutor((input) => {
+      if (input.step.id === "implement-mech") {
+        fs.writeFileSync(path.join(dir, "paid.txt"), "implemented\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id.startsWith("verify-")) return ok(input, verifyVerdict("pass"));
+      return ok(input, "Closed");
+    });
+    const result = await runStack({
+      ...options,
+      agents: localAgents,
+      executor: resumed,
+      resume: loadRunState(dir, options.runId),
+    });
+
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    const implement = resumed.inputs.find((input) => input.step.id === "implement-mech");
+    assert.equal(implement?.step.agent, "implementer-local");
+    assert.equal(result.state.plan?.[0].agent, "implementer-local");
   });
 });

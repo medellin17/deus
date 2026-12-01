@@ -48,6 +48,7 @@ void describe("estimateCost", () => {
       "opencode-go/hungerg-free#high",
       "opencode-go/hy4-flash-free#high",
       "tokenharbor/deepseek-v4.1-flash:free",
+      "bonsai/bonsai#xhigh",
     ]) {
       assert.equal(isFreeModel(model), true, model);
       assert.equal(estimateCost(model, tokens(1_000_000, 1_000_000)), 0);

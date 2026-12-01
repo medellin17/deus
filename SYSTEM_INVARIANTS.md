@@ -92,8 +92,8 @@
 
 ## Orchestration C1 — stack roles
 
-- **Rule:** Stack uses exactly `architect`, `planner`, `reviewer`, `implementer`, `verifier`; live agent id is resolved before execution and optional local `role` metadata must match.
-  **Why:** A phase must not silently run under the wrong role or an unavailable agent.
+- **Rule:** Stack uses exactly `architect`, `planner`, `reviewer`, `implementer`, `verifier`; live agent id is resolved before execution and optional local `role` metadata must match. `implementer-local` is an optional executor attached to the implementer phase, not a sixth stack role.
+  **Why:** A phase must not silently run under the wrong role or an unavailable agent, while mechanical cards still need a distinct executor.
   **Check:** `src/__tests__/v2/roles.test.ts` and `registry.test.ts`.
 - **Rule:** Every stack phase except implementer/close receives the read-only overlay; reviewer/verifier cannot edit, shell or spawn subagents.
   **Why:** Review independence and read-only investigation must be enforced by the runner, not only prompt text.
@@ -134,9 +134,9 @@
 
 ## Orchestration C4 — planner and plan review
 
-- **Rule:** StackPlan is a strict 1–8 card schema with unique ids and dependencies only on earlier cards; `PLAN.md` and `plan.json` are deterministic runner-owned artifacts.
-  **Why:** C5 executes a linear card sequence and must not infer agents, permissions or ordering from model prose.
-  **Check:** `src/__tests__/v2/stack-plan.test.ts`.
+- **Rule:** StackPlan is a strict 1–8 card schema with unique ids and dependencies only on earlier cards; `kind?: mechanical|exploratory` is optional (legacy plans have no field), and `PLAN.md`/`plan.json` are deterministic runner-owned artifacts.
+  **Why:** C5 executes a linear card sequence and must not infer agents, permissions or ordering from model prose; printing a default `kind` would break legacy plan hashes.
+  **Check:** `src/__tests__/v2/stack-plan.test.ts` golden bytes/hash test.
 - **Rule:** The stack planner prompt excludes runner-owned `SPEC.md`, `PLAN.md` and `plan.json` from card diffs and clean-git criteria.
   **Why:** These files exist before implementation; treating them as card changes creates impossible acceptance criteria and false rework.
   **Check:** `stack.test.ts` planner prompt assertions and a controlled planner run whose checks do not require a clean git status.
@@ -155,9 +155,12 @@
 
 ## Orchestration C5 — card implementation, gate, verification and close
 
-- **Rule:** Exactly one accepted PLAN card is implemented per `implement-<card-id>` step; cards advance only after verifier `pass`.
-  **Why:** Linear card boundaries keep changes reviewable and make rework/rollback card-local.
-  **Check:** two-card order and close tests in `src/__tests__/v2/stack.test.ts`.
+- **Rule:** Exactly one accepted PLAN card is implemented per `implement-<card-id>` step; cards advance only after verifier `pass`. The step executor is `implementer-local` only for `kind: mechanical` and only while the card is neither escalated nor in verifier rework.
+  **Why:** Linear card boundaries keep changes reviewable, and a local model must not take exploratory work or a card that already failed verify.
+  **Check:** routing and verify-rework tests in `src/__tests__/v2/stack.test.ts`.
+- **Rule:** `cardEscalated` and `escalationFeedback` are separate from `cardRework`/`cardPlanRework`; escalation sets `gateAttempt=0` and disables `requireChanges` for the paid attempt.
+  **Why:** A local block must not consume paid retry budgets, and a local partial diff must not fail the paid call before gate/verifier.
+  **Check:** escalation, gate-retry and no-op tests.
 - **Rule:** Every paid implement/close attempt stores a fresh worktree fingerprint; `requireChanges` ignores `.deus/**`, `SPEC.md`, `PLAN.md` and `plan.json`, but hashes tracked diffs and untracked contents.
   **Why:** Runner-owned documents must not satisfy a change step, and status-only comparison misses edits to already modified files.
   **Check:** idle-card fingerprint test and git fingerprint implementation in `stack.ts`.
@@ -167,9 +170,9 @@
 - **Rule:** Verifier is read-only and receives SPEC, PLAN, bounded diff including untracked file contents, gate evidence and the strict verdict contract; invalid output fails closed.
   **Why:** Independent acceptance needs the actual changed bytes and machine-checkable findings.
   **Check:** verifier prompt/artifact tests and invalid/blocked verdict tests.
-- **Rule:** Card rework is limited to one persisted `cardRework`; findings return to the same implementer, and a second `changes_requested` or any `blocked` stops without close.
-  **Why:** Retry budget and card identity belong to the checkpoint, not model memory.
-  **Check:** one-rework and second-changes tests.
+- **Rule:** Card rework is limited to one persisted `cardRework`; findings return to the same card, and a second `changes_requested` or any `blocked` stops without close. A mechanical card that failed verify is reworked by the paid `implementer`.
+  **Why:** Retry budget and card identity belong to the checkpoint, not model memory; a failed mechanical label is evidence the card was not mechanical.
+  **Check:** one-rework, second-changes and mechanical-verify-rework tests.
 - **Rule:** Close uses implementer without `requireChanges`; the runner writes `close-report.md`, rechecks documents/gate and sets `closedAt` before `succeeded`.
   **Why:** Documentation may already be current, but success still needs runner-owned evidence.
   **Check:** close-without-diff and failed-close resume tests.
@@ -188,18 +191,33 @@
 - **Rule:** `changes_requested + plan` enters `replanning`, not implementer rework; `spec`/`environment` stop the run as `blocked`. `cardPlanRework` and `cardRework` are separate 0→1 budgets per card, and a second plan defect blocks.
   **Why:** Re-running implementer against an impossible card burns budget and can end in a false `pass`.
   **Check:** `runStack defect routing` tests in `src/__tests__/v2/stack.test.ts`.
-- **Rule:** Replanning changes exactly one card: same goal, count, order and ids; all other cards deep-equal. Runner writes `PLAN.md`/`plan.json` only after targeted reviewer `pass`, so the old accepted hash stays valid through a crash.
-  **Why:** A planner must not smuggle a whole-plan rewrite, and a crash must not strand the checkpoint without a valid plan.
-  **Check:** `assertSingleCardRevision` tests, planner-goal-change test and resume tests.
+- **Rule:** Replanning changes exactly one card: same goal, count, order and ids; all other cards deep-equal after ignoring optional `kind`, and the runner writes them back from the accepted plan. Runner writes `PLAN.md`/`plan.json` only after targeted reviewer `pass`, so the old accepted hash stays valid through a crash.
+  **Why:** A planner must not smuggle a whole-plan rewrite or re-tag unrelated cards, and a crash must not strand the checkpoint without a valid plan.
+  **Check:** `assertSingleCardRevision`/`mergeSingleCardRevision` tests, planner-goal-change test and resume tests.
 - **Rule:** The verifier verdict stores `verifiedPlanHash`; a plan change invalidates a previous successful verify step even after `cardRework` reset.
   **Why:** Without it, a post-replan run can reuse a `changes_requested` or `pass` verdict produced against the old plan.
   **Check:** plan-defect routing test asserts a second verifier call.
-- **Rule:** An implementer `BLOCKED` report is one strict JSON object with evidence; prose is not a blocker, invalid blocked JSON fails the phase. `impossible|plan` route to replanning, `spec` to `blocked`, and no partial diff counts as card completion.
-  **Why:** The implementer is a signal source, not the judge; a malformed claim must not be read as progress.
-  **Check:** `src/__tests__/v2/block.test.ts` and BLOCKED routing tests.
+- **Rule:** An implementer `BLOCKED` report is one strict JSON object with evidence; prose is not a blocker, invalid blocked JSON fails the phase. The running executor decides the route: any local block escalates to the paid implementer, a paid `needs-exploration` is treated as `plan`, paid `impossible|plan` route to replanning, paid `spec` to `blocked`, and no partial diff counts as card completion.
+  **Why:** The implementer is a signal source, not the judge; a local model must not diagnose the plan, and a malformed claim must not be read as progress.
+  **Check:** `src/__tests__/v2/block.test.ts` and BLOCKED/escalation routing tests.
 - **Rule:** Legacy checkpoints without `cardPlanRework`/`verifiedPlanHash` read as `0`/unknown; legacy verdicts without `defect` normalize only when read (`pass→none`, `changes_requested→code`, `blocked→environment`).
   **Why:** Old runs must resume, while new agent output stays fail-closed.
   **Check:** legacy C4 checkpoint test and `formatVerdict` legacy test.
+
+## Orchestration C13 — implementer split
+
+- **Rule:** A mechanical card without `implementer-local`, or without a resolvable local model when `--model` is absent, fails before reviewer and before any session on every entry (`planning`, `plan_review`, `implementing`, `replanning`).
+  **Why:** A silent paid fallback would make the cost report lie, and a later phase must not bypass the check.
+  **Check:** A4 tests for planning, plan_review and implementing resume.
+- **Rule:** Routing is `agentFor(card, progress, agents)`: escalated or verify-reworked cards use the paid implementer, mechanical cards use the local executor, everything else is paid. `state.plan[current].agent` is a persisted mirror, rebuilt from the checkpoint route, not an authority.
+  **Why:** Two route sources drift after crashes and agent-list changes.
+  **Check:** stale plan-mirror resume test and routing test.
+- **Rule:** The local model comes from the live agent list (`PlanAgent.model` → `step.model`), not from the workdir registry and not from a silent run fallback. `--model` remains an explicit global override.
+  **Why:** Global agent definitions are valid and must not run on the paid fallback.
+  **Check:** `roles.test.ts` local model test, `model.test.ts` step-model precedence and `pricing.test.ts` free local model.
+- **Rule:** Locals never edit `SPEC.md`/`PLAN.md`/`plan.json`; their prompt has no card-marking step. Any block is a machine JSON `BLOCKED`; `needs-exploration` is accepted only from the local executor.
+  **Why:** Runner-owned document hashes must survive local execution, and a weak model must not fake plan diagnosis.
+  **Check:** `.opencode/agents/implementer-local.md`, BLOCKED parser tests and `assertStackDocumentsUnchanged`.
 
 ## Orchestration C6 — stack CLI, artifacts and safe apply
 

@@ -12,6 +12,8 @@ const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export interface PlanAgent {
   name: string;
   description?: string;
+  /** The agent's own model as `provider/model#variant`, when it defines one. */
+  model?: string;
 }
 
 export interface Plan {

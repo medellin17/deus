@@ -158,11 +158,15 @@ checkpoint выполняется без него. Если исходный run
    run. Невалидный plan/verdict — `failed`, а не implicit pass.
 8. После `pass` runner выполняет карточки линейно. Каждая получает отдельный
    `implement-<card-id>` шаг с утверждёнными SPEC/PLAN и контекстом карточки.
+   `kind: mechanical` исполняет `implementer-local`, остальные — платный
+   `implementer`. Если mechanical-карточке не хватает агента или его модели,
+   run падает `failed` до reviewer и до сессии.
 9. Перед каждой paid-попыткой сохраняется fingerprint worktree. Runner-owned
    `SPEC.md`, `PLAN.md`, `plan.json` и `.deus/**` не считаются изменением карточки;
    пустой diff в git-worktree даёт `step produced no changes`. После plan-rework
    это требование для пересмотренной карточки снимается: дефект был в карточке,
-   а gate и verifier остаются.
+   а gate и verifier остаются. После эскалации локала `requireChanges` тоже
+   снимается: локал мог оставить частичный diff.
 10. После implement запускается существующий gate с baseline. Gate retry имеет
     отдельный лимит попыток и не расходует verifier rework. Verifier получает
     SPEC, PLAN, diff с содержимым новых файлов, gate evidence и строгий verdict
@@ -174,9 +178,13 @@ checkpoint выполняется без него. Если исходный run
       карточку. Это отдельный `cardPlanRework` 0→1, `cardRework` не тратится;
     - `spec`/`environment` — run останавливается `blocked` без planner и кода;
     - `blocked` останавливает run; повторный plan-дефект по карточке — `blocked`.
-12. Implementer может вернуть машинный `BLOCKED` с `defect: impossible|plan|spec`.
-    `impossible`/`plan` уходят в `replanning`, `spec` — в `blocked`; частичный diff
-    не считается выполнением карточки.
+12. Implementer может вернуть машинный `BLOCKED` с `defect: impossible|plan|spec`;
+    локал использует `needs-exploration`. Любой блокер локала — эскалация: та же
+    карточка один раз уходит платному `implementer`, без траты `cardRework` и
+    `cardPlanRework`, с сохранённым `escalationFeedback`. `needs-exploration` от
+    платного трактуется как `plan`; `impossible`/`plan` уходят в `replanning`,
+    `spec` — в `blocked`; частичный diff не считается выполнением карточки.
+    Эскалация сбрасывает `gateAttempt` и не даёт ложный `produced no changes`.
 13. `PLAN.md`/`plan.json` пишет только runner и только после targeted review pass:
     до этого старый принятый план и его hash остаются валидными для resume.
     Planner обязан сохранить goal, порядок, id и все нетронутые карточки; иначе
@@ -194,9 +202,10 @@ reviewer, карточки и close. Незавершённая paid-попыт�
 checkpoint. SPEC/PLAN hashes проверяются перед review, implement, verify, close и
 apply.
 
-StackPlan — отдельная схема карточек `id/title/why/what/how/dependsOn/degradation/checks/rollback`;
-она не использует legacy `PlanStep` и не выбирает агентов сама. Старые
-`build/fix/audit/auto` не меняют поведение.
+StackPlan — отдельная схема карточек `id/title/why/what/how/dependsOn/degradation/checks/rollback`
+плюс optional `kind: mechanical|exploratory`. Она не использует legacy `PlanStep`;
+runner выбирает исполнителя по `kind`, но `PLAN.md` с карточками остаётся
+runner-owned. Старые `build/fix/audit/auto` не меняют поведение.
 
 ## Планировщик
 
@@ -525,8 +534,13 @@ git -C <project> diff <baseCommit>..deus/<runId>
 `verifier`. Они переиспользуют модель `gemini-skills`, но адаптированы для deus:
 runner сохраняет SPEC/PLAN, а reviewer/verifier получают read-only overlay.
 Глобальные agent definitions тоже допустимы — локальные копии не обязательны.
-Stack runner использует эти роли; старые `build/fix/audit` остаются на своих агентах,
-пока шаг не перепривязан через `deus.json.pipelineAgents`.
+
+`implementer-local` — опциональный исполнитель mechanical-карточек, не шестая роль.
+Его модель берётся из live-списка агентов и попадает в `step.model`; без модели и
+без `--model` mechanical-план падает до сессии. Для worktree-прогона файл агента
+должен быть закоммичен: worktree создаётся из HEAD, и незакоммиченный агент в него
+не попадёт. Stack runner использует эти роли; старые `build/fix/audit` остаются на
+своих агентах, пока шаг не перепривязан через `deus.json.pipelineAgents`.
 
 ## Доска задач
 

@@ -15,7 +15,7 @@ import {
   totalCost,
   writeStepArtifact,
 } from "./pipeline.ts";
-import { STACK_ROLES, stackPermissions, type StackRole } from "./roles.ts";
+import { IMPLEMENTER_LOCAL, STACK_ROLES, stackPermissions, type StackAgents, type StackRole } from "./roles.ts";
 import {
   parseStackPlan,
   renderStackPlanMarkdown,
@@ -65,7 +65,7 @@ export interface StackPlanRef {
 
 interface StackCore {
   version: 1;
-  agents: Record<StackRole, string>;
+  agents: StackAgents;
 }
 
 interface ApprovedStackCore extends StackCore {
@@ -81,6 +81,10 @@ interface StackCardProgress {
   cardRework: number;
   /** Planner corrections already used for this card. */
   cardPlanRework: number;
+  /** The local executor blocked; this card is owned by the paid implementer. */
+  cardEscalated?: boolean;
+  /** Local executor's block report, carried into the paid prompt. */
+  escalationFeedback?: string;
   /** Plan hash the latest verifier verdict was produced against. */
   verifiedPlanHash?: string;
   /** Snapshot before the latest implement/close attempt; absent outside git. */
@@ -130,7 +134,7 @@ export type StackState =
 export type StackPhase = StackState["phase"];
 
 export interface RunStackOptions {
-  agents: Record<StackRole, string>;
+  agents: StackAgents;
   task: string;
   runId: string;
   projectDir: string;
@@ -252,6 +256,12 @@ function assertCardProgress(value: Record<string, unknown>): void {
   }
   assertRework(value.cardRework, "cardRework");
   if (value.cardPlanRework !== undefined) assertRework(value.cardPlanRework, "cardPlanRework");
+  if (value.cardEscalated !== undefined && typeof value.cardEscalated !== "boolean") {
+    throw new Error("stack checkpoint cardEscalated must be a boolean");
+  }
+  if (value.escalationFeedback !== undefined) {
+    requiredString(value.escalationFeedback, "stack checkpoint escalationFeedback");
+  }
   if (value.verifiedPlanHash !== undefined && !isHash(value.verifiedPlanHash)) {
     throw new Error("stack checkpoint verifiedPlanHash is invalid");
   }
@@ -284,6 +294,12 @@ function assertStackState(value: unknown): asserts value is StackState {
   if (!isRecord(value.agents)) throw new Error("stack checkpoint agents are missing");
   for (const role of STACK_ROLES) {
     requiredString(value.agents[role], `stack checkpoint agents.${role}`);
+  }
+  if (value.agents.implementerLocal !== undefined) {
+    requiredString(value.agents.implementerLocal, "stack checkpoint agents.implementerLocal");
+  }
+  if (value.agents.implementerLocalModel !== undefined) {
+    requiredString(value.agents.implementerLocalModel, "stack checkpoint agents.implementerLocalModel");
   }
 
   if (value.phase === "discover") return;
@@ -323,6 +339,8 @@ function assertStackState(value: unknown): asserts value is StackState {
       value.currentCard !== undefined ||
       value.cardRework !== undefined ||
       value.cardPlanRework !== undefined ||
+      value.cardEscalated !== undefined ||
+      value.escalationFeedback !== undefined ||
       value.verifiedPlanHash !== undefined ||
       value.gateAttempt !== undefined ||
       value.preCardFingerprint !== undefined ||
@@ -424,6 +442,7 @@ ${specMarkdown}
 - Каждая карточка должна быть отдельно проверяемой и иметь откат.
 - dependsOn может ссылаться только на более раннюю карточку.
 - checks — конкретные команды или проверяемые сценарии. Не выдумывай агентов и права.
+- kind: "mechanical" — только если файлы, образец и проверка уже известны из плана/SPEC; иначе "exploratory". Верни kind в каждой карточке.
 - SPEC.md, PLAN.md и plan.json — runner-owned артефакты. Не включай их в diff карточек и не требуй их отсутствия, неизменности или чистого git status: они появляются до реализации и не являются изменениями карточки.
 - Не добавляй работу вне SPEC.${rework}
 
@@ -431,7 +450,7 @@ ${specMarkdown}
 
 Верни ТОЛЬКО один JSON-объект, без markdown и пояснений:
 
-{"goal":"...","cards":[{"id":"kebab-case","title":"...","why":"...","what":"...","how":["..."],"dependsOn":[],"degradation":"...","checks":["..."],"rollback":"..."}]}`;
+{"goal":"...","cards":[{"id":"kebab-case","title":"...","kind":"mechanical|exploratory","why":"...","what":"...","how":["..."],"dependsOn":[],"degradation":"...","checks":["..."],"rollback":"..."}]}`;
 }
 
 export function buildStackReviewerPrompt(
@@ -470,9 +489,22 @@ export function buildStackImplementPrompt(
   card: StackPlanCard,
   cardIndex: number,
   reworkFeedback?: string,
+  executor: "local" | "paid" = "paid",
+  escalationFeedback?: string,
 ): string {
   const rework = reworkFeedback
     ? `\n\n## Rework verifier findings\n\n${reworkFeedback}\n\nИсправь причину в рамках этой карточки. Верни краткий отчёт о сделанном.`
+    : "";
+  const localRule =
+    executor === "local"
+      ? `
+
+- Ты — локальный исполнитель механической карточки. Если нужна разведка (неизвестный API, формат без описания, перебор вариантов, непонятная ошибка) — остановись и верни ровно один JSON-объект:
+{"status":"blocked","defect":"needs-exploration","card":"${card.id}","evidence":["file:line — факт"],"conflict":"чего не хватает","minimal_fix":"что должен сделать платный исполнитель"}
+Не угадывай API и не пиши заглушки.`
+      : "";
+  const escalation = escalationFeedback
+    ? `\n\n## Escalation feedback\n\n${escalationFeedback}\n\nЛокальный исполнитель не справился с этой карточкой. Учти его evidence, но реши задачу сам.`
     : "";
   return `Ты выполняешь одну карточку утверждённого PLAN stack pipeline.
 
@@ -500,7 +532,7 @@ ${JSON.stringify(card, null, 2)}
 - Изучи текущий diff и существующий код; предыдущие карточки уже могут быть в worktree.
 - Выполни указанные проверки карточки, не удаляй и не отключай тесты ради зелёного результата.
 - Не делай commit/push и не запускай следующий card: runner остановит gate после этой попытки.
-- Если карточка уже реализована предыдущей попыткой, всё равно внеси только необходимые исправления; пустой diff не будет принят.${rework}`;
+- Если карточка уже реализована предыдущей попыткой, всё равно внеси только необходимые исправления; пустой diff не будет принят, если runner не сообщил обратное.${localRule}${rework}${escalation}`;
 }
 
 export function buildStackVerifierPrompt(
@@ -585,8 +617,10 @@ ${feedback || "Карточка признана дефектной."}
 
 - Верни ТОЛЬКО один JSON-объект целого StackPlan: {\"goal\":\"...\",\"cards\":[...]}.
 - Сохрани goal, количество карточек, порядок и id. Измени ровно одну карточку — текущую.
-- Остальные карточки верни байт-в-байт как в текущем PLAN (те же поля и значения).
+- Остальные карточки верни байт-в-байт как в текущем PLAN (те же поля и значения). Не добавляй им kind, если его там не было.
 - Карточка должна стать выполнимой и соответствовать SPEC: acceptance, non-goals, инварианты.
+- kind текущей карточки можно изменить, если она была размечена неверно; сама правка всё равно проходит review.
+- В ответе верни kind у текущей карточки.
 - Не включай runner-owned файлы (SPEC.md, PLAN.md, plan.json) в diff карточки и проверки.
 - Не добавляй новые карточки, не переписывай весь план, не меняй SPEC.
 - Если противоречие в самом SPEC, верни вместо плана: {\"defect\":\"spec\",\"reason\":\"...\"}.`;
@@ -951,19 +985,78 @@ function parseCardPlanResponse(
   return { kind: "plan", plan: parseStackPlan(text) };
 }
 
-function planSteps(plan: StackPlan, agent: string): PlanStep[] {
+function cardKind(card: StackPlanCard): "mechanical" | "exploratory" {
+  return card.kind ?? "exploratory";
+}
+
+/** The single route authority: paid after escalation/rework, local for mechanical. */
+function cardAgent(
+  card: StackPlanCard,
+  progress: { cardEscalated?: boolean; cardRework: number },
+  agents: StackAgents,
+): string {
+  if (progress.cardEscalated === true || progress.cardRework > 0) return agents.implementer;
+  if (cardKind(card) !== "mechanical") return agents.implementer;
+  if (agents.implementerLocal === undefined) {
+    throw new Error(`stack plan card "${card.id}" is mechanical but agent "implementer-local" is not available`);
+  }
+  return agents.implementerLocal;
+}
+
+function planSteps(plan: StackPlan, agents: StackAgents): PlanStep[] {
   return plan.cards.map((card) => ({
     id: card.id,
-    agent,
+    agent: cardAgent(card, { cardRework: 0 }, agents),
     mode: "change",
     task: `${card.title}: ${card.what}`,
   }));
 }
 
 /**
+ * Fails before any session when a mechanical card has no executor. The current
+ * card is skipped once it is escalated or in verifier rework: it already runs
+ * on the paid implementer.
+ */
+function assertMechanicalAgents(
+  plan: StackPlan,
+  agents: StackAgents,
+  modelExplicit: boolean,
+  progress?: { currentCard: number; cardEscalated?: boolean; cardRework: number },
+): void {
+  for (const [index, card] of plan.cards.entries()) {
+    if (cardKind(card) !== "mechanical") continue;
+    if (
+      progress !== undefined &&
+      index === progress.currentCard &&
+      (progress.cardEscalated === true || progress.cardRework > 0)
+    ) {
+      continue;
+    }
+    if (agents.implementerLocal === undefined) {
+      throw new Error(
+        `stack plan card "${card.id}" is mechanical but agent "${IMPLEMENTER_LOCAL}" is not available`,
+      );
+    }
+    if (agents.implementerLocalModel === undefined && !modelExplicit) {
+      throw new Error(
+        `stack plan card "${card.id}" is mechanical but agent "${IMPLEMENTER_LOCAL}" has no model; ` +
+          `set its model or pass --model`,
+      );
+    }
+  }
+}
+
+/**
  * A card rework may revise exactly one card. Order, ids, goal and every other
  * card stay byte-identical, so a planner cannot smuggle in a whole-plan rewrite.
+ * `kind` is ignored for untouched cards: a planner may add the optional tag, but
+ * the merged plan keeps the accepted card verbatim.
  */
+function withoutKind(card: StackPlanCard): Omit<StackPlanCard, "kind"> {
+  const { kind: _kind, ...rest } = card;
+  return rest;
+}
+
 export function assertSingleCardRevision(
   before: StackPlan,
   after: StackPlan,
@@ -989,10 +1082,22 @@ export function assertSingleCardRevision(
       }
       continue;
     }
-    if (!isDeepStrictEqual(newCard, oldCard)) {
+    if (!isDeepStrictEqual(withoutKind(newCard), withoutKind(oldCard))) {
       throw new Error(`card rework changed unrelated card "${oldCard.id}"`);
     }
   }
+}
+
+/** Keeps untouched cards exactly as accepted, even if the planner re-tagged them. */
+export function mergeSingleCardRevision(
+  before: StackPlan,
+  after: StackPlan,
+  cardIndex: number,
+): StackPlan {
+  return {
+    goal: before.goal,
+    cards: before.cards.map((card, index) => (index === cardIndex ? after.cards[index] : card)),
+  };
 }
 
 function writeCardPlanReviewArtifact(
@@ -1297,6 +1402,16 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
     plannerStep(options.agents.planner, ""),
     reviewerStep(options.agents.reviewer, ""),
     { id: "implement", agent: options.agents.implementer, task: "" },
+    ...(options.agents.implementerLocal === undefined
+      ? []
+      : [
+          {
+            id: "implement-local",
+            agent: options.agents.implementerLocal,
+            task: "",
+            model: options.agents.implementerLocalModel,
+          },
+        ]),
     { id: "verify", agent: options.agents.verifier, task: "", permissions: stackPermissions("verifier") },
   ];
   preflightCostCap(
@@ -1379,6 +1494,8 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       currentCard: stack.currentCard,
       cardRework: stack.cardRework,
       cardPlanRework: stack.cardPlanRework ?? 0,
+      cardEscalated: stack.cardEscalated ?? false,
+      escalationFeedback: stack.escalationFeedback,
       verifiedPlanHash: stack.verifiedPlanHash,
       gateAttempt: stack.gateAttempt,
       preCardFingerprint: stack.preCardFingerprint,
@@ -1580,9 +1697,17 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       writeStepArtifact(runDir, index, step, result);
       return finish("failed", result.error);
     }
+    try {
+      assertMechanicalAgents(plan, options.agents, options.modelExplicit === true);
+    } catch (error) {
+      result.status = "failed";
+      result.error = error instanceof Error ? error.message : String(error);
+      writeStepArtifact(runDir, index, step, result);
+      return finish("failed", result.error);
+    }
 
     const planHash = writePlanFiles(state.workDir, plan);
-    state.plan = planSteps(plan, options.agents.implementer);
+    state.plan = planSteps(plan, options.agents);
     state.stack = {
       ...state.stack,
       phase: "plan_review",
@@ -1599,6 +1724,7 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
     try {
       spec = readApprovedSpec(state);
       checkedPlan = readCheckedPlan(state);
+      assertMechanicalAgents(checkedPlan.plan, options.agents, options.modelExplicit === true);
     } catch (error) {
       return finish("failed", error instanceof Error ? error.message : String(error));
     }
@@ -1734,9 +1860,20 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
     const progress = cardProgress();
     const card = checkedPlan.plan.cards[progress.currentCard];
     if (!card) return finish("failed", "stack checkpoint currentCard is outside the accepted PLAN");
+    try {
+      assertMechanicalAgents(checkedPlan.plan, options.agents, options.modelExplicit === true, progress);
+    } catch (error) {
+      return finish("failed", error instanceof Error ? error.message : String(error));
+    }
+    const agent = cardAgent(card, progress, options.agents);
+    if (state.plan === undefined || state.plan.length !== checkedPlan.plan.cards.length) {
+      state.plan = planSteps(checkedPlan.plan, options.agents);
+    }
+    state.plan[progress.currentCard] = { ...state.plan[progress.currentCard], agent };
     const step: PipelineStepDef = {
       id: `implement-${card.id}`,
-      agent: options.agents.implementer,
+      agent,
+      model: agent === options.agents.implementerLocal ? options.agents.implementerLocalModel : undefined,
       task: buildStackImplementPrompt(
         state.task,
         readApprovedSpec(state).text,
@@ -1744,17 +1881,56 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
         card,
         progress.currentCard,
         progress.reworkFeedback,
+        agent === options.agents.implementerLocal ? "local" : "paid",
+        progress.escalationFeedback,
       ),
       permissions: stackPermissions("implementer"),
       gate: true,
       // A revised card may already be satisfied by the existing diff; gate and
-      // verifier still decide, so an empty diff is not itself a failure.
-      requireChanges: progress.cardPlanRework === 0,
+      // verifier still decide, so an empty diff is not itself a failure. The
+      // same applies after escalation: the local executor may have left a diff.
+      requireChanges: progress.cardPlanRework === 0 && progress.cardEscalated !== true,
     };
     const outcome = await runChangeStep(step, progress.gateFeedback ?? "");
     if (outcome.kind === "blocked") {
       const report = outcome.report;
-      if (report.defect === "spec") {
+      const fromLocal =
+        options.agents.implementerLocal !== undefined &&
+        outcome.result.agent === options.agents.implementerLocal;
+      if (fromLocal) {
+        if (progress.cardEscalated === true) {
+          return finish(
+            "failed",
+            `agent "${IMPLEMENTER_LOCAL}" blocked an already escalated card\n\n${formatImplementerBlock(report)}`,
+          );
+        }
+        // The local executor cannot judge the plan; hand the card to the paid
+        // implementer and checkpoint the pending paid call first.
+        outcome.result.status = "failed";
+        outcome.result.error = "escalation pending";
+        const failedIndex = state.steps.findIndex((item) => item.stepId === step.id);
+        writeStepArtifact(runDir, failedIndex, step, outcome.result, "-escalation-pending");
+        state.stack = {
+          ...state.stack,
+          phase: "implementing",
+          currentCard: progress.currentCard,
+          cardEscalated: true,
+          escalationFeedback: formatImplementerBlock(report),
+          gateAttempt: 0,
+          preCardFingerprint: stackFingerprint(state.workDir),
+        };
+        if (state.plan !== undefined) {
+          state.plan[progress.currentCard] = {
+            ...state.plan[progress.currentCard],
+            agent: options.agents.implementer,
+          };
+        }
+        options.onProgress?.({ type: "phase-change", phase: "implementing" });
+        persistRunState(runDir, state);
+        return runStack({ ...options, resume: state, approveSpec: false });
+      }
+      const defect = report.defect === "needs-exploration" ? "plan" : report.defect;
+      if (defect === "spec") {
         return finish("blocked", formatImplementerBlock(report));
       }
       if (progress.cardPlanRework >= 1) {
@@ -1799,6 +1975,8 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       currentCard: completedProgress.currentCard,
       cardRework: completedProgress.cardRework,
       cardPlanRework: completedProgress.cardPlanRework,
+      cardEscalated: completedProgress.cardEscalated,
+      escalationFeedback: completedProgress.escalationFeedback,
       verifiedPlanHash: completedProgress.verifiedPlanHash,
       gateAttempt: completedProgress.gateAttempt,
       preCardFingerprint: completedProgress.preCardFingerprint,
@@ -1868,11 +2046,17 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
 
     try {
       assertSingleCardRevision(checkedPlan.plan, revised, progress.currentCard);
+      revised = mergeSingleCardRevision(checkedPlan.plan, revised, progress.currentCard);
     } catch (error) {
       return finish(
         "blocked",
         `card plan rework rejected: ${error instanceof Error ? error.message : String(error)}`,
       );
+    }
+    try {
+      assertMechanicalAgents(revised, options.agents, options.modelExplicit === true);
+    } catch (error) {
+      return finish("failed", error instanceof Error ? error.message : String(error));
     }
 
     const revisedMarkdown = renderStackPlanMarkdown(revised);
@@ -1930,7 +2114,7 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
     }
 
     const planHash = writePlanFiles(state.workDir, revised);
-    state.plan = planSteps(revised, options.agents.implementer);
+    state.plan = planSteps(revised, options.agents);
     state.stack = {
       ...state.stack,
       phase: "implementing",
@@ -1938,10 +2122,12 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       currentCard: progress.currentCard,
       cardRework: 0,
       cardPlanRework: 1,
+      cardEscalated: false,
       verifiedPlanHash: undefined,
       gateAttempt: 0,
       preCardFingerprint: stackFingerprint(state.workDir),
       reworkFeedback: undefined,
+      escalationFeedback: undefined,
       gateFeedback: undefined,
     };
     options.onProgress?.({ type: "phase-change", phase: "implementing" });
@@ -2077,8 +2263,15 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
         gateAttempt: 0,
         preCardFingerprint: stackFingerprint(state.workDir),
         reworkFeedback: formatVerdict(verdict),
+        escalationFeedback: undefined,
         gateFeedback: undefined,
       };
+      if (state.plan !== undefined) {
+        state.plan[progress.currentCard] = {
+          ...state.plan[progress.currentCard],
+          agent: options.agents.implementer,
+        };
+      }
       options.onProgress?.({ type: "phase-change", phase: "implementing" });
       persistRunState(runDir, state);
       return runStack({ ...options, resume: state, approveSpec: false });
@@ -2091,10 +2284,12 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       currentCard: lastCard ? progress.currentCard : progress.currentCard + 1,
       cardRework: 0,
       cardPlanRework: 0,
+      cardEscalated: false,
       verifiedPlanHash: undefined,
       gateAttempt: 0,
       preCardFingerprint: stackFingerprint(state.workDir),
       reworkFeedback: undefined,
+      escalationFeedback: undefined,
       gateFeedback: undefined,
       ...(lastCard ? { closedAt: undefined } : {}),
     };

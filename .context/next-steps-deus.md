@@ -103,18 +103,22 @@ Planner prompt явно исключает runner-owned `SPEC.md`, `PLAN.md`, `p
 - Evidence: `.context/code-verification-report-defect-class.md`.
 - Live provider-прогон не выполнялся: сценарии покрыты детерминированным executor.
 
-## Implementer split: plan review fail
+## Implementer split: реализован
 
-- Активная задача: `SPEC.md` / `PLAN.md` в корне `deus` (`2026-12-01-implementer-split`).
-- `kind: mechanical|exploratory`, опциональный `implementer-local`, эскалация
-  `needs-exploration` без траты rework.
-- Независимый review: **fail**, 9 `[Major]` (M1–M9) и 9 `[Minor]`.
-- Отчёт: `tasks/2026-12-01-implementer-split/plan-review-report.md`.
-- Следующий шаг: закрыть M1–M9 правками SPEC/PLAN до кода; главное — legacy
-  plan-rework с optional `kind` (M1), один источник маршрута (M2), A4 на resume
-  (M3), класс BLOCKED по фактическому агенту (M4), источник модели локала (M5),
-  сброс `gateAttempt` при эскалации (M6), fingerprint после локала (M7),
-  владелец перехода (M8), противоречия C1/C4/C5/C12 (M9).
+- `kind: mechanical|exploratory` в StackPlan; legacy-планы без поля читаются
+  байт-в-байт.
+- `implementer-local` — опциональный исполнитель mechanical-карточек; маршрут
+  считает `agentFor`, `state.plan` — зеркало.
+- Любой BLOCKED локала эскалирует карточку платному `implementer` один раз без
+  траты `cardRework`/`cardPlanRework`; `gateAttempt` и `requireChanges`
+  сбрасываются, `escalationFeedback` уходит в промпт.
+- A4 (нет агента/модели локала) падает до reviewer и до сессии на всех входах.
+- Модель локала берётся из live-списка и кладётся в `step.model`; `bonsai/bonsai`
+  считается free model.
+- Проверки: typecheck 0, full suite 695/695, stack 57/57.
+- Evidence: `.context/code-verification-report-implementer-split.md`.
+- Отчёты review: `tasks/2026-12-01-implementer-split/plan-review-report*.md`.
+- Live-прогон локальной модели не выполнялся; сценарии покрыты `FakeExecutor`.
 
 Следующая отдельная SPEC — `workspace.path`, `budget` и runtime `reports_to`;
 после неё вернуться к отложенным follow-up.

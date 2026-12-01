@@ -8,6 +8,8 @@ const MAX_TEXT_CHARS = 4_000;
 const MAX_LIST_ITEMS = 20;
 const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
+export type StackPlanKind = "mechanical" | "exploratory";
+
 export interface StackPlanCard {
   id: string;
   title: string;
@@ -18,6 +20,8 @@ export interface StackPlanCard {
   degradation: string;
   checks: string[];
   rollback: string;
+  /** Optional for legacy plans; routing reads `kind ?? "exploratory"`. */
+  kind?: StackPlanKind;
 }
 
 export interface StackPlan {
@@ -110,6 +114,12 @@ export function validateStackPlan(value: unknown): StackPlan {
       }),
       rollback: requiredString(raw.rollback, `${where}.rollback`, MAX_TEXT_CHARS),
     };
+    if (raw.kind !== undefined) {
+      if (raw.kind !== "mechanical" && raw.kind !== "exploratory") {
+        throw new Error(`${where}.kind must be "mechanical" or "exploratory"`);
+      }
+      card.kind = raw.kind;
+    }
     seen.add(id);
     cards.push(card);
   }
@@ -146,6 +156,7 @@ export function renderStackPlanMarkdown(plan: StackPlan): string {
       `### C${index + 1}. ${card.title}`,
       "",
       `- ID: \`${card.id}\``,
+      ...(card.kind === undefined ? [] : [`- Тип: ${card.kind}`]),
       `- Зачем: ${card.why}`,
       `- Что: ${card.what}`,
       "- Как:",

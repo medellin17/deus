@@ -1,6 +1,6 @@
 import { stripJsonFence } from "./verdict.ts";
 
-export type ImplementerBlockDefect = "impossible" | "plan" | "spec";
+export type ImplementerBlockDefect = "impossible" | "plan" | "spec" | "needs-exploration";
 
 /** Machine-readable conflict report from the implementer. */
 export interface ImplementerBlock {
@@ -55,8 +55,15 @@ export function parseImplementerBlock(text: string): ImplementerBlock | undefine
   if (!isRecord(raw) || raw.status !== "blocked") return undefined;
 
   const defect = raw.defect;
-  if (defect !== "impossible" && defect !== "plan" && defect !== "spec") {
-    throw new Error('implementer blocked defect must be "impossible", "plan" or "spec"');
+  if (
+    defect !== "impossible" &&
+    defect !== "plan" &&
+    defect !== "spec" &&
+    defect !== "needs-exploration"
+  ) {
+    throw new Error(
+      'implementer blocked defect must be "impossible", "plan", "spec" or "needs-exploration"',
+    );
   }
   if (!Array.isArray(raw.evidence) || raw.evidence.length === 0) {
     throw new Error("implementer blocked evidence must be a non-empty array");

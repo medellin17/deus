@@ -1,4 +1,5 @@
 import assert from "node:assert";
+import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
 
 import {
@@ -96,5 +97,41 @@ void describe("stack plan rendering", () => {
     assert.match(markdown, /- Откат: Revert the validation commit/);
     assert.equal(renderStackPlanMarkdown(parsed), markdown);
     assert.equal(serializeStackPlan(parsed), `${JSON.stringify(parsed, null, 2)}\n`);
+  });
+
+  void it("keeps legacy plan bytes and hash identical without kind", () => {
+    const markdown = renderStackPlanMarkdown(validateStackPlan(plan()));
+    const golden =
+      "# PLAN: Harden config loading\n\n## Goal\n\nHarden config loading\n\n## Cards\n\n" +
+      "### C1. Inspect loader\n\n- ID: `inspect`\n- Зачем: Find the current parsing path\n" +
+      "- Что: Map inputs and failure behavior\n- Как:\n1. Read config.ts\n2. List callers\n" +
+      "- Зависимости: нет\n- Деградация: No behavior changes\n- Как проверить:\n" +
+      "  - Existing config tests pass\n- Откат: No changes to revert\n\n" +
+      "### C2. Implement validation\n\n- ID: `implement`\n- Зачем: Reject malformed input\n" +
+      "- Что: Validate before use\n- Как:\n1. Add schema checks\n2. Add regression tests\n" +
+      "- Зависимости: inspect\n- Деградация: Invalid configs fail early\n- Как проверить:\n" +
+      "  - npm test\n  - npm run typecheck\n- Откат: Revert the validation commit\n";
+    assert.equal(markdown, golden);
+    assert.equal(
+      createHash("sha256").update(markdown).digest("hex"),
+      "069cf935950ba064c50c5f2cc5deeeb3f71287477bebeee12e7c92aa5c2ad4c3",
+    );
+  });
+
+  void it("renders kind only when the card carries it", () => {
+    const raw = plan() as { cards: Array<Record<string, unknown>> };
+    raw.cards[0].kind = "mechanical";
+    raw.cards[1].kind = "exploratory";
+    const parsed = validateStackPlan(raw);
+    assert.equal(parsed.cards[0].kind, "mechanical");
+    const markdown = renderStackPlanMarkdown(parsed);
+    assert.match(markdown, /- ID: `inspect`\n- Тип: mechanical\n- Зачем:/);
+    assert.match(markdown, /- ID: `implement`\n- Тип: exploratory\n- Зачем:/);
+  });
+
+  void it("rejects an unknown kind instead of guessing exploratory", () => {
+    const raw = plan() as { cards: Array<Record<string, unknown>> };
+    raw.cards[0].kind = "fast";
+    assert.throws(() => validateStackPlan(raw), /kind must be/);
   });
 });

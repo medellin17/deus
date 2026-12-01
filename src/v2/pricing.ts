@@ -26,6 +26,7 @@ const FREE_MODELS = new Set([
   "opencode-go/hungerg-free",
   "opencode-go/hy4-flash-free",
   "tokenharbor/deepseek-v4.1-flash:free",
+  "bonsai/bonsai",
 ]);
 
 function withoutVariant(model: string): string {

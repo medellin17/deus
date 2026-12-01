@@ -23,7 +23,7 @@ function toPlanAgents(agents: AgentInfo[]): PlanAgent[] {
     const key = agent.id.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    result.push({ name: agent.id, description: agent.description });
+    result.push({ name: agent.id, description: agent.description, model: modelRef(agent.model) });
   }
 
   return result;

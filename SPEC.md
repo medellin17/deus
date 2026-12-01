@@ -1,7 +1,7 @@
 # SPEC: Implementer split — локальная модель на механические карточки
 
 > Task: 2026-12-01-implementer-split
-> Status: active
+> Status: implemented
 > Дата: 2026-12-01
 > Проект: deus V2 runner (`src/v2`)
 > Референс: `gemini-skills` — `opencode/agents/implementer-local.md`,
@@ -41,10 +41,11 @@
 3. `cardRework`, `cardPlanRework` и `team-max-attempts` не расходуются.
 4. Второй блокер уже от платного исполнителя идёт по существующим веткам.
 
-### S4. Проект без локального агента
+### S4. Проект без локального агента или модели
 
-1. План содержит `kind: mechanical`, но агента `implementer-local` нет.
-2. Runner останавливается с внятной ошибкой на этапе принятия плана.
+1. План содержит `kind: mechanical`, но агента `implementer-local` нет или у него
+   нет модели (а `--model` не задан).
+2. Runner останавливается с внятной ошибкой до reviewer и до сессии.
 3. Молчаливого фолбэка на платную модель нет: иначе «экономия» превращается в
    ложь в отчёте.
 
@@ -62,20 +63,33 @@
 - `renderStackPlanMarkdown` печатает `- Тип: mechanical|exploratory` только если
   поле задано, чтобы метка была видна в `PLAN.md` и участвовала в хеше.
 - Неизвестное значение `kind` — ошибка парсера, а не молчаливый exploratory.
+- Card-rework: нетронутые карточки сравниваются без учёта `kind` и пишутся в
+  новый план из старого объекта, поэтому planner не может добавить им метку.
+  Пересматриваемая карточка может изменить `kind`; смена только `kind` допустима
+  как переклассификация, но всё равно проходит targeted review и тратит
+  `cardPlanRework`.
 
 ### R2. Резолв агентов
 
 - `resolveStackAgents` возвращает `StackAgents`: прежний
-  `Record<StackRole, string>` плюс опциональный `implementerLocal`.
-- `implementer-local` подхватывается, если живой агент с таким именем есть.
-- Отсутствие агента не ломает проекты, где нет механических карточек.
+  `Record<StackRole, string>` плюс `implementerLocal?: string` и
+  `implementerLocalModel?: string`.
+- `implementer-local` подхватывается, если живой агент с таким именем есть;
+  сравнение имён регистронезависимое, сохраняется фактический id.
+- Модель локала берётся из живого списка агентов (`AgentRef.model`), а не из
+  `workdir/.opencode/agents`: глобальный агент тоже должен получать свою модель.
+- Если локала нет, ключи `implementerLocal`/`implementerLocalModel` не
+  добавляются. Отсутствие агента не ломает проекты без mechanical-карточек.
 
 ### R3. Маршрутизация
 
-- `planSteps(plan, agents)` выбирает агента по `card.kind` и пишет его в
-  `state.plan`, который персистится в чекпоинте.
-- Resume берёт агента из сохранённого `state.plan`, а не пересчитывает маршрут
-  из CLI-опций: эскалация или смена `kind` не должны теряться после падения.
+- Единственный источник маршрута — чистая функция
+  `agentFor(card, progress, agents)`; `state.plan[current].agent` — только
+  персистимое зеркало для артефактов, записываемое тем же `persistRunState`.
+- Resume пересчитывает маршрут из чекпоинта; если `state.plan` отсутствует или
+  расходится, зеркало пересобирается, а не используется как истина.
+- Если маршрут требует локала, а `implementerLocal`/`implementerLocalModel` нет —
+  `failed` до создания сессии, без молчаливого фолбэка на платную модель.
 - Карточка, пересмотренная `planner` после блокера, маршрутизируется заново по
   новому `kind`.
 - Провал verify по карточке `mechanical` — сигнал, что она не была механической:
@@ -87,10 +101,16 @@
   `implementer`, но с новым классом `defect: "needs-exploration"` вместо
   `impossible|plan|spec`. Текстовый `BLOCKED: needs-exploration` не парсится —
   второго формата и второго парсера нет.
-- Runner трактует этот класс как эскалацию, а не как дефект плана.
+- Класс проверяется по фактическому исполнителю (`outcome.result.agent`), а не
+  по `step.agent` или `card.kind`. Любой `BLOCKED` от локала — эскалация:
+  `spec`/`plan`/`impossible` от локала не тратят planner и не останавливают run,
+  а сохраняются в feedback для платного исполнителя.
 - Платный `implementer` такого класса не возвращает; если вернул — это
   `plan-defect` (уходит в `replanning`).
-- Невалидный `BLOCKED` от локала валит фазу, как и раньше (fail-closed).
+- Промпт implementer параметризован фактическим исполнителем: правило
+  `needs-exploration` печатается только для `implementer-local`.
+- Невалидный `BLOCKED` (битый JSON, пустой evidence) валит фазу, как и раньше
+  (fail-closed).
 
 ### R5. Права и бюджет
 
@@ -99,6 +119,12 @@
 - Эскалация не увеличивает `cardRework`, `cardPlanRework` и
   `team-max-attempts`. Шаговый `attempt` растёт, потому что это счётчик
   исполнений шага, а не бюджет карточки.
+- Эскалация сбрасывает `gateAttempt` в `0`, чтобы платный исполнитель получил
+  собственный gate-retry, и снимает `requireChanges` для этой попытки: локал
+  мог уже изменить файлы, и пустой diff платного не должен падать до gate.
+- `escalationFeedback` хранит evidence/conflict локала и добавляется в промпт
+  платной попытки; сбрасывается при переходе на следующую карточку, после
+  plan-rework и при verify-rework.
 - Локальная модель считается нулевой стоимости в pricing (`bonsai/bonsai` →
   `FREE_MODELS`). Иначе `--max-cost` валит каждый локальный шаг как unknown cost,
   хотя реального счёта нет.
@@ -108,38 +134,52 @@
 ### R6. Агент в проекте
 
 - В `deus` добавляется `.opencode/agents/implementer-local.md` с контрактом из
-  `gemini-skills`: только `kind: mechanical`, `BLOCKED: needs-exploration` в
-  JSON-форме, без правок SPEC/PLAN.
-- Модель локала задаётся в frontmatter агента (`bonsai/bonsai#xhigh`), а не
-  хардкодится в runner. Явный `--model` по-прежнему переопределяет все шаги —
-  это существующее поведение model policy.
+  `gemini-skills`, но без шага «отметить карточку в PLAN.md»: локал не правит
+  SPEC/PLAN/plan.json. `BLOCKED` — JSON-форма `needs-exploration`.
+- `role` не задаётся: иначе default model profile подменит frontmatter-модель на
+  платную.
+- Модель локала (`bonsai/bonsai#xhigh`) приходит из живого списка агентов и
+  кладётся в `step.model`. Явный `--model` по-прежнему переопределяет все шаги.
+  Если модели нет и `--model` не задан — `failed`, а не run-fallback.
+- Для worktree-прогона файл агента должен быть закоммичен: worktree создаётся из
+  HEAD. Smoke с незакоммиченным файлом не является evidence A1.
 
 ### 3.1 Состояние и переходы
 
-`StackCardProgress` получает `cardEscalated?: boolean`; legacy-чекпоинт без поля
-читается как `false`. Маршрут одной функции:
+`StackCardProgress` получает `cardEscalated?: boolean` и
+`escalationFeedback?: string`; legacy-чекпоинт без полей читается как `false` и
+`undefined`. Невалидный `cardEscalated` (строка, число) — ошибка чекпоинта.
+Маршрут — одна функция:
 
 ```
-agent(card) =
-  cardEscalated || cardRework > 0 ? implementer
-  : card.kind === "mechanical" ? implementer-local
-  : implementer
+agentFor(card, progress, agents) =
+  progress.cardEscalated || progress.cardRework > 0 ? agents.implementer
+  : (card.kind ?? "exploratory") === "mechanical" ? agents.implementerLocal
+  : agents.implementer
 ```
 
 ```
-implementing(local) --BLOCKED needs-exploration--> implementing(paid), cardEscalated=true
+implementing(local) --BLOCKED (любой класс)--> implementing(paid)
+    cardEscalated=true, gateAttempt=0, escalationFeedback=<отчёт локала>
+implementing(paid)  --BLOCKED needs-exploration--> replanning (как plan)
 implementing(paid)  --BLOCKED impossible|plan--> replanning
 implementing(paid)  --BLOCKED spec--> blocked
 verifying --changes_requested+code--> implementing(paid), cardRework=1
 replanning --targeted review pass--> implementing(cardEscalated=false, маршрут по новому kind)
-next card --> cardEscalated=false
+next card --> cardEscalated=false, escalationFeedback=undefined
 ```
 
-- Перед платным вызовом шаг помечается `failed` с `escalation pending` и
-  чекпоинтится: падение между чекпоинтом и сессией не должно считать карточку
-  выполненной или снова запускать локала.
-- `state.plan` — персистентный маршрут: эскалация обновляет запись этой карточки
-  в том же чекпоинте, что и `cardEscalated`.
+- Переход эскалации принадлежит ветке `implementing`, а не `runChangeStep`.
+  `runChangeStep` возвращает `blocked` с фактическим результатом; caller
+  проверяет `outcome.result.agent` и выполняет переход.
+- Перед платным вызовом тот же результат помечается `failed` с
+  `escalation pending`, чекпоинтится и получает отдельный
+  `-escalation-pending` artifact: падение между чекпоинтом и сессией не должно
+  считать карточку выполненной или снова запускать локала.
+- `state.plan[current].agent` — зеркало `agentFor`, а не источник правды;
+  эскалация обновляет его в том же `persistRunState`, что и `cardEscalated`.
+- `requireChanges` для эскалированной карточки выключен: локал мог оставить diff,
+  и пустой дополнительный diff платного не должен падать до gate/verifier.
 - Единственный писатель состояния — `runStack`; отдельного модуля состояния нет.
 - Запрещённое состояние: `cardEscalated=true` и одновременно маршрут на локала.
 
@@ -147,12 +187,13 @@ next card --> cardEscalated=false
 
 | ID | Критерий | Evidence |
 |---|---|---|
-| A1 | Карточка `mechanical` исполняется `implementer-local` | stack-run в фикстуре, `card-01-*.md` содержит агента |
+| A1 | Карточка `mechanical` исполняется `implementer-local` | stack-run в фикстуре, `card-01-*.md` содержит агента и его модель |
 | A2 | Карточка `exploratory` и карточка без `kind` идут в `implementer` | тот же прогон, второй card artifact |
-| A3 | `needs-exploration` эскалирует один раз, не тратит rework и переживает resume | unit-тест на переход состояния + resume |
-| A4 | План с `mechanical` без агента `implementer-local` падает с понятной ошибкой сразу после парсинга плана, до reviewer | unit-тест `planning`/`replanning`, exit `failed` |
-| A5 | Старый `plan.json`/`PLAN.md` без `kind` читается и резюмится байт-в-байт | unit-тест парсера + `readCheckedPlan` |
+| A3 | `needs-exploration` эскалирует один раз, не тратит rework, переживает resume и даёт платному свой gate-retry | unit-тесты перехода, resume и локального gate fail |
+| A4 | `mechanical` без агента или без модели локала падает с понятной ошибкой до reviewer и до сессии, включая resume-пути | unit-тесты `planning`, `plan_review`, `implementing`, `replanning` |
+| A5 | Старый `plan.json`/`PLAN.md` без `kind` читается байт-в-байт, а legacy card-rework не отвергается из-за добавленной метки | golden fixture + тест legacy-ревизии |
 | A6 | `npm run typecheck` и `npm test` зелёные | вывод команд |
+| A7 | Модель локала берётся из живого списка, а не из workdir-реестра; без модели нет тихого фолбэка | unit-тест `resolveStepModel`/`resolveStackAgents` |
 
 ## 5. Non-goals
 

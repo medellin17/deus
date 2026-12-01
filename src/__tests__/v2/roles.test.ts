@@ -55,6 +55,28 @@ void describe("stack roles", () => {
     });
   });
 
+  void it("resolves an optional local executor with its live model", () => {
+    const live = [...agents(), { name: "Implementer-Local", model: "bonsai/bonsai#xhigh" }];
+    const resolved = resolveStackAgents(live);
+    assert.equal(resolved.implementerLocal, "Implementer-Local");
+    assert.equal(resolved.implementerLocalModel, "bonsai/bonsai#xhigh");
+    assert.equal("implementerLocal" in resolveStackAgents(agents()), false);
+  });
+
+  void it("does not apply the five-role metadata check to the local executor", () => {
+    const dir = tempDir();
+    fs.mkdirSync(path.join(dir, ".opencode", "agents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, ".opencode", "agents", "implementer-local.md"),
+      "---\nrole: worker\nmodel: bonsai/bonsai#xhigh\n---\n",
+    );
+    const resolved = resolveStackAgents(
+      [...agents(), { name: "implementer-local" }],
+      loadRegistry(dir),
+    );
+    assert.equal(resolved.implementerLocal, "implementer-local");
+  });
+
   void it("fails before execution when a role is unavailable", () => {
     assert.throws(
       () => resolveStackAgents(agents().filter((agent) => agent.name !== "verifier")),
