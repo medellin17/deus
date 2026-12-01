@@ -5,7 +5,7 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { agentModel, clampBudget, loadRegistry } from "../../v2/registry.ts";
+import { agentModel, agentPolicies, clampBudget, loadRegistry } from "../../v2/registry.ts";
 
 const tempDirs: string[] = [];
 
@@ -288,5 +288,36 @@ void describe("clampBudget", () => {
     assert.deepEqual(clampBudget({ maxCost: 0.1 }, 0.2), { maxCost: 0.1 });
     assert.deepEqual(clampBudget({ maxCost: 0.5 }, undefined), { maxCost: 0.5 });
     assert.equal(clampBudget(undefined, 0.2), undefined);
+  });
+});
+void describe("agentPolicies", () => {
+  void it("exposes workspace and budget from the workdir registry", () => {
+    const dir = tempDir();
+    writeAgent(
+      dir,
+      "scoped",
+      ["workspace: services/api", "budget:", "  maxCost: 0.5", "  maxSteps: 3"].join("\n"),
+    );
+    writeAgent(dir, "plain", "role: worker");
+
+    const policies = agentPolicies(loadRegistry(dir));
+
+    assert.deepEqual(policies.workspaceFor("scoped"), { kind: "path", path: "services/api" });
+    assert.deepEqual(policies.budgetFor("scoped"), { maxCost: 0.5, maxSteps: 3 });
+    assert.deepEqual(policies.workspaceFor("plain"), { kind: "inherit" });
+    assert.equal(policies.budgetFor("plain"), undefined);
+    assert.equal(policies.workspaceFor("global"), undefined);
+  });
+
+  void it("reports unique agents missing from the registry", () => {
+    const dir = tempDir();
+    writeAgent(dir, "build", "role: worker");
+    const policies = agentPolicies(loadRegistry(dir));
+
+    assert.deepEqual(policies.missing(["build", "plan", "plan", "", "global", "global"]), [
+      "plan",
+      "global",
+    ]);
+    assert.deepEqual(policies.missing([]), []);
   });
 });

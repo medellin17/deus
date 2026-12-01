@@ -51,7 +51,7 @@ import {
   registerLeadSession,
   runWave,
 } from "./wake.ts";
-import { loadRegistry, agentModel } from "./registry.ts";
+import { loadRegistry, agentModel, agentPolicies } from "./registry.ts";
 import type { ApplyResult, PipelineStepDef, PlanStep, RunState } from "./types.ts";
 import { acquireProjectLock } from "./lock.ts";
 import { prepareWorkdir, removeWorkdir } from "./worktree.ts";
@@ -2031,6 +2031,14 @@ async function main(): Promise<void> {
     pipelineName === "stack"
       ? resolveStackAgents(await loadAgents(client, workDir, { signal: controller.signal }), registry)
       : undefined;
+  const policies = agentPolicies(registry);
+  for (const agent of policies.missing([
+    ...(stackAgents ? STACK_ROLES.map((role) => stackAgents[role]) : []),
+    ...(stackAgents?.implementerLocal ? [stackAgents.implementerLocal] : []),
+    ...steps.map((step) => step.agent),
+  ])) {
+    log(`agent "${agent}" has no entry in .opencode/agents; workspace and budget are not applied`);
+  }
   const activeStepModels = staticSteps === undefined ? undefined : config.stepModels;
   const activeProfile =
     staticSteps === undefined && pipelineName !== "stack" ? undefined : modelProfile;
@@ -2065,6 +2073,7 @@ async function main(): Promise<void> {
     policy: loadPolicy(resolvePolicyPath(options, config, projectDir)),
     keepSessions: true,
     onLog: log,
+    workspaceFor: policies.workspaceFor,
   });
 
   if (options.fromPlan) {
@@ -2107,6 +2116,8 @@ async function main(): Promise<void> {
           checks,
           baseline,
           executor,
+          budgetFor: policies.budgetFor,
+          onLog: log,
           resume: state,
           approveSpec: options.approveSpec,
           modelFor,

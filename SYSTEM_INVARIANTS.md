@@ -219,6 +219,27 @@
   **Why:** Runner-owned document hashes must survive local execution, and a weak model must not fake plan diagnosis.
   **Check:** `.opencode/agents/implementer-local.md`, BLOCKED parser tests and `assertStackDocumentsUnchanged`.
 
+## Orchestration C14 — agent workspace and budget
+
+- **Rule:** `workspace: <path>` sets the session cwd to `<workDir>/<path>`, validated with `realpath` and containment before `session.create`; a missing directory, a file, or a symlink escape fails the step before any session and costs nothing.
+  **Why:** A field that silently changes nothing makes the agent header lie, and a pre-session failure must not poison `--max-cost` or per-agent budgets.
+  **Check:** `workspace.test.ts` and the pre-session executor test (`cost: 0`, `costKnown: true`).
+- **Rule:** `workspace: read-only` on a write-enabled step fails before the session; a read-only step is an overlay with `edit * deny` and no wider `edit`/`shell` rule, so `deny *` plus a narrow `allow` is still write. `step.workspace` overrides the agent policy, and the apply resolver uses `inherit`.
+  **Why:** `read-only` must not be bypassed by a narrow allow, and conflict resolution must run where the merge happens.
+  **Check:** `isWriteStep` tests, the two read-only executor tests and the apply resolver assertion.
+- **Rule:** Per-agent `budget.maxCost`/`maxSteps` apply only in stack; the effective cost cap is `clampBudget(agent, run cap)`, checked before each session. Exceeding it fails the run with the agent, spend and cap in the reason. The limit is soft: one session may overshoot, and the first session on an unknown-price model is a probe.
+  **Why:** A per-agent claim that can raise the run ceiling would defeat `--max-cost`, and a hard post-session stop would kill a card that already passed.
+  **Check:** budget stop, lower-agent-cap and clamp tests.
+- **Rule:** `state.stack.agentUsage` is written by `executeStackStep` per attempt, before a retry can overwrite the step entry. Only `sessionID !== ""` counts a session, and `recordAgentUsage` uses `isCostKnown` of the attempt, not `isStepCostKnown` with a foreign `priorCost`.
+  **Why:** Escalation rewrites the card entry, so deriving spend from `state.steps` charges the local model's cost to the paid one and can stop the wrong agent.
+  **Check:** escalation attribution tests, local-unknown/paid-known test and the pre-session resume test.
+- **Rule:** A legacy checkpoint without `agentUsage` is rebuilt from `state.steps` with a warning; cost and sessions are approximate because escalation has already rewritten the entry.
+  **Why:** Old runs must resume, but their attribution cannot be reconstructed exactly.
+  **Check:** legacy rebuild test.
+- **Rule:** `reports_to` stays validated metadata: target exists, no cycles, depth ≤ 2. No runtime routing exists until sub-orchestrators run inside a deus run.
+  **Why:** Two route sources would drift, and a consumer cannot be verified before the hierarchy exists.
+  **Check:** `registry.test.ts` reports_to tests; README «Реестр агентов».
+
 ## Orchestration C6 — stack CLI, artifacts and safe apply
 
 - **Rule:** `run.md` records stack phase, SPEC/PLAN hashes, accepted plan, current card, rework counters, close timestamp and the latest structured verdict; the step table includes each verdict. Legacy summaries remain readable.

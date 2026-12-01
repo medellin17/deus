@@ -147,6 +147,30 @@ void describe("runPipeline", () => {
     assert.equal(persisted.steps[1].text, "out-two");
   });
 
+  void it("prints the session cwd only for a path workspace", async () => {
+    const steps: PipelineStepDef[] = [
+      { id: "scoped", agent: "a", task: "x" },
+      { id: "plain", agent: "b", task: "y" },
+    ];
+    const executor = new FakeExecutor((input) => ({
+      ...ok(input, `out-${input.step.id}`),
+      cwd: input.step.id === "scoped" ? "/work/services/api" : undefined,
+    }));
+    const options = baseOptions(steps, executor);
+
+    await runPipeline(options);
+
+    const runDir = runDirFor(options.projectDir, options.runId);
+    assert.match(
+      fs.readFileSync(path.join(runDir, "step-00-scoped.md"), "utf-8"),
+      /- Cwd: `\/work\/services\/api`/,
+    );
+    assert.doesNotMatch(
+      fs.readFileSync(path.join(runDir, "step-01-plain.md"), "utf-8"),
+      /- Cwd:/,
+    );
+  });
+
   void it("stops on failure and resumes without repeating succeeded steps", async () => {
     const steps: PipelineStepDef[] = [
       { id: "one", agent: "a", task: "First" },

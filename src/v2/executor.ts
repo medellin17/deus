@@ -18,6 +18,8 @@ import {
 } from "./http.ts";
 import { decidePermission, DEFAULT_POLICY, type PermissionPolicy } from "./permissions.ts";
 import { resolveCost } from "./pricing.ts";
+import type { AgentWorkspace } from "./registry.ts";
+import { isWriteStep, resolveSessionDirectory } from "./workspace.ts";
 import type {
   Executor,
   ExecutorInput,
@@ -73,6 +75,8 @@ export interface SessionExecutorOptions {
   cleanupTimeoutMs?: number;
   /** Per-step model override; the run-level model stays the fallback. */
   modelFor?: (step: PipelineStepDef) => string | undefined;
+  /** Workspace policy per agent from the run's registry; absent means inherit. */
+  workspaceFor?: (agent: string) => AgentWorkspace | undefined;
 }
 
 function isAssistant(message: SessionMessageInfo): message is SessionMessageAssistant {
@@ -119,7 +123,7 @@ export class SessionExecutor implements Executor {
       | "cleanupTimeoutMs"
     >
   > &
-    Pick<SessionExecutorOptions, "onLog" | "modelFor">;
+    Pick<SessionExecutorOptions, "onLog" | "modelFor" | "workspaceFor">;
 
   constructor(client: OpenCodeClient, options: SessionExecutorOptions) {
     this.client = client;
@@ -132,6 +136,7 @@ export class SessionExecutor implements Executor {
       cleanupTimeoutMs: options.cleanupTimeoutMs ?? DEFAULT_CLEANUP_TIMEOUT_MS,
       onLog: options.onLog,
       modelFor: options.modelFor,
+      workspaceFor: options.workspaceFor,
     };
   }
 
@@ -194,13 +199,21 @@ export class SessionExecutor implements Executor {
     };
 
     try {
+      const workspace = input.step.workspace ?? this.options.workspaceFor?.(input.step.agent);
+      const directory = resolveSessionDirectory(input.workDir, workspace, input.step.agent);
+      if (workspace?.kind === "read-only" && isWriteStep(input.step)) {
+        throw new Error(
+          `${input.step.agent}: workspace is read-only, but step ${input.step.id} requires write access`,
+        );
+      }
+
       const session = await request("session.create", (signal) =>
         this.client.session.create(
           {
             title,
             agent: input.step.agent,
             model: parseModelRef(model),
-            location: { directory: input.workDir },
+            location: { directory },
             permissions: [...SESSION_OVERLAY, ...(input.step.permissions ?? [])],
           },
           { signal },
@@ -406,6 +419,7 @@ export class SessionExecutor implements Executor {
         text: text.trim(),
         transcript,
         error: succeeded ? undefined : (error ?? "empty assistant response"),
+        cwd: workspace?.kind === "path" ? directory : undefined,
         tokens,
         cost: resolvedCost.cost,
         costEstimated: resolvedCost.costEstimated,
@@ -489,6 +503,9 @@ export class SessionExecutor implements Executor {
         }
       }
 
+      // A failure before session.create spent nothing; claiming otherwise would
+      // poison --max-cost and per-agent budgets on every resume.
+      const neverStarted = sessionID === "";
       return {
         stepId: input.step.id,
         agent: input.step.agent,
@@ -503,9 +520,9 @@ export class SessionExecutor implements Executor {
               ? error.message
               : String(error),
         tokens,
-        cost,
-        costEstimated,
-        costKnown,
+        cost: neverStarted ? 0 : cost,
+        costEstimated: neverStarted ? false : costEstimated,
+        costKnown: neverStarted ? true : costKnown,
         deliveryUnknown: promptDeliveryUnknown || undefined,
         startedAt,
         endedAt: new Date().toISOString(),

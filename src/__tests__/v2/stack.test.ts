@@ -2070,3 +2070,317 @@ void describe("runStack implementer split", () => {
     assert.equal(result.state.plan?.[0].agent, "implementer-local");
   });
 });
+
+void describe("runStack agent budgets", () => {
+  async function started(dir: string): Promise<RunStackOptions> {
+    const options = baseOptions(new FakeExecutor((input) => ok(input, draft())), {
+      projectDir: dir,
+      workDir: dir,
+    });
+    const first = await runStack(options);
+    assert.equal(first.state.status, "waiting");
+    return options;
+  }
+
+  function flowExecutor(
+    dir: string,
+    config: {
+      cards?: number;
+      implementCost?: number;
+      closeCost?: number;
+      implement?: (input: ExecutorInput) => StepExecution;
+    } = {},
+  ): FakeExecutor {
+    const cards =
+      (config.cards ?? 2) === 1
+        ? [planCard("card-one")]
+        : [planCard("card-one"), { ...planCard("card-two"), dependsOn: ["card-one"] }];
+    return new FakeExecutor((input) => {
+      const known = (result: StepExecution) => ({ ...result, costKnown: true });
+      if (input.step.id === "plan") return known(ok(input, stackPlan("Cards", cards)));
+      if (input.step.id === "plan-review") return known(ok(input, review("pass")));
+      if (input.step.id.startsWith("implement-")) {
+        if (config.implement) return config.implement(input);
+        fs.writeFileSync(path.join(dir, `${input.step.id}.txt`), "x\n", "utf-8");
+        return known(ok(input, "implemented", config.implementCost ?? 0));
+      }
+      if (input.step.id.startsWith("verify-")) return known(ok(input, verifyVerdict("pass")));
+      return known(ok(input, "closed", config.closeCost ?? 0));
+    });
+  }
+
+  function implementerBudget(limit: number) {
+    return (agent: string) => (agent === "implementer" ? { maxCost: limit } : undefined);
+  }
+
+  void it("stops before the next session when the agent budget is spent", async () => {
+    const dir = gitRepo();
+    const options = await started(dir);
+    const executor = flowExecutor(dir, { implementCost: 0.2, closeCost: 0.2 });
+
+    const result = await runStack({
+      ...options,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+      budgetFor: implementerBudget(0.3),
+    });
+
+    assert.equal(result.state.status, "failed");
+    assert.match(
+      result.state.error ?? "",
+      /agent budget reached before close: implementer ~\$0\.4000 >= \$0\.3000/,
+    );
+    assert.equal(executor.calls.includes("close"), false);
+    assert.deepEqual(result.state.stack?.agentUsage?.implementer, {
+      cost: 0.4,
+      costKnown: true,
+      sessions: 2,
+    });
+    assert.match(
+      fs.readFileSync(path.join(runDirFor(dir, options.runId), "run.md"), "utf-8"),
+      /agent budget/,
+    );
+  });
+
+  void it("applies the lower agent cap even when the run cap is higher", async () => {
+    const dir = gitRepo();
+    const options = await started(dir);
+    const executor = flowExecutor(dir, { implementCost: 0.1 });
+
+    const result = await runStack({
+      ...options,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+      maxCost: 0.25,
+      budgetFor: implementerBudget(0.1),
+    });
+
+    assert.equal(result.state.status, "failed");
+    assert.match(
+      result.state.error ?? "",
+      /agent budget reached before implement-card-two: implementer ~\$0\.1000 >= \$0\.1000/,
+    );
+    assert.equal(executor.calls.includes("implement-card-two"), false);
+  });
+
+  void it("stops when the agent cost is unknown", async () => {
+    const dir = gitRepo();
+    const options = await started(dir);
+    const executor = flowExecutor(dir, {
+      cards: 1,
+      implement: (input) => {
+        fs.writeFileSync(path.join(dir, "card.txt"), "x\n", "utf-8");
+        return { ...ok(input, "implemented", 0.05), costKnown: false };
+      },
+    });
+
+    const result = await runStack({
+      ...options,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+      budgetFor: implementerBudget(1),
+    });
+
+    assert.equal(result.state.status, "failed");
+    assert.match(result.state.error ?? "", /agent cost is unknown for implementer/);
+    assert.equal(executor.calls.includes("close"), false);
+    assert.equal(result.state.stack?.agentUsage?.implementer?.costKnown, false);
+  });
+
+  void it("counts sessions and stops before the extended limit", async () => {
+    const dir = gitRepo();
+    const options = await started(dir);
+    const executor = flowExecutor(dir, {});
+
+    const result = await runStack({
+      ...options,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+      budgetFor: (agent) => (agent === "implementer" ? { maxSteps: 2 } : undefined),
+    });
+
+    assert.equal(result.state.status, "failed");
+    assert.match(
+      result.state.error ?? "",
+      /agent step limit reached before close: implementer 2 >= 2/,
+    );
+    assert.equal(executor.calls.includes("close"), false);
+  });
+
+  void it("does not count a session that failed before it opened", async () => {
+    const dir = gitRepo();
+    const options = await started(dir);
+    const failed = flowExecutor(dir, {
+      cards: 1,
+      implementCost: 0.1,
+      implement: (input) => ({
+        ...ok(input, "", 0),
+        sessionID: "",
+        status: "failed",
+        text: "",
+        transcript: "",
+        error: "build: workspace does not exist: gone",
+        costKnown: true,
+      }),
+    });
+
+    const first = await runStack({
+      ...options,
+      executor: failed,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+      budgetFor: implementerBudget(0.5),
+    });
+
+    assert.equal(first.state.status, "failed");
+    assert.match(first.state.error ?? "", /workspace does not exist/);
+    assert.equal(first.state.stack?.agentUsage?.implementer, undefined);
+
+    const retry = flowExecutor(dir, { cards: 1, implementCost: 0.1, closeCost: 0.1 });
+    const resumed = await runStack({
+      ...options,
+      executor: retry,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+      budgetFor: implementerBudget(0.5),
+    });
+
+    assert.equal(resumed.state.status, "succeeded", resumed.state.error ?? "unexpected status");
+    assert.ok(retry.calls.includes("implement-card-one"));
+    assert.ok(retry.calls.includes("close"));
+  });
+
+  void it("keeps a budget stop deterministic on resume", async () => {
+    const dir = gitRepo();
+    const options = await started(dir);
+    const executor = flowExecutor(dir, { implementCost: 0.2, closeCost: 0.2 });
+    const budgetFor = implementerBudget(0.3);
+
+    const stopped = await runStack({
+      ...options,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+      budgetFor,
+    });
+    assert.equal(stopped.state.status, "failed");
+
+    const resumedExecutor = flowExecutor(dir, { implementCost: 0.2, closeCost: 0.2 });
+    const resumed = await runStack({
+      ...options,
+      executor: resumedExecutor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+      budgetFor,
+    });
+
+    assert.equal(resumed.state.status, "failed");
+    assert.match(resumed.state.error ?? "", /agent budget reached before close/);
+    assert.deepEqual(resumedExecutor.calls, []);
+  });
+
+  void it("rebuilds agent usage from a legacy checkpoint and warns", async () => {
+    const dir = gitRepo();
+    const options = await started(dir);
+    const pathToState = path.join(runDirFor(dir, options.runId), "run.json");
+    const legacy = JSON.parse(fs.readFileSync(pathToState, "utf-8"));
+    delete legacy.stack.agentUsage;
+    fs.writeFileSync(pathToState, JSON.stringify(legacy, null, 2), "utf-8");
+
+    const logs: string[] = [];
+    const executor = flowExecutor(dir, { cards: 1 });
+    const result = await runStack({
+      ...options,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+      onLog: (line) => logs.push(line),
+      budgetFor: implementerBudget(1),
+    });
+
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    assert.ok(
+      logs.some((line) => /legacy checkpoint; cost and sessions are approximate/.test(line)),
+      logs.join("\n"),
+    );
+  });
+
+  void it("keeps escalated card costs with the agent that spent them", async () => {
+    const dir = gitRepo();
+    const options = await started(dir);
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") {
+        return ok(input, stackPlan("Build the example", [mechanicalCard("mech")]));
+      }
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-mech") {
+        if (input.step.agent === "implementer-local") {
+          return ok(input, blockedReport("mech", "needs-exploration"), 0.1);
+        }
+        fs.writeFileSync(path.join(dir, "mech.txt"), "x\n", "utf-8");
+        return ok(input, "implemented", 0.2);
+      }
+      if (input.step.id.startsWith("verify-")) return ok(input, verifyVerdict("pass"));
+      return ok(input, "closed", 0.05);
+    });
+
+    const result = await runStack({
+      ...options,
+      agents: localAgents,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+      budgetFor: implementerBudget(10),
+    });
+
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    assert.deepEqual(result.state.stack?.agentUsage?.["implementer-local"], {
+      cost: 0.1,
+      costKnown: true,
+      sessions: 1,
+    });
+    assert.deepEqual(result.state.stack?.agentUsage?.implementer, {
+      cost: 0.25,
+      costKnown: true,
+      sessions: 2,
+    });
+  });
+
+  void it("does not let an unknown local cost poison the paid agent", async () => {
+    const dir = gitRepo();
+    const options = await started(dir);
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") {
+        return ok(input, stackPlan("Build the example", [mechanicalCard("mech")]));
+      }
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-mech") {
+        if (input.step.agent === "implementer-local") {
+          return { ...ok(input, blockedReport("mech", "needs-exploration"), 0.05), costKnown: false };
+        }
+        fs.writeFileSync(path.join(dir, "mech.txt"), "x\n", "utf-8");
+        return ok(input, "implemented", 0.2);
+      }
+      if (input.step.id.startsWith("verify-")) return ok(input, verifyVerdict("pass"));
+      return ok(input, "closed", 0.05);
+    });
+
+    const result = await runStack({
+      ...options,
+      agents: localAgents,
+      executor,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+      budgetFor: implementerBudget(10),
+    });
+
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    assert.equal(result.state.stack?.agentUsage?.["implementer-local"]?.costKnown, false);
+    assert.equal(result.state.stack?.agentUsage?.implementer?.costKnown, true);
+    assert.ok(executor.calls.includes("close"));
+  });
+});

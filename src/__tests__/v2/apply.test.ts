@@ -264,7 +264,9 @@ void describe("applyRun", () => {
     fs.writeFileSync(path.join(prepared.workDir, "file.txt"), "branch\n", "utf-8");
     moveHeadWithConflict(repo);
 
+    let resolverStep: ExecutorInput["step"] | undefined;
     const executor = new FakeExecutor((input) => {
+      resolverStep = input.step;
       fs.writeFileSync(path.join(repo, "file.txt"), "merged\n", "utf-8");
       return execution(input, "resolved");
     });
@@ -283,6 +285,8 @@ void describe("applyRun", () => {
 
     assert.equal(result.status, "merged", result.reason ?? "");
     assert.equal(result.resolution?.status, "succeeded");
+    assert.deepEqual(resolverStep?.workspace, { kind: "inherit" });
+    assert.equal(resolverStep?.agent, "build");
     assert.equal(result.resolution?.gate?.status, "passed");
     assert.equal(fs.readFileSync(path.join(repo, "file.txt"), "utf-8"), "merged\n");
     assert.match(git(repo, "log", "-1", "--format=%s"), /^Merge deus run-test/);

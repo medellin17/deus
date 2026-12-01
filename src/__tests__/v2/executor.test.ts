@@ -1,8 +1,13 @@
 import assert from "node:assert";
-import { describe, it } from "node:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, describe, it } from "node:test";
 
 import { SessionExecutor, SESSION_OVERLAY } from "../../v2/executor.ts";
 import type { OpenCodeClient } from "../../v2/client.ts";
+import { READ_ONLY_RULES } from "../../v2/pipelines.ts";
+import { agentPolicies, loadRegistry, type AgentWorkspace } from "../../v2/registry.ts";
 
 void describe("session permission overlay", () => {
   void it("forces policy checks for dangerous actions", () => {
@@ -491,5 +496,180 @@ describe("session cost knowledge", () => {
     assert.equal(result.costKnown, true);
     assert.equal(result.cost, 0.25);
     assert.equal(result.costEstimated, false);
+  });
+});
+
+describe("workspace policy", () => {
+  const tempDirs: string[] = [];
+  function tempDir(): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "deus-exec-ws-"));
+    tempDirs.push(dir);
+    return dir;
+  }
+  after(() => {
+    for (const dir of tempDirs) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function recordingClient(created: Array<{ directory?: string }>): OpenCodeClient {
+    return {
+      session: {
+        create: async (input: { location?: { directory?: string } }) => {
+          created.push({ directory: input.location?.directory });
+          return { id: "ses-ws" };
+        },
+        prompt: async () => undefined,
+        get: async () => ({
+          id: "ses-ws",
+          outcome: "stop",
+          tokens: { input: 1000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          cost: 0,
+        }),
+        interrupt: async () => ({ interrupted: false }),
+        remove: async () => undefined,
+      },
+      permission: { list: async () => [] },
+      message: {
+        list: async () => ({
+          data: [
+            { type: "assistant", finish: "stop", content: [{ type: "text", text: "done" }] },
+          ],
+        }),
+      },
+    } as unknown as OpenCodeClient;
+  }
+
+  function input(workDir: string, extra: Record<string, unknown> = {}) {
+    return {
+      step: { id: "s1", agent: "build", task: "do it", ...extra },
+      prompt: "do it",
+      runId: "run-ws",
+      index: 0,
+      workDir,
+      timeoutMs: 1000,
+    };
+  }
+
+  void it("starts the session in the agent workspace", async () => {
+    const dir = tempDir();
+    fs.mkdirSync(path.join(dir, "services", "api"), { recursive: true });
+    const created: Array<{ directory?: string }> = [];
+    const executor = new SessionExecutor(recordingClient(created), {
+      model: "test/model",
+      keepSessions: true,
+      workspaceFor: () => ({ kind: "path", path: "services/api" }),
+    });
+
+    const result = await executor.run(input(dir));
+
+    assert.equal(result.status, "succeeded");
+    assert.equal(created[0]?.directory, path.join(dir, "services", "api"));
+    assert.equal(result.cwd, path.join(dir, "services", "api"));
+  });
+
+  void it("lets a step override the agent workspace", async () => {
+    const dir = tempDir();
+    fs.mkdirSync(path.join(dir, "services", "api"), { recursive: true });
+    const created: Array<{ directory?: string }> = [];
+    const executor = new SessionExecutor(recordingClient(created), {
+      model: "test/model",
+      keepSessions: true,
+      workspaceFor: () => ({ kind: "path", path: "services/api" }),
+    });
+
+    const result = await executor.run(input(dir, { workspace: { kind: "inherit" } }));
+
+    assert.equal(created[0]?.directory, dir);
+    assert.equal(result.cwd, undefined);
+  });
+
+  void it("lets a step path win over the agent policy", async () => {
+    const dir = tempDir();
+    fs.mkdirSync(path.join(dir, "step-dir"), { recursive: true });
+    const created: Array<{ directory?: string }> = [];
+    const executor = new SessionExecutor(recordingClient(created), {
+      model: "test/model",
+      keepSessions: true,
+      workspaceFor: () => ({ kind: "inherit" }),
+    });
+
+    const result = await executor.run(input(dir, { workspace: { kind: "path", path: "step-dir" } }));
+
+    assert.equal(created[0]?.directory, path.join(dir, "step-dir"));
+    assert.equal(result.cwd, path.join(dir, "step-dir"));
+  });
+
+  void it("fails a read-only agent on a write step before any session", async () => {
+    const dir = tempDir();
+    const created: Array<{ directory?: string }> = [];
+    const executor = new SessionExecutor(recordingClient(created), {
+      model: "test/model",
+      keepSessions: true,
+      workspaceFor: () => ({ kind: "read-only" }),
+    });
+
+    const result = await executor.run(input(dir));
+
+    assert.equal(result.status, "failed");
+    assert.equal(created.length, 0);
+    assert.match(result.error ?? "", /build: workspace is read-only, but step s1 requires write/);
+    assert.equal(result.sessionID, "");
+    assert.equal(result.cost, 0);
+    assert.equal(result.costKnown, true);
+  });
+
+  void it("allows a read-only agent on a read-only step", async () => {
+    const dir = tempDir();
+    const created: Array<{ directory?: string }> = [];
+    const executor = new SessionExecutor(recordingClient(created), {
+      model: "test/model",
+      keepSessions: true,
+      workspaceFor: () => ({ kind: "read-only" }),
+    });
+
+    const result = await executor.run(input(dir, { permissions: READ_ONLY_RULES }));
+
+    assert.equal(result.status, "succeeded");
+    assert.equal(created.length, 1);
+    assert.equal(created[0]?.directory, dir);
+    assert.equal(result.cwd, undefined);
+  });
+
+  void it("closes the registry to session chain for a mechanical agent", async () => {
+    const dir = tempDir();
+    fs.mkdirSync(path.join(dir, "services", "api"), { recursive: true });
+    const agentsDir = path.join(dir, ".opencode", "agents");
+    fs.mkdirSync(agentsDir, { recursive: true });
+    fs.writeFileSync(path.join(agentsDir, "build.md"), "---\nworkspace: services/api\n---\n", "utf-8");
+
+    const created: Array<{ directory?: string }> = [];
+    const executor = new SessionExecutor(recordingClient(created), {
+      model: "test/model",
+      keepSessions: true,
+      workspaceFor: agentPolicies(loadRegistry(dir)).workspaceFor,
+    });
+
+    const result = await executor.run(input(dir));
+
+    assert.equal(created[0]?.directory, path.join(dir, "services", "api"));
+    assert.equal(result.cwd, path.join(dir, "services", "api"));
+  });
+
+  void it("fails a bad workspace before any session without charging the agent", async () => {
+    const dir = tempDir();
+    const created: Array<{ directory?: string }> = [];
+    const executor = new SessionExecutor(recordingClient(created), {
+      model: "test/model",
+      keepSessions: true,
+      workspaceFor: () => ({ kind: "path", path: "missing" }) as AgentWorkspace,
+    });
+
+    const result = await executor.run(input(dir));
+
+    assert.equal(result.status, "failed");
+    assert.equal(created.length, 0);
+    assert.equal(result.sessionID, "");
+    assert.equal(result.cost, 0);
+    assert.equal(result.costKnown, true);
+    assert.match(result.error ?? "", /build: workspace does not exist: missing/);
   });
 });

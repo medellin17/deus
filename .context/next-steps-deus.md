@@ -119,10 +119,11 @@ Planner prompt явно исключает runner-owned `SPEC.md`, `PLAN.md`, `p
 - Evidence: `.context/code-verification-report-implementer-split.md`.
 - Отчёты review: `tasks/2026-12-01-implementer-split/plan-review-report*.md`.
 - Live-прогон локальной модели не выполнялся; сценарии покрыты `FakeExecutor`.
+- Архив задачи: `tasks/2026-12-01-implementer-split/` (`STATUS.md: done`,
+  commit `5ad032a`); корневые `SPEC.md`/`PLAN.md` освобождены под следующую задачу.
 
-Следующая отдельная SPEC — `workspace.path`, `budget` и runtime `reports_to`;
-после неё вернуться к отложенным follow-up.
-
+Следующая отдельная SPEC — `workspace.path`, `budget` и runtime `reports_to`
+(сейчас это только разобранные и провалидированные поля реестра).
 ## Отложенные follow-up
 
 1. Оптимизация/pagination followUp transcript polling после замера нагрузки.
@@ -133,8 +134,20 @@ Planner prompt явно исключает runner-owned `SPEC.md`, `PLAN.md`, `p
 6. Санитайз всех заметок (CLI/БД/wake), не только авто-лида.
 7. Разрезать `cli.ts` и `team.ts` до второго раннера.
 8. Логи с `runId`/`taskId`; `--board` печатает lease/blocked reason/ветки.
-9. `workspace.path`, `budget` и runtime-поведение `reports_to` агентов — отдельная
-   SPEC после текущей задачи defect class.
+9. `workspace`/`budget` в team и legacy-бюджет: сейчас workspace действует в stack
+   и legacy pipelines, `budget` — только в stack. Team — следующий кандидат.
+10. Runtime-маршрут `reports_to` — когда в прогоне появятся суб-оркестраторы.
+
+## Agent policy runtime: реализован
+
+- `workspace` → cwd сессии с проверкой `realpath` и вложенности в `workDir`;
+  ошибка до `session.create`, стоимость 0.
+- `workspace: read-only` на write-шаге — fail-fast; apply-resolver идёт с
+  `workspace: inherit`.
+- `budget.maxCost`/`maxSteps` — stack, накопленно по агенту, clamp к `--max-cost`,
+  мягкий лимит; `state.stack.agentUsage` пишется до перезаписи шага.
+- `reports_to` остаётся метаданными.
+- Evidence: `.context/code-verification-report-agent-policy-runtime.md`.
 
 ## Осознанно не чиним (при выбранной модели угроз)
 

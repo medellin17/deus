@@ -20,7 +20,8 @@ sessions.
 | `cli.ts` | Разбор флагов, stack approval/resume, progress, exit codes, project lock и safe apply |
 | `pipeline.ts` | Детерминированные шаги, gate retry, checkpoint и `run.md` |
 | `stack.ts` | `discover → awaiting_spec → planning → plan_review → implementing → verifying ⇄ replanning → closing`; маршрут `kind: mechanical` → `implementer-local`, остальное → `implementer` |
-| `executor.ts` | OpenCode session, permission overlay, timeout/abort и фактическая модель шага |
+| `executor.ts` | OpenCode session, permission overlay, timeout/abort, cwd из `workspace` и фактическая модель шага |
+| `workspace.ts` | Резолв cwd сессии: `realpath`, вложенность в `workDir`, предикат read-only шага |
 | `team.ts` / `board.ts` | Board-driven coding team, worktree и serialized merge |
 | `team-state.ts` | Team checkpoint `.deus/runs/<runId>/team.json` для resume и audit |
 | `swarm.ts` | Bounded read-only swarm: allowlist, handoffs, лимиты, отчёт и git fingerprint |
@@ -33,7 +34,9 @@ verdict с классом дефекта. `defect: plan` уходит в `replan
 эскалирует ту же карточку платному `implementer` без траты rework. Изменения
 принимаются только после `succeeded`, повторной проверки SPEC/PLAN hashes и
 успешного apply. `run.md` и artifacts в `.deus/runs/<runId>/` содержат фазу, hashes,
-текущую карточку, модели, verdict и evidence.
+текущую карточку, модели, verdict и evidence. `state.stack.agentUsage` хранит расход
+и число сессий по каждому агенту, чтобы эскалация не приписывала траты локала
+платному.
 
 CLI использует коды `0` (успех), `2` (SPEC approval, block или ожидающий мерж) и
 `1` (failed/interrupted). `printHumanResult` печатает точную resume-команду, а

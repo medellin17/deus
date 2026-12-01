@@ -1,3 +1,4 @@
+import type { AgentWorkspace } from "./registry.ts";
 import type { StackRole } from "./roles.ts";
 import type { StackState } from "./stack.ts";
 import type { Verdict } from "./verdict.ts";
@@ -21,6 +22,8 @@ export interface PipelineStepDef {
   task: string;
   /** Optional session-level permission overlay. */
   permissions?: PermissionRule[];
+  /** Runner-owned override of the agent's workspace policy for this step. */
+  workspace?: AgentWorkspace;
   /** Per-step timeout; falls back to the run-level timeout. */
   timeoutMs?: number;
   /** Run project checks after this step and retry on failure. */
@@ -82,6 +85,8 @@ export interface StepExecution {
   verdict?: Verdict;
   /** Actual model used for this attempt. */
   model?: string;
+  /** Session working directory when it differs from the run work dir. */
+  cwd?: string;
   sessionID: string;
   status: "succeeded" | "failed";
   text: string;

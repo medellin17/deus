@@ -140,6 +140,9 @@ async function resolveConflicts(
       agent: "build",
       task: prompt,
       permissions,
+      // Runner-owned step: conflicts live in projectDir, not in the agent's
+      // configured workspace.
+      workspace: { kind: "inherit" },
     },
     prompt,
     runId: state.runId,

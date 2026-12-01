@@ -16,6 +16,7 @@ import {
   writeStepArtifact,
 } from "./pipeline.ts";
 import { IMPLEMENTER_LOCAL, STACK_ROLES, stackPermissions, type StackAgents, type StackRole } from "./roles.ts";
+import { clampBudget, type AgentBudget } from "./registry.ts";
 import {
   parseStackPlan,
   renderStackPlanMarkdown,
@@ -44,6 +45,8 @@ const MAX_STACK_DIFF_CHARS = 30_000;
 const MAX_UNTRACKED_FILE_CHARS = 100_000;
 const MAX_QUESTIONS = 20;
 const MAX_QUESTION_CHARS = 2_000;
+/** Keys that would mutate a prototype when used on a plain object. */
+const RESERVED_USAGE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export interface StackSpec {
   /** Relative to the stack work directory. */
@@ -66,6 +69,14 @@ export interface StackPlanRef {
 interface StackCore {
   version: 1;
   agents: StackAgents;
+  /** Per-agent spend and session count; absent in legacy checkpoints. */
+  agentUsage?: Record<string, AgentUsage>;
+}
+
+export interface AgentUsage {
+  cost: number;
+  costKnown: boolean;
+  sessions: number;
 }
 
 interface ApprovedStackCore extends StackCore {
@@ -147,6 +158,10 @@ export interface RunStackOptions {
   modelExplicit?: boolean;
   timeoutMs: number;
   maxCost?: number;
+  /** Per-agent budgets from the run registry; absent means no per-agent cap. */
+  budgetFor?: (agent: string) => AgentBudget | undefined;
+  /** Runner log, e.g. the legacy agent-usage rebuild warning. */
+  onLog?: (message: string) => void;
   /** Total attempts for each gated implement/close cycle, including the first. */
   maxAttempts?: number;
   checks?: CheckCommand[];
@@ -233,6 +248,68 @@ function assertQuestions(value: unknown): asserts value is string[] {
   }
 }
 
+function assertAgentUsage(value: unknown): asserts value is Record<string, AgentUsage> {
+  if (!isRecord(value)) throw new Error("stack checkpoint agentUsage is not an object");
+  for (const [agent, usage] of Object.entries(value)) {
+    if (RESERVED_USAGE_KEYS.has(agent)) {
+      throw new Error(`stack checkpoint agentUsage has a reserved key: ${agent}`);
+    }
+    if (!isRecord(usage)) {
+      throw new Error(`stack checkpoint agentUsage.${agent} is not an object`);
+    }
+    if (typeof usage.cost !== "number" || !Number.isFinite(usage.cost) || usage.cost < 0) {
+      throw new Error(`stack checkpoint agentUsage.${agent}.cost is invalid`);
+    }
+    if (typeof usage.costKnown !== "boolean") {
+      throw new Error(`stack checkpoint agentUsage.${agent}.costKnown is invalid`);
+    }
+    if (!Number.isInteger(usage.sessions) || (usage.sessions as number) < 0) {
+      throw new Error(`stack checkpoint agentUsage.${agent}.sessions is invalid`);
+    }
+  }
+}
+
+/** Agent spend so far; a missing entry means nothing has run yet. */
+function usageOf(state: RunState, agent: string): AgentUsage {
+  const usage = state.stack?.agentUsage;
+  if (usage !== undefined && Object.hasOwn(usage, agent)) return usage[agent];
+  return { cost: 0, costKnown: true, sessions: 0 };
+}
+
+/** Records one attempt before a retry can overwrite the step entry. */
+function recordAgentUsage(state: RunState, result: StepExecution): void {
+  if (result.sessionID === "" || state.stack === undefined) return;
+  state.stack.agentUsage ??= Object.create(null) as Record<string, AgentUsage>;
+  const current = usageOf(state, result.agent);
+  const finite = Number.isFinite(result.cost);
+  state.stack.agentUsage[result.agent] = {
+    cost: current.cost + (finite ? (result.cost as number) : 0),
+    costKnown: current.costKnown && isCostKnown(result) && finite,
+    sessions: current.sessions + 1,
+  };
+}
+
+/**
+ * Best-effort usage for a checkpoint written before agentUsage existed.
+ * Both cost and sessions are approximate: an escalation rewrites the step
+ * entry, so prior attempts are attributed to the last agent.
+ */
+function deriveAgentUsage(steps: readonly StepExecution[]): Record<string, AgentUsage> {
+  const usage = Object.create(null) as Record<string, AgentUsage>;
+  for (const step of steps) {
+    if (RESERVED_USAGE_KEYS.has(step.agent)) continue;
+    const current = usage[step.agent] ?? { cost: 0, costKnown: true, sessions: 0 };
+    const cost = (step.cost ?? 0) + (step.priorCost ?? 0);
+    const finite = Number.isFinite(cost);
+    usage[step.agent] = {
+      cost: current.cost + (finite ? cost : 0),
+      costKnown: current.costKnown && isStepCostKnown(step) && finite,
+      sessions: current.sessions + (Number.isInteger(step.attempt) ? (step.attempt as number) : 1),
+    };
+  }
+  return usage;
+}
+
 function assertApproval(value: unknown): asserts value is StackApproval {
   if (
     !isRecord(value) ||
@@ -301,6 +378,7 @@ function assertStackState(value: unknown): asserts value is StackState {
   if (value.agents.implementerLocalModel !== undefined) {
     requiredString(value.agents.implementerLocalModel, "stack checkpoint agents.implementerLocalModel");
   }
+  if (value.agentUsage !== undefined) assertAgentUsage(value.agentUsage);
 
   if (value.phase === "discover") return;
   if (value.phase === "awaiting_spec") {
@@ -1317,6 +1395,34 @@ async function executeStackStep(
   }
   if (role === "verifier") options.onProgress?.({ type: "verify-start", step, attempt });
 
+  const budget = clampBudget(options.budgetFor?.(step.agent), options.maxCost);
+  if (budget !== undefined) {
+    const usage = usageOf(state, step.agent);
+    if (budget.maxSteps !== undefined && usage.sessions >= budget.maxSteps) {
+      return {
+        kind: "error",
+        index,
+        error: `agent step limit reached before ${step.id}: ${step.agent} ${usage.sessions} >= ${budget.maxSteps}`,
+      };
+    }
+    if (budget.maxCost !== undefined) {
+      if (!usage.costKnown) {
+        return {
+          kind: "error",
+          index,
+          error: `agent cost is unknown for ${step.agent} before ${step.id}; budget cannot be enforced safely`,
+        };
+      }
+      if (usage.cost >= budget.maxCost) {
+        return {
+          kind: "error",
+          index,
+          error: `agent budget reached before ${step.id}: ${step.agent} ~$${usage.cost.toFixed(4)} >= $${budget.maxCost.toFixed(4)}`,
+        };
+      }
+    }
+  }
+
   if (options.maxCost !== undefined) {
     if (!isRunCostKnown(state) || !priorCostKnown) {
       return {
@@ -1362,6 +1468,7 @@ async function executeStackStep(
   result.priorCost = priorCost;
   result.priorCostKnown = priorCostKnown;
   state.steps[index] = result;
+  recordAgentUsage(state, result);
 
   if (options.signal?.aborted) {
     result.status = "failed";
@@ -1466,6 +1573,13 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       steps: [],
       stack: { version: 1, phase: "discover", agents: options.agents },
     };
+  }
+
+  if (state.stack !== undefined && state.stack.agentUsage === undefined && state.steps.length > 0) {
+    state.stack.agentUsage = deriveAgentUsage(state.steps);
+    options.onLog?.(
+      "agent usage rebuilt from a legacy checkpoint; cost and sessions are approximate",
+    );
   }
 
   const finish = (status: RunState["status"], error?: string): StackResult => {

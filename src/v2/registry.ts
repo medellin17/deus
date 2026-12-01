@@ -302,3 +302,33 @@ export function clampBudget(
 
   return { ...budget, maxCost: Math.min(budget.maxCost, runMaxCost) };
 }
+
+/** Ways to ask the registry for policy while a run resolves agents. */
+export interface AgentPolicies {
+  workspaceFor: (agent: string) => AgentWorkspace | undefined;
+  budgetFor: (agent: string) => AgentBudget | undefined;
+  /** Unique agents with no `.opencode/agents/<id>.md` entry in this workdir. */
+  missing: (agents: readonly string[]) => string[];
+}
+
+/**
+ * Builds the policy lookups a run needs. A missing record is not an error: the
+ * agent may be global, but the caller should warn so the header is not trusted
+ * silently.
+ */
+export function agentPolicies(registry: AgentRegistry): AgentPolicies {
+  return {
+    workspaceFor: (agent) => registry.get(agent)?.workspace,
+    budgetFor: (agent) => registry.get(agent)?.budget,
+    missing: (agents) => {
+      const seen = new Set<string>();
+      const missing: string[] = [];
+      for (const agent of agents) {
+        if (agent.length === 0 || seen.has(agent)) continue;
+        seen.add(agent);
+        if (registry.get(agent) === undefined) missing.push(agent);
+      }
+      return missing;
+    },
+  };
+}
