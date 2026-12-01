@@ -116,7 +116,8 @@ Each run creates a timestamped folder in the target project:
 - **DAG** — выполняйте произвольные графы зависимых агентов через `--dag graph.json` (`src/dag/engine.ts`).
 - **Checkpoints** — при переполнении контекста (>140k токенов) оркестратор сохраняет состояние и автоматически делает до 5 попыток resume.
 
-Подробнее об агентах, пайплайнах, KB и архитектуре: [AGENTS.md](./AGENTS.md), [ARCHITECTURE.md](./ARCHITECTURE.md).
+Подробнее об агентах, пайплайнах и KB V1: [V1-ORCHESTRATOR.md](./V1-ORCHESTRATOR.md);
+архитектура V2: [ARCHITECTURE.md](./ARCHITECTURE.md). Карта всех документов: [INDEX.md](./INDEX.md).
 
 ## Environment
 
@@ -140,7 +141,7 @@ Each run creates a timestamped folder in the target project:
 ## Related Projects
 
 - [opencode-orchestrator](https://github.com/medellin17/opencode-orchestrator) — v1, original orchestrator that inspired Deus
-- [AGENTS.md](./AGENTS.md) — полное описание агентов, пайплайнов и KB
+- [V1-ORCHESTRATOR.md](./V1-ORCHESTRATOR.md) — полное описание агентов, пайплайнов и KB V1
 
 ## License
 
