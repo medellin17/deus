@@ -20,6 +20,7 @@ import {
   buildStackPlannerPrompt,
   buildStackReviewerPrompt,
   buildStackVerifierPrompt,
+  confirmSpecStatus,
   mergeSingleCardRevision,
   parseArchitectDraft,
   runStack,
@@ -258,6 +259,37 @@ void describe("parseArchitectDraft", () => {
   });
 });
 
+void describe("confirmSpecStatus", () => {
+  void it("rewrites a draft status and preserves every other byte", () => {
+    const before = "# SPEC\n\n> Status: draft — ждёт подтверждения\n\nBody.\n";
+    const after = "# SPEC\n\n> Status: confirmed\n\nBody.\n";
+    assert.equal(confirmSpecStatus(before), after);
+  });
+
+  void it("inserts a confirmed status after the heading when the line is missing", () => {
+    assert.equal(
+      confirmSpecStatus("# SPEC\n\nBody.\n"),
+      "# SPEC\n> Status: confirmed\n\nBody.\n",
+    );
+  });
+
+  void it("keeps an already confirmed status unchanged", () => {
+    const text = "# SPEC\n> Status: confirmed\n\nBody.\n";
+    assert.equal(confirmSpecStatus(text), text);
+  });
+
+  void it("preserves CRLF when rewriting or inserting the status", () => {
+    assert.equal(
+      confirmSpecStatus("# SPEC\r\n\r\n> Status: draft — x\r\n\r\nBody.\r\n"),
+      "# SPEC\r\n\r\n> Status: confirmed\r\n\r\nBody.\r\n",
+    );
+    assert.equal(
+      confirmSpecStatus("# SPEC\r\n\r\nBody.\r\n"),
+      "# SPEC\r\n> Status: confirmed\r\n\r\nBody.\r\n",
+    );
+  });
+});
+
 void describe("runStack discover and SPEC approval", () => {
   void it("persists discover, SPEC, questions and waits without calling planner", async () => {
     const executor = new FakeExecutor((input) => ok(input, draft("# SPEC\n\nShip it.", ["Which DB?"])));
@@ -346,6 +378,7 @@ void describe("runStack discover and SPEC approval", () => {
 
     const edited = "# SPEC: user edited\n\nApproved content.\n";
     fs.writeFileSync(path.join(options.workDir, "SPEC.md"), edited, "utf-8");
+    const approved = "# SPEC: user edited\n> Status: confirmed\n\nApproved content.\n";
     const secondExecutor = new FakeExecutor((input) => {
       if (input.step.agent === agents.implementer) return stopImplementation(input);
       return ok(input, input.step.id === "plan" ? stackPlan() : review("pass"));
@@ -362,10 +395,46 @@ void describe("runStack discover and SPEC approval", () => {
     assert.match(result.state.error ?? "", /implementation stopped/);
     assert.deepEqual(secondExecutor.calls, ["plan", "plan-review", "implement-implement"]);
     if (result.state.stack?.phase !== "implementing") assert.fail("expected implementing phase");
-    assert.equal(result.state.stack.spec.hash, hash(edited));
-    assert.equal(result.state.stack.approval.hash, hash(edited));
-    assert.equal(fs.readFileSync(path.join(options.workDir, "SPEC.md"), "utf-8"), edited);
+    assert.equal(result.state.stack.spec.hash, hash(approved));
+    assert.equal(result.state.stack.approval.hash, hash(approved));
+    assert.equal(fs.readFileSync(path.join(options.workDir, "SPEC.md"), "utf-8"), approved);
     assert.equal(loadRunState(options.projectDir, options.runId).stack?.phase, "implementing");
+  });
+
+  void it("persists and passes open questions accepted at approval", async () => {
+    const firstExecutor = new FakeExecutor((input) =>
+      ok(
+        input,
+        draft("# SPEC\n\n> Status: draft — ждёт подтверждения\n\nShip it.", ["Which DB?"]),
+      ),
+    );
+    const options = baseOptions(firstExecutor);
+    await runStack(options);
+
+    const secondExecutor = new FakeExecutor((input) => {
+      if (input.step.agent === agents.implementer) return stopImplementation(input);
+      return ok(input, input.step.id === "plan" ? stackPlan() : review("pass"));
+    });
+    const result = await runStack({
+      ...options,
+      executor: secondExecutor,
+      resume: loadRunState(options.projectDir, options.runId),
+      approveSpec: true,
+    });
+
+    const runDir = runDirFor(options.projectDir, options.runId);
+    assert.equal(
+      fs.readFileSync(path.join(runDir, "questions.md"), "utf-8"),
+      "# SPEC questions\n\n> Task: Build the example\n\n1. Which DB?\n",
+    );
+    assert.match(secondExecutor.inputs[0].prompt, /Which DB\?/);
+    assert.match(secondExecutor.inputs[0].prompt, /как допущениями/);
+    assert.match(secondExecutor.inputs[1].prompt, /открытыми вопросами/);
+    assert.equal(result.state.stack?.phase, "implementing");
+    assert.match(
+      fs.readFileSync(path.join(options.workDir, "SPEC.md"), "utf-8"),
+      /> Status: confirmed/,
+    );
   });
 
   void it("rejects a SPEC changed after approval before any later phase runs", async () => {

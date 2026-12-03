@@ -1,9 +1,9 @@
-# deus: что дальше (состояние на 2026-11-30)
+# deus: что дальше (обновлено 2026-12-02)
 
-> Точка входа для продолжения работы. Baseline commit: `5221883` (C0–C11 запушены);
-> Runtime P1/P1b — `6e71206`. Текущие тесты: 663, `typecheck` 0, `v2:smoke` ok
-> на Hy4 Free и DeepSeek V4.1 Flash `high`, live same-id probe OpenCode 2.4.2 —
-> один durable admission.
+> Хронологический журнал состояния; актуальная навигация — [`INDEX.md`](../INDEX.md).
+> Текущий HEAD: `e09ca7c`; задача workspace/budget закрыта и лежит в
+> `tasks/2026-12-01-agent-policy-runtime/`. Тесты: 738/738, `typecheck` 0.
+> Последний live smoke — 2026-12-02 (~$0.082), не перепроверялся в этой сессии.
 
 ## Где мы сейчас
 
@@ -122,8 +122,8 @@ Planner prompt явно исключает runner-owned `SPEC.md`, `PLAN.md`, `p
 - Архив задачи: `tasks/2026-12-01-implementer-split/` (`STATUS.md: done`,
   commit `5ad032a`); корневые `SPEC.md`/`PLAN.md` освобождены под следующую задачу.
 
-Следующая отдельная SPEC — `workspace.path`, `budget` и runtime `reports_to`
-(сейчас это только разобранные и провалидированные поля реестра).
+Задача `workspace.path` и `budget` закрыта: `tasks/2026-12-01-agent-policy-runtime/`
+(`STATUS.md: done`); `reports_to` остаётся метаданными без runtime-маршрута.
 ## Миссии (multi-plan) — запрос на будущее
 
 Запрос пользователя 2026-12-01: большая задача на несколько дней не помещается в один
@@ -163,9 +163,10 @@ Planner prompt явно исключает runner-owned `SPEC.md`, `PLAN.md`, `p
    агента, `agentUsage` живёт в `team.json` и переживает resume. Legacy-бюджет
    (старый `--max-cost` без per-agent) — по-прежнему только общий потолок.
 10. Runtime-маршрут `reports_to` — когда в прогоне появятся суб-оркестраторы.
-11. `--approve-spec` не меняет `SPEC.md`: файл остаётся `Status: draft`, и живой reviewer
-    дважды отклонил план из-за этого. Варианты: при approval переписывать строку статуса
-    в SPEC.md или передавать reviewer'у approval явно как факт, а не выводить из файла.
+11. `--approve-spec` не меняет `SPEC.md` — **закрыто 2026-12-03** в задаче
+    `2026-12-03-reliability`: approval переписывает `Status:` на `confirmed`, хеширует
+    итоговые байты, печатает вопросы и передаёт их planner как принятые допущения;
+    `questions.md` лежит в run dir. Team `--max-cost` на resume тоже переносится.
 
 ## Agent policy runtime: реализован
 

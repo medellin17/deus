@@ -125,9 +125,9 @@
 - **Rule:** Resume without `--approve-spec` never repeats completed discover; unfinished discover may retry and carries prior cost/attempt evidence.
   **Why:** Paid completed work must not be repeated, while failed work must remain resumable and accounted.
   **Check:** stack waiting-resume and failed-discover tests.
-- **Rule:** Approval hashes the current `SPEC.md` bytes and stores the same hash in `spec` and `approval`; later mismatch blocks before another phase.
-  **Why:** User edits before approval are intentional, but edits after approval would invalidate the accepted contract.
-  **Check:** edited-SPEC approval and post-approval tamper tests.
+- **Rule:** Approval rewrites a draft `Status:` line to `confirmed` (or inserts it), then hashes the exact approved bytes and stores the same hash in `spec` and `approval`; later mismatch blocks before another phase. Open questions are printed, written to `questions.md` and passed to the planner as accepted assumptions.
+  **Why:** The file is what planner/reviewer read; approval must not leave a contradictory `draft` header, and accepted questions must stay visible instead of being lost in the checkpoint.
+  **Check:** `src/__tests__/v2/stack.test.ts` `confirmSpecStatus`, approval-status, questions and post-approval tamper tests.
 - **Rule:** Stack run and approval resume hold the existing project lock; `waiting`/`blocked` return exit code 2.
   **Why:** Approval must not race another writer, and automation must distinguish human checkpoints from runner failure.
   **Check:** `cli-stack.test.ts` and lock call path in `src/v2/cli.ts`.
@@ -306,6 +306,9 @@
   **Why:** Losing the diff makes the retry start blind, and the board deliberately forgets artifacts on block.
   **Check:** `team.test.ts` retry test asserting the prompt contains the old branch diff and the new branch has the next attempt number.
 
+- **Rule:** A team resume restores total work and lead cost from `team.json.summary` and enforces `--max-cost` against that total; `summary.cost` is a whole-run sum, not a per-invocation sum. Unknown prior cost blocks new work with `--max-cost`.
+  **Why:** A resumed run that starts its budget from zero can spend the cap twice, and a per-invocation total misreports the money already gone.
+  **Check:** `team.test.ts` accumulated-cap, unknown-prior-cost and no-double-count resume tests; `team-state.ts` summary validation.
 - **Rule:** A non-zero team exit code prints the exact resume command; a failed checkpoint write is a warning, not a reason to lose finished merges.
   **Why:** Recovery must be discoverable, and evidence is not a safety gate.
   **Check:** `cli-team.test.ts` resume-command formatting test.

@@ -21,7 +21,12 @@ import {
   TeamError,
 } from "../../v2/team.ts";
 import type { AgentPolicies } from "../../v2/registry.ts";
-import { loadTeamRun, writeTeamRecord, type TeamRunRecord } from "../../v2/team-state.ts";
+import {
+  loadTeamRun,
+  writeTeamRecord,
+  type TeamRunRecord,
+  type TeamRunSummary,
+} from "../../v2/team-state.ts";
 import type { LeadAdvisor, LeadDecision, LeadEvidence } from "../../v2/lead.ts";
 import type { Executor, ExecutorInput, StepExecution } from "../../v2/types.ts";
 
@@ -147,6 +152,43 @@ function teamOptions(repo: string, teamId: string, runId: string, executor: Exec
     timeoutMs: 5_000,
     executor,
   };
+}
+
+const EMPTY_SUMMARY: TeamRunSummary = {
+  merged: 0,
+  review: 0,
+  blocked: 0,
+  errors: 0,
+  skipped: 0,
+  waiting: 0,
+  rounds: 1,
+  cost: 0,
+  costKnown: true,
+  leadCost: 0,
+  leadCostKnown: true,
+  costCapped: false,
+};
+
+function seedTeamRun(
+  repo: string,
+  teamId: string,
+  runId: string,
+  summary: Partial<TeamRunSummary> = {},
+): void {
+  const now = new Date().toISOString();
+  writeTeamRecord(repo, {
+    version: 1,
+    kind: "team",
+    runId,
+    teamId,
+    model: "opencode-go/deepseek-v4.1-flash",
+    checks: ALWAYS_OK,
+    createdAt: now,
+    updatedAt: now,
+    status: "waiting",
+    tasks: [],
+    summary: { ...EMPTY_SUMMARY, ...summary },
+  });
 }
 
 void describe("selectReadyTasks", () => {
@@ -1930,6 +1972,103 @@ void describe("team agent budgets", () => {
 });
 
 void describe("team resume", () => {
+  void it("keeps the accumulated cost cap across a resume", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "after cap");
+    seedTeamRun(repo, teamId, "run-costresume", { cost: 0.2 });
+    const { executor, calls } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-costresume", executor),
+      resume: true,
+      maxCost: 0.2,
+    });
+
+    assert.equal(calls.length, 0, "cap already reached; no session may start");
+    assert.equal(result.cost, 0.2);
+    assert.equal(result.costCapped, true);
+    assert.match(
+      result.tasks.find((task) => task.boardTaskId === taskId)?.reason ?? "",
+      /cost cap reached/,
+    );
+    assert.equal(loadTeamRun(repo, "run-costresume")?.summary.cost, 0.2);
+  });
+
+  void it("refuses new work when the resumed cost is unknown", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "unknown prior");
+    seedTeamRun(repo, teamId, "run-costunknownresume", {
+      cost: 0.1,
+      costKnown: false,
+    });
+    const { executor, calls } = fakeExecutor({ run: () => undefined });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-costunknownresume", executor),
+      resume: true,
+      maxCost: 0.2,
+    });
+
+    assert.equal(calls.length, 0);
+    assert.equal(result.costKnown, false);
+    assert.equal(result.costCapped, true);
+    assert.match(result.tasks[0]?.reason ?? "", /cost is unknown/);
+  });
+
+  void it("does not double count the resumed cost", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "first");
+    seedTeamRun(repo, teamId, "run-costsum", { cost: 0.1 });
+    const { executor } = fakeExecutor({
+      run: (input) =>
+        fs.writeFileSync(path.join(input.workDir, `${input.step.id}.txt`), "a\n", "utf-8"),
+    });
+
+    const first = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-costsum", executor),
+      resume: true,
+    });
+    assert.ok(Math.abs(first.cost - 0.101) < 1e-9);
+    assert.ok(Math.abs((loadTeamRun(repo, "run-costsum")?.summary.cost ?? 0) - 0.101) < 1e-9);
+
+    addTask(board, teamId, "second");
+    const second = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-costsum", executor),
+      resume: true,
+    });
+    assert.ok(Math.abs(second.cost - 0.102) < 1e-9);
+    assert.ok(Math.abs((loadTeamRun(repo, "run-costsum")?.summary.cost ?? 0) - 0.102) < 1e-9);
+  });
+
+  void it("rejects a checkpoint with malformed cost totals", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "bad summary");
+    seedTeamRun(repo, teamId, "run-badcost", {
+      cost: Number.NaN,
+    });
+    const { executor, calls } = fakeExecutor({ run: () => undefined });
+
+    await assert.rejects(
+      () =>
+        runCodingTeam({} as OpenCodeClient, board, {
+          ...teamOptions(repo, teamId, "run-badcost", executor),
+          resume: true,
+          maxCost: 0.2,
+        }),
+      (error: unknown) =>
+        error instanceof TeamError &&
+        error.code === "invalid_checkpoint" &&
+        /summary\.cost/.test(error.message),
+    );
+    assert.equal(calls.length, 0);
+  });
+
   void it("reuses the run id and never replays a finished task", async () => {
     const repo = makeRepo();
     const { board, teamId } = makeBoard(repo);

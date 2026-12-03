@@ -1336,14 +1336,25 @@ export async function runCodingTeam(
       return run;
     };
 
-    let workCost = 0;
-    let workCostKnown = true;
-    let leadCost = 0;
-    let leadCostKnown = true;
+    // A resume continues one run: the global cap must see the money already
+    // spent, not only the current invocation. The checkpoint stores total and
+    // lead cost, so work spend is the difference; no new schema field is needed.
+    const priorSummary = resumeRecord?.summary;
+    let workCost = priorSummary ? Math.max(0, priorSummary.cost - priorSummary.leadCost) : 0;
+    let workCostKnown = priorSummary?.costKnown ?? true;
+    let leadCost = priorSummary?.leadCost ?? 0;
+    let leadCostKnown = priorSummary?.leadCostKnown ?? true;
     let budgetStopped = false;
     let budgetReason: string | undefined;
     const costNow = () => workCost + leadCost;
     const cap = options.maxCost;
+    if (priorSummary !== undefined) {
+      options.onProgress?.(
+        `resume ${options.runId}: continuing with cost ${
+          workCostKnown && leadCostKnown ? `~$${costNow().toFixed(4)}` : "unknown"
+        }`,
+      );
+    }
     const budget: TeamBudget = {
       cap,
       spent: costNow,
@@ -1438,10 +1449,10 @@ export async function runCodingTeam(
         skipped: tasks.filter((task) => task.status === "skipped").length,
         waiting: final?.waiting ?? 0,
         rounds: (previous?.rounds ?? 0) + rounds,
-        cost: (previous?.cost ?? 0) + costNow(),
-        costKnown: (previous?.costKnown ?? true) && budget.known(),
-        leadCost: (previous?.leadCost ?? 0) + leadCost,
-        leadCostKnown: (previous?.leadCostKnown ?? true) && leadCostKnown,
+        cost: costNow(),
+        costKnown: budget.known(),
+        leadCost,
+        leadCostKnown,
         costCapped: budget.stopped() || (previous?.costCapped ?? false),
       };
       const status =

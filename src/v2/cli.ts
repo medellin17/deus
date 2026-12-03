@@ -924,6 +924,7 @@ export function printHumanResult(result: { runDir: string; state: RunState }): v
     }
     if (state.stack.phase === "awaiting_spec" && state.stack.questions.length > 0) {
       log(`questions: ${state.stack.questions.length}`);
+      for (const question of state.stack.questions) log(`  - ${question}`);
     }
     const verdict = [...state.steps].reverse().find((step) => step.verdict !== undefined)?.verdict;
     if (verdict) {

@@ -477,10 +477,17 @@ export function buildStackPlannerPrompt(
   task: string,
   specMarkdown: string,
   reworkFeedback?: string,
+  questions: string[] = [],
 ): string {
   const rework = reworkFeedback
     ? `\n\n## Rework findings\n\n${reworkFeedback}\n\nИсправь план по этим findings. Верни только исправленный JSON.`
     : "";
+  const acceptedQuestions =
+    questions.length > 0
+      ? `\n\n## Открытые вопросы, принятые при approval\n\nПользователь утвердил SPEC с этими вопросами как допущениями. Не блокируй план из-за них; если вопрос влияет на карточку, зафиксируй допущение в degradation или checks.\n\n${questions
+          .map((question) => `- ${question}`)
+          .join("\n")}`
+      : "";
   return `Ты выполняешь фазу planning stack pipeline. Преврати утверждённый SPEC в атомарные карточки для implementer.
 
 ## Исходная задача
@@ -489,7 +496,7 @@ ${task}
 
 ## Утверждённый SPEC
 
-${specMarkdown}
+${specMarkdown}${acceptedQuestions}
 
 ## Правила
 
@@ -514,12 +521,14 @@ export function buildStackReviewerPrompt(
   specMarkdown: string,
   planMarkdown: string,
   planHash: string,
+  approvalNote = "",
 ): string {
+  const approval = approvalNote.trim().length > 0 ? `\n\n## Approval\n\n${approvalNote.trim()}` : "";
   return `Ты независимо проверяешь PLAN stack pipeline. Не исправляй его и не переходи к реализации.
 
 ## Утверждённый SPEC
 
-${specMarkdown}
+${specMarkdown}${approval}
 
 ## PLAN.md
 
@@ -787,6 +796,41 @@ function writeAtomic(file: string, text: string): void {
 
 function hashBytes(bytes: Buffer): string {
   return crypto.createHash("sha256").update(bytes).digest("hex");
+}
+
+const SPEC_STATUS_LINE = /^([ \t]*>?[ \t]*Status:[ \t]*)[^\r\n]*/im;
+
+/**
+ * Approval is a runner fact, but the file is what planner/reviewer read.
+ * Rewrite only the header status value, preserving every other byte. If the
+ * architect omitted the line, add it after the title so approval stays visible.
+ */
+export function confirmSpecStatus(text: string): string {
+  const match = SPEC_STATUS_LINE.exec(text);
+  if (match !== null) {
+    const line = text.slice(0, match.index).split(/\r?\n/).length;
+    if (line <= 20) {
+      return (
+        text.slice(0, match.index) +
+        match[1] +
+        "confirmed" +
+        text.slice(match.index + match[0].length)
+      );
+    }
+  }
+
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const heading = /^# .*(?:\r?\n|$)/m.exec(text);
+  if (heading !== null) {
+    const end = heading.index + heading[0].length;
+    return (
+      text.slice(0, end) +
+      (heading[0].endsWith("\n") ? "" : eol) +
+      `> Status: confirmed${eol}` +
+      text.slice(end)
+    );
+  }
+  return `> Status: confirmed${eol}${text}`;
 }
 
 function readSpec(state: RunState): { text: string; hash: string } {
@@ -1730,19 +1774,37 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
 
   if (state.stack?.phase === "awaiting_spec") {
     if (!options.approveSpec) return finish("waiting");
-    let current: { text: string; hash: string };
+    let approved: { text: string; hash: string };
     try {
-      current = readSpec(state);
+      const current = readSpec(state);
+      const confirmed = confirmSpecStatus(current.text);
+      if (confirmed !== current.text) {
+        writeAtomic(path.join(state.workDir, state.stack.spec.path), confirmed);
+      }
+      approved = readSpec(state);
+      if (state.stack.questions.length > 0) {
+        writeAtomic(
+          path.join(runDir, "questions.md"),
+          `# SPEC questions\n\n> Task: ${state.task}\n\n${state.stack.questions
+            .map((question, index) => `${index + 1}. ${question}`)
+            .join("\n")}\n`,
+        );
+      }
     } catch (error) {
       return finish("blocked", error instanceof Error ? error.message : String(error));
     }
     state.stack = {
       ...state.stack,
       phase: "planning",
-      spec: { path: STACK_SPEC_PATH, hash: current.hash },
-      approval: { hash: current.hash, approvedAt: new Date().toISOString() },
+      spec: { path: STACK_SPEC_PATH, hash: approved.hash },
+      approval: { hash: approved.hash, approvedAt: new Date().toISOString() },
       planRework: 0,
     };
+    if (state.stack.questions.length > 0) {
+      options.onLog?.(
+        `SPEC approved with ${state.stack.questions.length} open question(s); see questions.md`,
+      );
+    }
     options.onProgress?.({ type: "phase-change", phase: "planning" });
     persistRunState(runDir, state);
   }
@@ -1756,7 +1818,12 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
     }
     const step = plannerStep(
       options.agents.planner,
-      buildStackPlannerPrompt(state.task, spec.text, state.stack.reworkFeedback),
+      buildStackPlannerPrompt(
+        state.task,
+        spec.text,
+        state.stack.reworkFeedback,
+        state.stack.questions,
+      ),
     );
     const outcome = await executeStackStep(options, state, runDir, step, "planner");
     if (outcome.kind === "error") return finish("failed", outcome.error);
@@ -1823,7 +1890,14 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
     }
     const step = reviewerStep(
       options.agents.reviewer,
-      buildStackReviewerPrompt(spec.text, checkedPlan.markdown, checkedPlan.hash),
+      buildStackReviewerPrompt(
+        spec.text,
+        checkedPlan.markdown,
+        checkedPlan.hash,
+        state.stack.questions.length > 0
+          ? `Пользователь утвердил SPEC с открытыми вопросами (${state.stack.questions.length}) как допущениями. Вопросы не являются основанием для blocked плана; проверяй сам план.`
+          : "",
+      ),
     );
     const outcome = await executeStackStep(options, state, runDir, step, "reviewer");
     if (outcome.kind === "error") return finish("failed", outcome.error);

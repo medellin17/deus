@@ -102,6 +102,37 @@ function refusePipelineCheckpoint(projectDir: string, runId: string): void {
   }
 }
 
+/**
+ * Cost totals drive the global `--max-cost`, so a malformed number must not
+ * reach arithmetic as NaN. Old checkpoints written by this runner always have
+ * these fields; a hand-edited record with a bad total is refused before any
+ * session.
+ */
+function assertTeamSummary(summary: unknown): asserts summary is TeamRunSummary {
+  if (typeof summary !== "object" || summary === null) {
+    throw new Error("summary must be an object");
+  }
+  const value = summary as Record<string, unknown>;
+  for (const field of ["cost", "leadCost"] as const) {
+    const number = value[field];
+    if (typeof number !== "number" || !Number.isFinite(number) || number < 0) {
+      throw new Error(`summary.${field} must be a finite non-negative number`);
+    }
+  }
+  for (const field of ["costKnown", "leadCostKnown"] as const) {
+    if (typeof value[field] !== "boolean") {
+      throw new Error(`summary.${field} must be a boolean`);
+    }
+  }
+  if (
+    typeof value.rounds !== "number" ||
+    !Number.isInteger(value.rounds) ||
+    value.rounds < 0
+  ) {
+    throw new Error("summary.rounds must be a non-negative integer");
+  }
+}
+
 function isTeamRecord(value: unknown, runId: string): value is TeamRunRecord {
   if (typeof value !== "object" || value === null) return false;
   const record = value as Record<string, unknown>;
@@ -140,6 +171,8 @@ export function loadTeamRun(projectDir: string, runId: string): TeamRunRecord | 
     );
   }
   try {
+    // Cost totals drive the global cap; a malformed number must not become NaN.
+    assertTeamSummary(raw.summary);
     // A malformed usage map would make an agent budget NaN-based; refuse it
     // here, where the operator can still see which file is wrong.
     readAgentUsage(raw.agentUsage, "team checkpoint");

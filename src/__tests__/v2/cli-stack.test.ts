@@ -225,6 +225,7 @@ void describe("stack CLI", () => {
     assert.match(waitingOutput, /status:   waiting/);
     assert.match(waitingOutput, /stack:    awaiting_spec/);
     assert.match(waitingOutput, /questions: 1/);
+    assert.match(waitingOutput, /Which contract\?/);
     assert.match(waitingOutput, /resume:.*--resume 'run-stack' --approve-spec/);
     assert.match(waitingOutput, /artifacts: \/tmp\/run-waiting/);
 
