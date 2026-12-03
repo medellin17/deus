@@ -38,6 +38,12 @@ void describe("estimateCost", () => {
     assert.equal(plain, variant);
   });
 
+  void it("prices the paid Hy4 Flash", () => {
+    const cost = estimateCost("opencode-go/hy4-flash#high", tokens(1_000_000, 1_000_000));
+    assert.ok(cost !== undefined);
+    assert.ok(Math.abs(cost - 0.351) < 0.0001, `unexpected cost: ${cost}`);
+  });
+
   void it("returns undefined for an unknown model", () => {
     assert.equal(estimateCost("unknown/model", tokens(1000, 1000)), undefined);
   });
