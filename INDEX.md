@@ -27,6 +27,7 @@
 |---|---|---|
 | [DESIGN-DECISIONS.md](DESIGN-DECISIONS.md) | Решения по длинным задачам, approval и границам доверия | Проектируешь длинный прогон или approval |
 | [DESIGN-LONG-HORIZON.md](DESIGN-LONG-HORIZON.md) | Дизайн задач на часы и сотни часов | Планируешь long-horizon режим |
+| [DESIGN-BOARD-IDEAS.md](DESIGN-BOARD-IDEAS.md) | Идеи на доску → спека → параллельная реализация; зазор board↔stack, место DAG, порядок шагов | Планируешь поток задач или вид графа доски |
 | [PILOT-LONG-HORIZON.md](PILOT-LONG-HORIZON.md) | Пилот `--prune`, гипотезы и контракт | Проверяешь гипотезы long-horizon |
 | [REPAIR-PLAN.md](REPAIR-PLAN.md) | Исторический план ремонта V1 | Только как история, не руководство |
 | [SCALING-PLAN.md](SCALING-PLAN.md) | Исторический план масштабирования | Только как история, не руководство |
