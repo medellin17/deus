@@ -583,10 +583,34 @@ runner сохраняет SPEC/PLAN, а reviewer/verifier получают read-
 Долгоживущая команда ведёт задачи в `<project>/.deus/board.db` (SQLite, WAL).
 `--board` открывает базу **только на чтение**: ничего не создаёт и не меняет.
 
-Статусы: `backlog → claimed → running → review → done`, плюс `blocked` и `cancelled`.
+Статусы: `backlog → claimed → running → review → done`, плюс `blocked`, `cancelled`
+и `awaiting_spec` — человеческая пауза: карточка ждёт спецификацию, а не исполнителя,
+и `--team-run` её не берёт.
 `running → done` запрещён: результат обязан пройти `review`, а в `done` задачу переводит
 только пройденный gate (`verification.status = passed`). Доска сама проверки не запускает:
 вызывающий передаёт результат `gate.ts` в `submit`, и только он отвечает за его правдивость.
+
+Переходы phase 1:
+
+| Из | Действие | В |
+|---|---|---|
+| `backlog` | `await-spec` | `awaiting_spec` |
+| `awaiting_spec` | `spec-ready` | `backlog` |
+| `awaiting_spec` | `cancel` | `cancelled` |
+
+`await-spec` из любого другого статуса, как и `spec-ready` не из `awaiting_spec`, —
+`invalid_transition` (exit 1). Обе команды бесплатные: не зовут модель, не создают
+сессию, не меняют `attempt` — повторная команда не даёт тихого no-op, а ту же ошибку.
+
+`awaiting_spec` на доске — не фаза пайплайна: в stack (`run.json`) фаза
+`awaiting_spec` снимается `--approve-spec --resume`, а на доске статус снимает
+`--board-task spec-ready` (и возвращает задачу в `backlog`).
+
+Схема: `board.db` — SQLite v6. В v6 в `CHECK(board_tasks.status)` добавился только
+статус `awaiting_spec`; колонок `flow` и `stack_run` нет — в phase 1 ни один writer
+их не пишет, а в phase 2 они придут отдельной миграцией (v7 или additive). Миграция
+идемпотентна через `user_version`, но rebuild таблицы не read-only: перед первой
+миграцией v5→v6 сделайте backup — `cp board.db board.db.bak` — и мигрируйте forward-only.
 
 Задачу забирает один: аренда идёт через CAS, `claimed` живёт по лизингу от 1 до 600 с
 (по умолчанию 120), просроченную аренду можно перехватить. У `running` лизинга нет: если
@@ -624,12 +648,69 @@ deus --board-task rework --board-id bt-… --board-note "что поправит
 deus --board-task retry --board-id bt-…
 deus --board-task block --board-id bt-… --board-reason "…" [--board-token …]
 deus --board-task cancel --board-id bt-… [--board-token …]
+deus --board-task await-spec --board-id bt-… [--board-reason "…"]
+deus --board-task spec-ready --board-id bt-…
 ```
 
 `submit` требует явный `--board-gate`: доска не угадывает, прошли проверки или нет.
 Ошибка печатается как `error: <код>: <текст>` и даёт exit 1. Код есть у переходов доски
 (`invalid_transition`, `not_owner`, `verification_required`, `not_found`…) и у ошибок
 аргументов (`invalid_input`), так что агент-ведущий разбирает код, а не строку.
+
+`await-spec`/`spec-ready` — статусные переходы без токена: доска сначала проверяется
+read-only, поэтому без доски или задачи — `not_found` (exit 1), а `.deus` и команда
+`main` не создаются; вывод — `task: <id> status: <…>`.
+
+`--board-message <text>` кладёт заметку человека на задачу (`task/human-message`):
+нужны `--board-id`, актор — `--board-actor` (по умолчанию `main`); вывод —
+`task <id>: note added`. Заметка не меняет статус задачи; раннер читает её только в
+промпт rework (последние три, обрезанные в 500 символов).
+
+`--board` печатает по командам: `team <name> (<teamId>) — <status>`, затем задачи;
+`awaiting_spec`-задачи — отдельным блоком до остальных, с готовой командой:
+
+```text
+  awaiting spec:
+    bt-… Название (attempt 1) @assignee
+    approve: deus --board-task spec-ready --board-id bt-…
+```
+
+Заметки печатаются после строки задачи (`note [actor, дата]: текст`); путь к SPEC доска
+не печатает. Если в команде только `awaiting_spec`-задачи, печатается только блок
+`awaiting spec`; `(no tasks)` — только когда задач нет вообще.
+
+### Граф: `--board-graph`
+
+Read-only представление того же графа, который исполняет `--team-run`:
+
+```bash
+deus --board-graph [--board-team <name>] [--board-status <csv>] [--json]
+```
+
+- Доска открывается read-only: ничего не создаёт, не мигрирует и не пишет события.
+  Без доски — `board: not created yet` (exit 0); с `--json` — пустой граф
+  `boardCreated: false`.
+- `--board-team <name>` — фильтр по имени команды; неизвестная команда —
+  `not_found`, exit 1. Без флага — все команды.
+- `--board-status <csv>` — фильтр по статусам (все восемь, включая
+  `awaiting_spec`). Фильтр — проекция уже построенного графа: ready, слои и циклы
+  считаются по полной доске, затем убираются узлы без нужного статуса; скрытые
+  зависимости помечаются `(hidden)`. Неизвестный статус — `invalid_input`, exit 1.
+- `--json` — тот же граф машиночитаемым объектом: `version`, `boardCreated`,
+  `teams[].nodes/edges/layers/ready/waiting/unresolved/cycles/missingDependencies`,
+  диагностика — `diagnostics` (`cycle`, `missing_dependency`,
+  `invalid_dependency_json`). Печатается только объект, сообщения идут в stderr;
+  поля `flow` нет — phase 1 её не добавляет.
+- Текст: `team <name> (<teamId>) — <status>`, затем `ready (N)`, слои (`layer 0:`
+  и т.д.), `waiting (N): ждёт зависимости`, `unresolved (N):`, блок mermaid
+  (`flowchart TD`, узлы `n0`, `n1`, …). Графическое `waiting` — задачи, ждущие
+  зависимости, а не `waiting` из итоговой строки команды.
+- Ready — тот же предикат, что у `selectReadyTasks`: `backlog` со всеми выполненными
+  зависимостями или `claimed` с истёкшим лизингом; порядок — `priority` desc,
+  `createdAt` asc. Граф не дублирует предикат: общий `board-ready.ts` используют и
+  раннер, и граф (см. C15).
+- Exit: `0`, если граф чист; `1`, если есть диагностика (цикл, отсутствующая
+  зависимость, битый `depends_on_json`) — сам граф при этом всё равно печатается.
 
 ## Команда: worktree, gate, merge
 
@@ -684,13 +765,19 @@ claim (`--board-actor`), ролью не считается и ведёт к fal
 | прошлый прогон умер | любой следующий командный прогон (не обязательно той же команды) видит метку о падении (`.deus/crashed-run.json`, она переживает и чужие прогоны) и переводит в `blocked` те `running` задачи, у которых раннерный `execution_ref` (`run-…/bt-…`); причина называет прогон, `git log --grep` и ветки. Продолжения нет, только `retry`/`cancel`. Задача, начатая руками через `--board-task start`, не трогается; если lock удалили руками, прогон только предупредит. |
 
 Exit-коды: `0` — все задачи `done` (или брать было нечего); `2` — есть `review`/`blocked`,
-прогон прерван (`skipped: interrupted`) или в очереди остались задачи (`waiting`), то есть
-человеку есть что решать; `1` — ошибка прогона (не git, грязный проект, нет проверок, занято)
-или сработавший потолок стоимости (`--max-cost`).
-Строка итога печатает `waiting=<n>`: столько задач команды ещё ждут своей очереди, например
-из-за незакрытой зависимости. Задачи, которые уже попали в строки `task:` (в том числе
-остановленные потолком стоимости), в `waiting` не дублируются. При непустом exit code
-печатается готовая `resume:`-команда с тем же run id и путь `artifacts:` к checkpoint. Прогон требует чистого проекта
+прогон прерван (`skipped: interrupted`), в очереди остались задачи (`waiting`) или есть
+`awaiting_spec` — в каждом случае человеку есть что решать; `1` — ошибка прогона
+(не git, грязный проект, нет проверок, занято) или сработавший потолок стоимости
+(`--max-cost`).
+Строка итога печатает `waiting=<n>` и `awaiting_spec=<n>`: `waiting` — сколько задач
+команды ещё ждут своей очереди (например, из-за незакрытой зависимости), а
+`awaiting_spec` — сколько карточек ждёт спецификации; `awaiting_spec` в `waiting` не
+входит. Задачи, которые уже попали в строки `task:` (в том числе остановленные потолком
+стоимости), в `waiting` не дублируются. Ready-путь команды (`selectReadyTasks`,
+`planTeamTasks`, счётчик `awaitingSpec`) видит все задачи команды — старый потолок
+`limit: 1_000` у него снят; `waiting`, `review` и recovery сохраняют потолок 1000
+(см. SPEC §5.3). При непустом exit code печатается готовая `resume:`-команда с тем же
+run id и путь `artifacts:` к checkpoint. Прогон требует чистого проекта
 (`error: dirty_worktree`) и один на проект (`.deus/run.lock`, `error: run_busy`). Тот же lock
 берёт и обычный прогон пайплайна: они пишут один `projectDir`, один git index и один каталог
 `worktrees`, поэтому два прогона в проекте разведены по времени, а не по удаче. Если lock
@@ -731,8 +818,9 @@ sweep их не удаляет.
 чужой `team.json` — `invalid_input`, pipeline `run.json` — `invalid_checkpoint`.
 
 `.deus/runs/<runId>/team.json` — evidence прогона: teamId, модель, checks, запрошенные
-`--team-tasks`, задачи с итогом попытки, `agentUsage` (расход и число сессий по агенту)
-и terminal summary. Доска остаётся source of truth для статуса задач; файл пишется
+`--team-tasks`, задачи с итогом попытки, `agentUsage` (расход и число сессий по агенту),
+`summary.awaitingSpec` (сколько карточек на паузе `awaiting_spec`) и terminal summary.
+Доска остаётся source of truth для статуса задач; файл пишется
 атомарно после каждой задачи и в конце. Нет файла, но id валиден — resume идёт по доске
 с предупреждением. По `agentUsage` team проверяет `budget` агента до задачи и продолжает
 счёт после resume; чекпоинт без него даёт предупреждение и начинает с нуля.
@@ -1030,6 +1118,9 @@ opencode-go/hy4-flash-free#high
   вердикт вызывающего, `accept` его принимает. Любой процесс с shell и доступом к
   `.deus/board.db` может поставить задаче `done`. Вердикт гейта доверенный ровно настолько,
   насколько доверен тот, кто запускает.
+- **`spec-ready` — UX-гейт, а не проверка.** Переход в `backlog` не читает и не сверяет
+  `SPEC.md`: нет hash, approval, модели, сессии и расхода; `attempt` не меняется. Кто нажал,
+  тот и решил: следующая попытка исполнителя получает задачу как обычную backlog-карточку.
 - **`.deus` и `.git` доступны агенту.** «Не трогай `.deus/**`» в промпте — просьба. Политика прав
   ограничивает инструменты модели, но не подпроцессы, которые она запускает.
 - **Гейт исполняет код агента.** `checks` берутся из `deus.json`, команды по умолчанию —

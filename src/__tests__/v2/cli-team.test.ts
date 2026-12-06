@@ -6,7 +6,7 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { formatCost, teamResumeCommand, teamRunFlags, teamRunIdFor } from "../../v2/cli.ts";
+import { formatCost, teamResumeCommand, teamRunFlags, teamRunIdFor, teamSummaryLine } from "../../v2/cli.ts";
 import { openBoard } from "../../v2/board.ts";
 import { teamExitCode, type TeamRunResult } from "../../v2/team.ts";
 
@@ -61,6 +61,7 @@ function summary(overrides: Partial<TeamRunResult>): TeamRunResult {
     errors: 0,
     skipped: 0,
     waiting: 0,
+    awaitingSpec: 0,
     rounds: 0,
     leadCost: 0,
     leadCostKnown: true,
@@ -99,6 +100,21 @@ void describe("teamExitCode", () => {
 
   void it("returns 1 when the runner itself failed", () => {
     assert.equal(teamExitCode(summary({ errors: 1, review: 1 })), 1);
+  });
+
+  void it("returns 2 when a task waits for a human spec", () => {
+    assert.equal(teamExitCode(summary({ awaitingSpec: 1 })), 2);
+    // A pause must not mask a runner error or the cost cap.
+    assert.equal(teamExitCode(summary({ awaitingSpec: 1, errors: 1 })), 1);
+    assert.equal(teamExitCode(summary({ awaitingSpec: 1, costCapped: true })), 1);
+  });
+});
+
+void describe("teamSummaryLine", () => {
+  void it("prints the awaiting_spec count on stdout", () => {
+    const line = teamSummaryLine(summary({ awaitingSpec: 2, waiting: 1, merged: 1 }));
+    assert.match(line, /awaiting_spec=2/);
+    assert.match(line, /waiting=1/);
   });
 });
 

@@ -22,6 +22,7 @@ function task(overrides: Partial<BoardTask> = {}): BoardTask {
     status: "review",
     priority: 0,
     dependsOn: [],
+    dependsOnValid: true,
     artifacts: [],
     createdBy: "main",
     attempt: 2,

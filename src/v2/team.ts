@@ -5,6 +5,11 @@ import path from "node:path";
 import type { AgentRef } from "./agents.ts";
 import { BoardError } from "./board.ts";
 import type { Board, BoardEvent, BoardStatus, BoardTask, Verification } from "./board.ts";
+import {
+  listTeamTasks,
+  readyTasks,
+  type ReadyCandidate,
+} from "./board-ready.ts";
 import type { OpenCodeClient } from "./client.ts";
 import { SessionExecutor, type SessionExecutorOptions } from "./executor.ts";
 import { applyBaseline, runGate } from "./gate.ts";
@@ -152,6 +157,9 @@ export function teamExitCode(result: TeamRunResult): number {
   if (result.tasks.some((task) => task.reason === "interrupted")) return 2;
   if (result.tasks.some((task) => task.reason?.startsWith("returned for rework"))) return 2;
   if (result.waiting > 0) return 2;
+  // A card parked for a human spec is work left too, but only after the runner
+  // itself is healthy: errors and the cost cap above still win.
+  if (result.awaitingSpec > 0) return 2;
   return 0;
 }
 
@@ -165,6 +173,8 @@ export interface TeamRunResult {
   skipped: number;
   /** Tasks of the team still waiting for their turn after the run. */
   waiting: number;
+  /** Tasks parked in `awaiting_spec`: a human pause, not part of `waiting`. */
+  awaitingSpec: number;
   /** Pools actually executed. */
   rounds: number;
   /** Part of `cost` spent on the advisor. */
@@ -274,7 +284,7 @@ function planTeamTasks(
   const actor = options.actor ?? "team";
   const settings = new Map<string, TaskSettings>();
 
-  for (const task of board.list({ teamId: options.teamId, limit: 1_000 })) {
+  for (const task of listTeamTasks(board, options.teamId)) {
     // Only tasks this run can still pick up: a finished task with an old
     // assignee must not block the whole team, `running` is recovered rather
     // than re-run, and `blocked` needs an explicit human retry first.
@@ -332,6 +342,22 @@ export function reworkNotes(board: Board, taskId: string, limit = 3): string[] {
   return notesFromEvents(reworkEvents(board, taskId), limit);
 }
 
+const HUMAN_NOTE_LIMIT = 500;
+
+/** Human notes for the next prompt, oldest first and clipped only here. */
+export function humanNotes(board: Board, taskId: string, limit = 3): string[] {
+  return board
+    .humanMessages(taskId, limit)
+    .reverse()
+    .map((event) => (event.payload as { text?: unknown }).text)
+    .filter((text): text is string => typeof text === "string" && text.trim().length > 0)
+    .map((text) =>
+      text.length > HUMAN_NOTE_LIMIT
+        ? `${text.slice(0, HUMAN_NOTE_LIMIT - 1)}…`
+        : text,
+    );
+}
+
 /**
  * The branch a previous attempt left behind. The board remembers it until a
  * block clears the artifacts, so a retried task falls back to git: the newest
@@ -355,7 +381,7 @@ function attemptOf(branch: string): number {
 
 function promptFor(
   task: BoardTask,
-  context: { notes: string[]; diff?: string },
+  context: { notes: string[]; human: string[]; diff?: string },
 ): string {
   const lines = [
     "Ты работаешь в отдельном git worktree этой задачи.",
@@ -363,11 +389,15 @@ function promptFor(
     `Задача: ${task.title}`,
   ];
 
-  // The lead's notes come before the goal: when they disagree, the note wins,
-  // and the goal is usually the thing that was just rejected.
-  if (context.notes.length > 0) {
-    lines.push("", "Предыдущая попытка отклонена. Это важнее цели ниже:");
-    for (const note of context.notes) lines.push(`- ${note}`);
+  // Rework notes and human notes come before the goal: when they disagree, the
+  // note wins, and the goal is usually the thing that was just rejected.
+  const notes = [...context.notes, ...context.human];
+  if (notes.length > 0) {
+    lines.push(
+      "",
+      "Предыдущая попытка отклонена. Заметки и указания человека важнее цели ниже:",
+    );
+    for (const note of notes) lines.push(`- ${note}`);
   }
 
   lines.push("", `Цель: ${task.goal}`);
@@ -396,16 +426,33 @@ function promptFor(
   return lines.join("\n");
 }
 
+function readyCandidate(task: BoardTask): ReadyCandidate {
+  return {
+    id: task.boardTaskId,
+    status: task.status,
+    dependsOn: task.dependsOn,
+    dependsOnValid: task.dependsOnValid,
+    leaseUntil: task.leaseUntil,
+    priority: task.priority,
+    createdAt: task.createdAt,
+  };
+}
+
 /**
  * Ready means: unclaimed work in this team whose dependencies are all done.
  * A claim whose lease expired is ready too: the previous runner died.
+ *
+ * The predicate itself lives in `board-ready.ts`, shared with the graph. The
+ * team task list comes from `listTeamTasks` without a limit, so ready contains
+ * exactly what the graph shows, even past 1000 tasks. `taskIds` validation
+ * stays here because only the team path has that argument.
  */
 export function selectReadyTasks(
   board: Board,
   teamId: string,
   taskIds?: string[],
 ): BoardTask[] {
-  const all = board.list({ teamId, limit: 1_000 });
+  const all = listTeamTasks(board, teamId);
   const byId = new Map(all.map((task) => [task.boardTaskId, task]));
 
   if (taskIds !== undefined) {
@@ -416,26 +463,12 @@ export function selectReadyTasks(
     }
   }
 
-  const done = new Set(
-    all.filter((task) => task.status === "done").map((task) => task.boardTaskId),
-  );
-  const now = Date.now();
-  const candidates = taskIds
-    ? [...new Set(taskIds)].map((id) => byId.get(id) as BoardTask)
-    : all;
-
-  return candidates
-    .filter((task) => {
-      if (!task.dependsOn.every((id) => done.has(id))) return false;
-      if (task.status === "backlog") return true;
-      if (task.status !== "claimed") return false;
-      const lease = task.leaseUntil ? Date.parse(task.leaseUntil) : 0;
-      return lease <= now;
-    })
-    .sort(
-      (left, right) =>
-        right.priority - left.priority || left.createdAt.localeCompare(right.createdAt),
-    );
+  let ready = readyTasks(all.map(readyCandidate), { now: Date.now() });
+  if (taskIds !== undefined) {
+    const selected = new Set(taskIds);
+    ready = ready.filter((task) => selected.has(task.id));
+  }
+  return ready.map((task) => byId.get(task.id) as BoardTask);
 }
 
 function shortRun(runId: string): string {
@@ -744,8 +777,15 @@ async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResul
     started = true;
 
     const notes = reworkNotes(board, task.boardTaskId);
-    if (notes.length === 0 && task.resultSummary && task.resultSummary.trim().length > 0) {
-      // No note from the lead: the runner's own verdict is the next best input.
+    const human = humanNotes(board, task.boardTaskId);
+    if (
+      notes.length === 0 &&
+      human.length === 0 &&
+      task.resultSummary &&
+      task.resultSummary.trim().length > 0
+    ) {
+      // No note from the lead or a human: the runner's own verdict is the next
+      // best input.
       notes.push(task.resultSummary.trim());
     }
     const prevBranch = previousBranch(options.projectDir, task);
@@ -755,7 +795,7 @@ async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResul
         `task ${task.boardTaskId}: previous branch ${prevBranch} has no readable diff`,
       );
     }
-    const prompt = promptFor(task, { notes, diff });
+    const prompt = promptFor(task, { notes, human, diff });
 
     const execution = await deps.executor.run({
       step: { id: task.boardTaskId, agent, model, task: prompt },
@@ -1129,7 +1169,12 @@ function recordStatus(
 ): TeamRunStatus {
   if (aborted || tasks.some((task) => task.reason === "interrupted")) return "interrupted";
   if (summary.errors > 0 || summary.costCapped) return "failed";
-  if (summary.review + summary.blocked + summary.waiting > 0) return "waiting";
+  if (
+    summary.review + summary.blocked + summary.waiting + (summary.awaitingSpec ?? 0) >
+    0
+  ) {
+    return "waiting";
+  }
   return "succeeded";
 }
 
@@ -1170,6 +1215,18 @@ export async function runCodingTeam(
     options.onProgress?.(
       `agent "${agent}" has no entry in .opencode/agents; workspace and budget are not applied`,
     );
+  }
+
+  // A card parked for a human spec is a pause, not an operator error: name it
+  // in the progress and leave it for the next run after `spec-ready`.
+  if (options.taskIds !== undefined) {
+    const requested = new Set(options.taskIds);
+    for (const task of listTeamTasks(board, options.teamId)) {
+      if (task.status !== "awaiting_spec" || !requested.has(task.boardTaskId)) continue;
+      options.onProgress?.(
+        `warn: ${task.boardTaskId} is awaiting spec; it will not run until a human marks it ready`,
+      );
+    }
   }
 
   const parallel = Math.min(
@@ -1448,6 +1505,7 @@ export async function runCodingTeam(
         errors: tasks.filter((task) => task.status === "error").length,
         skipped: tasks.filter((task) => task.status === "skipped").length,
         waiting: final?.waiting ?? 0,
+        awaitingSpec: final?.awaitingSpec ?? previous?.awaitingSpec ?? 0,
         rounds: (previous?.rounds ?? 0) + rounds,
         cost: costNow(),
         costKnown: budget.known(),
@@ -1686,6 +1744,11 @@ export async function runCodingTeam(
         (task.status === "backlog" || task.status === "claimed") &&
         !results.has(task.boardTaskId),
     ).length;
+    // A human pause is not team queue: count it on the full team list, the
+    // same helper the ready path uses, and keep it out of `waiting`.
+    const awaitingSpec = listTeamTasks(board, options.teamId).filter(
+      (task) => task.status === "awaiting_spec",
+    ).length;
 
     // A task the lead returned is in the backlog, not waiting for a review.
     // This happens only when the run stops between rounds (cost cap, abort).
@@ -1711,6 +1774,7 @@ export async function runCodingTeam(
       errors: list.filter((task) => task.status === "error").length,
       skipped: list.filter((task) => task.status === "skipped").length,
       waiting,
+      awaitingSpec,
       rounds,
       cost: costNow(),
       leadCost,

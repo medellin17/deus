@@ -8,6 +8,15 @@ import path from "node:path";
 import { listAgentRefs, loadAgents } from "./agents.ts";
 import { applyRun } from "./apply.ts";
 import { BoardError, openBoard, type Board } from "./board.ts";
+import {
+  buildTeamGraph,
+  projectGraph,
+  renderGraphText,
+  toBoardGraph,
+  type GraphDiagnostic,
+  type TeamGraph,
+} from "./board-graph.ts";
+import { listTeamTasks } from "./board-ready.ts";
 import { createOpenCodeClient } from "./client.ts";
 import { loadConfig, resolveChecks, type DeusConfig } from "./config.ts";
 import { SessionExecutor } from "./executor.ts";
@@ -41,7 +50,7 @@ import {
 import { resolveStackAgents, STACK_ROLES } from "./roles.ts";
 import { assertStackDocumentsUnchanged, runStack, type StackProgress } from "./stack.ts";
 import { runSwarm, swarmExitCode, SwarmError, type SwarmLimits } from "./swarm.ts";
-import { runCodingTeam, teamExitCode, TeamError } from "./team.ts";
+import { runCodingTeam, teamExitCode, TeamError, type TeamRunResult } from "./team.ts";
 import { loadTeamRun, TeamRecordError, type TeamRunRecord } from "./team-state.ts";
 import {
   isWakeDisabled,
@@ -84,6 +93,9 @@ export interface CliOptions {
   json: boolean;
   smoke: boolean;
   board: boolean;
+  boardGraph: boolean;
+  boardStatus?: string;
+  boardMessage?: string;
   wake: boolean;
   wakeStatus: boolean;
   wakeRegister?: string;
@@ -157,6 +169,10 @@ Options:
   --plan-only          Ask the planner for a plan and exit
   --from-plan <file>   Run a plan produced by --plan-only
   --board              Print the task board and exit (read-only)
+  --board-graph        Print the team task graph and exit (read-only)
+  --board-status <csv> Filter --board-graph by task statuses (comma-separated)
+  --board-team <name>  Filter --board-graph by team name
+  --board-message <text> Add a human note to a task (needs --board-id, --board-actor)
   --wake               Deliver one wave of pending wake events and exit
   --wake-status        Print the wake outbox and exit (read-only)
   --team-add           Create a team (--team-name, --team-goal, --team-lead)
@@ -173,7 +189,7 @@ Options:
   --swarm-max-iterations <n> Nodes before the swarm stops (default: 8)
   --swarm-execution-timeout <s> Whole-swarm deadline (default: 900)
   --swarm-node-timeout <s> Per-agent deadline (default: 120)
-  --board-task <act>   Board mutation: add|claim|start|submit|accept|rework|retry|block|cancel
+  --board-task <act>   Board mutation: add|claim|start|submit|accept|rework|retry|block|cancel|await-spec|spec-ready
   --board-id <id>      Task id for --board-task
   --board-actor <name> Who performs the mutation (default: main)
   --board-assignee <name> Optional assignee for "add" (default: unassigned)
@@ -182,7 +198,7 @@ Options:
   --board-token <tok>  Claim token for start|submit|block|cancel
   --board-execution-ref <ref>  run-…/step-id for "start"
   --board-summary <text> / --board-gate <passed|failed|skipped>  For "submit"
-  --board-reason <text> / --board-note <text>  For "block" / "rework"
+  --board-reason <text> / --board-note <text>  For "block" / "await-spec" / "rework"
   --board-depends-on <ids> / --board-priority <n>  For "add".
   --wake-register <id> Record the team lead's session for wake delivery
   --wake-max-cost <usd>  Soft per-wave ceiling on reconciled cost (default: 1.00)
@@ -236,6 +252,7 @@ function parseArgs(argv: string[]): CliOptions {
     json: false,
     smoke: false,
     board: false,
+    boardGraph: false,
     wake: false,
     wakeStatus: false,
     boardActor: "main",
@@ -338,6 +355,15 @@ function parseArgs(argv: string[]): CliOptions {
         break;
       case "--board":
         options.board = true;
+        break;
+      case "--board-graph":
+        options.boardGraph = true;
+        break;
+      case "--board-status":
+        options.boardStatus = next();
+        break;
+      case "--board-message":
+        options.boardMessage = next();
         break;
       case "--wake":
         options.wake = true;
@@ -534,6 +560,48 @@ function parseArgs(argv: string[]): CliOptions {
   if (options.board && options.boardTask !== undefined) {
     throw new CliInputError("--board cannot be combined with --board-task");
   }
+  if (options.boardGraph) {
+    const together: Array<[boolean, string]> = [
+      [options.board, "--board"],
+      [options.boardTask !== undefined, "--board-task"],
+      [options.boardMessage !== undefined, "--board-message"],
+      [options.teamRun, "--team-run"],
+      [options.wake, "--wake"],
+      [options.wakeStatus, "--wake-status"],
+      [options.wakeRegister !== undefined, "--wake-register"],
+      [options.swarm, "--swarm"],
+    ];
+    for (const [present, flag] of together) {
+      if (present) throw new CliInputError(`--board-graph cannot be combined with ${flag}`);
+    }
+    for (const status of splitCsv(options.boardStatus)) {
+      if (!BOARD_GRAPH_STATUSES.includes(status)) {
+        throw new CliInputError(`--board-status: unknown status "${status}"`);
+      }
+    }
+  } else if (options.boardStatus !== undefined) {
+    throw new CliInputError("--board-status is only valid with --board-graph");
+  }
+  if (options.boardMessage !== undefined) {
+    const together: Array<[boolean, string]> = [
+      [options.board, "--board"],
+      [options.boardTask !== undefined, "--board-task"],
+      [options.teamRun, "--team-run"],
+      [options.wake, "--wake"],
+      [options.wakeStatus, "--wake-status"],
+      [options.wakeRegister !== undefined, "--wake-register"],
+      [options.swarm, "--swarm"],
+    ];
+    for (const [present, flag] of together) {
+      if (present) throw new CliInputError(`--board-message cannot be combined with ${flag}`);
+    }
+    if (options.boardMessage.trim().length === 0) {
+      throw new CliInputError("--board-message must not be empty");
+    }
+    if (options.boardId === undefined || options.boardId.trim().length === 0) {
+      throw new CliInputError("--board-message requires --board-id");
+    }
+  }
   if (options.teamAdd && options.boardTask !== undefined) {
     throw new CliInputError("--team-add cannot be combined with --board-task");
   }
@@ -546,11 +614,22 @@ function parseArgs(argv: string[]): CliOptions {
   if (options.smoke && options.boardTask !== undefined) {
     throw new CliInputError("--smoke cannot be combined with --board-task");
   }
+  if (options.boardTask !== undefined) {
+    const together: Array<[boolean, string]> = [
+      [options.wake, "--wake"],
+      [options.wakeStatus, "--wake-status"],
+      [options.wakeRegister !== undefined, "--wake-register"],
+    ];
+    for (const [present, flag] of together) {
+      if (present) throw new CliInputError(`--board-task cannot be combined with ${flag}`);
+    }
+  }
   if (options.teamRun) {
     const together: Array<[boolean, string]> = [
       [options.teamAdd === true, "--team-add"],
       [options.board, "--board"],
       [options.boardTask !== undefined, "--board-task"],
+      [options.boardMessage !== undefined, "--board-message"],
       [options.wake, "--wake"],
       [options.wakeStatus, "--wake-status"],
       [options.wakeRegister !== undefined, "--wake-register"],
@@ -614,6 +693,7 @@ function parseArgs(argv: string[]): CliOptions {
       [options.teamAdd === true, "--team-add"],
       [options.board, "--board"],
       [options.boardTask !== undefined, "--board-task"],
+      [options.boardMessage !== undefined, "--board-message"],
       [options.wake, "--wake"],
       [options.wakeStatus, "--wake-status"],
       [options.wakeRegister !== undefined, "--wake-register"],
@@ -1136,6 +1216,11 @@ async function runPlanOnly(
   return 0;
 }
 
+function oneLineNote(value: string, max = 120): string {
+  const flat = value.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
 function showBoard(projectDir: string): number {
   let board: Board;
   try {
@@ -1156,12 +1241,43 @@ function showBoard(projectDir: string): number {
         console.log("  (no tasks)");
         continue;
       }
-      for (const task of tasks) {
+
+      const printNotes = (taskId: string) => {
+        for (const note of board.humanMessages(taskId, 3).reverse()) {
+          const text = (note.payload as { text?: unknown }).text;
+          if (typeof text === "string" && text.trim().length > 0) {
+            console.log(`    note [${note.actor}, ${note.createdAt}]: ${oneLineNote(text)}`);
+          }
+        }
+      };
+
+      // `awaiting_spec` is a human pause, not a run stage: it gets its own
+      // block above the ordinary tasks, with the command that unparks it.
+      // The board never prints a SPEC path or a `spec:` marker.
+      const awaiting = tasks.filter((task) => task.status === "awaiting_spec");
+      const rest = tasks.filter((task) => task.status !== "awaiting_spec");
+      if (awaiting.length > 0) {
+        console.log("  awaiting spec:");
+        for (const task of awaiting) {
+          const assignee = task.assignee ? ` @${task.assignee}` : "";
+          console.log(
+            `  ${task.boardTaskId} ${task.title} (attempt ${task.attempt})${assignee}`,
+          );
+          console.log(
+            `  approve: deus --board-task spec-ready --board-id ${task.boardTaskId}`,
+          );
+          printNotes(task.boardTaskId);
+        }
+        if (rest.length > 0) console.log("");
+      }
+
+      for (const task of rest) {
         const assignee = task.assignee ? ` @${task.assignee}` : "";
         const model = task.model ? ` model=${task.model}` : "";
         console.log(
           `  [${task.status}] ${task.boardTaskId} ${task.title}${assignee}${model} (attempt ${task.attempt})`,
         );
+        printNotes(task.boardTaskId);
       }
     }
 
@@ -1176,6 +1292,73 @@ function showBoard(projectDir: string): number {
       }
     }
     return 0;
+  } finally {
+    board.close();
+  }
+}
+
+function boardGraphDiagnostic(diagnostic: GraphDiagnostic): string {
+  switch (diagnostic.code) {
+    case "cycle":
+      return `error: cycle: ${diagnostic.taskIds.join(" -> ")} -> ${diagnostic.taskIds[0]}`;
+    case "missing_dependency":
+      return `error: missing_dependency: ${diagnostic.taskId} is missing ${diagnostic.missing.join(", ")}`;
+    case "invalid_dependency_json":
+      return `error: invalid_dependency_json: ${diagnostic.taskId} depends_on_json is not a string array`;
+  }
+}
+
+/**
+ * Read-only graph view: opens the board without creating, migrating or
+ * writing events. Exits 1 when the graph has cycles, missing dependencies or
+ * corrupt `depends_on_json`; the rest of the graph is still printed.
+ */
+function showBoardGraph(projectDir: string, options: CliOptions): number {
+  let board: Board;
+  try {
+    board = openBoard(projectDir, { readonly: true });
+  } catch (error) {
+    if (error instanceof BoardError && error.code === "not_found") {
+      if (options.json) {
+        console.log(JSON.stringify(toBoardGraph([], false), null, 2));
+      } else {
+        console.log("board: not created yet");
+      }
+      return 0;
+    }
+    throw error;
+  }
+
+  const statuses = options.boardStatus !== undefined ? splitCsv(options.boardStatus) : undefined;
+
+  try {
+    const teams: TeamGraph[] = [];
+    for (const team of board.listTeams()) {
+      if (options.boardTeam !== undefined && team.name !== options.boardTeam) continue;
+      const tasks = listTeamTasks(board, team.teamId);
+      const graph = buildTeamGraph({
+        team: { teamId: team.teamId, name: team.name, status: team.status },
+        tasks,
+        now: Date.now(),
+      });
+      teams.push(projectGraph(graph, statuses));
+    }
+
+    if (options.boardTeam !== undefined && teams.length === 0) {
+      log(`error: not_found: team ${options.boardTeam}`);
+      return 1;
+    }
+
+    const graph = toBoardGraph(teams, true);
+    if (options.json) {
+      console.log(JSON.stringify(graph, null, 2));
+    } else {
+      console.log(teams.map((team) => renderGraphText(team, statuses)).join("\n\n"));
+    }
+    for (const diagnostic of graph.diagnostics) {
+      log(boardGraphDiagnostic(diagnostic));
+    }
+    return graph.diagnostics.length > 0 ? 1 : 0;
   } finally {
     board.close();
   }
@@ -1290,6 +1473,23 @@ class CliInputError extends Error {
   readonly code = "invalid_input";
 }
 
+/** Statuses `--board-status` accepts. `awaiting_spec` is part of schema v6. */
+const BOARD_GRAPH_STATUSES = [
+  "backlog",
+  "claimed",
+  "running",
+  "review",
+  "done",
+  "blocked",
+  "cancelled",
+  "awaiting_spec",
+];
+
+function splitCsv(value: string | undefined): string[] {
+  if (value === undefined) return [];
+  return value.split(",").map((item) => item.trim()).filter((item) => item.length > 0);
+}
+
 function actorName(value: string | undefined): string {
   const actor = (value ?? "main").trim();
   if (actor.length === 0) {
@@ -1322,6 +1522,34 @@ function runTeamAdd(projectDir: string, options: CliOptions): number {
   }
 }
 
+function runBoardMessage(projectDir: string, options: CliOptions): number {
+  // Check existence read-only first: opening writable would create .deus and
+  // the main team before we could report that there is no board.
+  let probe: Board | undefined;
+  try {
+    probe = openBoard(projectDir, { readonly: true });
+  } catch (error) {
+    return reportBoardError(error);
+  } finally {
+    probe?.close();
+  }
+
+  let board: Board | undefined;
+  try {
+    const id = requireOption(options.boardId, "--board-id");
+    const actor = actorName(options.boardActor);
+    const text = requireOption(options.boardMessage, "--board-message");
+    board = openBoard(projectDir);
+    board.addHumanMessage(id, actor, text);
+    console.log(`task ${id}: note added`);
+    return 0;
+  } catch (error) {
+    return reportBoardError(error);
+  } finally {
+    board?.close();
+  }
+}
+
 function reportBoardError(error: unknown): number {
   if (error instanceof BoardError) {
     console.error(`error: ${error.code}: ${error.message}`);
@@ -1340,6 +1568,33 @@ function runBoardTask(projectDir: string, options: CliOptions): number {
   try {
     const action = requireOption(options.boardTask, "--board-task");
     const actor = actorName(options.boardActor);
+
+    // `await-spec`/`spec-ready` are free status changes: the board is probed
+    // read-only first so a missing board or task is `not_found` without
+    // creating `.deus` and the main team.
+    if (action === "await-spec" || action === "spec-ready") {
+      const id = requireOption(options.boardId, "--board-id");
+      const probe = openBoard(projectDir, { readonly: true });
+      try {
+        if (!probe.getTask(id)) {
+          throw new BoardError("not_found", `task not found: ${id}`);
+        }
+      } catch (error) {
+        return reportBoardError(error);
+      } finally {
+        probe.close();
+      }
+      board = openBoard(projectDir);
+      if (action === "await-spec") {
+        board.awaitSpec(id, actor, { reason: options.boardReason });
+        console.log(`task: ${id} status: awaiting_spec`);
+      } else {
+        board.markSpecReady(id, actor);
+        console.log(`task: ${id} status: backlog`);
+      }
+      return 0;
+    }
+
     board = openBoard(projectDir);
 
     switch (action) {
@@ -1650,6 +1905,18 @@ async function runSwarmCli(signal: AbortSignal, options: CliOptions): Promise<nu
   }
 }
 
+/** The final `team:` line; pure so its shape is testable without a live run. */
+export function teamSummaryLine(result: TeamRunResult): string {
+  return (
+    `team: merged=${result.merged} review=${result.review} blocked=${result.blocked} ` +
+    `errors=${result.errors} skipped=${result.skipped} waiting=${result.waiting} ` +
+    `awaiting_spec=${result.awaitingSpec} ` +
+    `rounds=${result.rounds} cost=${formatCost(result.cost, true, result.costKnown)} ` +
+    `lead=${formatCost(result.leadCost, true, result.leadCostKnown)}` +
+    `${result.costCapped ? " stopped-by-cost" : ""} run=${result.runId}`
+  );
+}
+
 async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number> {
   const projectDir = path.resolve(options.cwd);
   const teamName = options.teamName as string;
@@ -1739,13 +2006,7 @@ async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number
       ].filter(Boolean);
       console.log(details.join(" "));
     }
-    console.log(
-      `team: merged=${result.merged} review=${result.review} blocked=${result.blocked} ` +
-        `errors=${result.errors} skipped=${result.skipped} waiting=${result.waiting} ` +
-        `rounds=${result.rounds} cost=${formatCost(result.cost, true, result.costKnown)} ` +
-        `lead=${formatCost(result.leadCost, true, result.leadCostKnown)}` +
-        `${result.costCapped ? " stopped-by-cost" : ""} run=${result.runId}`,
-    );
+    console.log(teamSummaryLine(result));
 
     const exitCode = teamExitCode(result);
     if (exitCode !== 0) {
@@ -1807,6 +2068,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (options.boardMessage !== undefined) {
+    process.exitCode = runBoardMessage(path.resolve(options.cwd), options);
+    return;
+  }
+
   if (options.boardTask !== undefined) {
     process.exitCode = runBoardTask(path.resolve(options.cwd), options);
     return;
@@ -1814,6 +2080,11 @@ async function main(): Promise<void> {
 
   if (options.board) {
     process.exitCode = showBoard(path.resolve(options.cwd));
+    return;
+  }
+
+  if (options.boardGraph) {
+    process.exitCode = showBoardGraph(path.resolve(options.cwd), options);
     return;
   }
 

@@ -35,6 +35,8 @@ export interface TeamRunSummary {
   errors: number;
   skipped: number;
   waiting: number;
+  /** Tasks parked in `awaiting_spec`; absent in checkpoints written before it. */
+  awaitingSpec?: number;
   rounds: number;
   cost: number;
   costKnown: boolean;
@@ -130,6 +132,17 @@ function assertTeamSummary(summary: unknown): asserts summary is TeamRunSummary 
     value.rounds < 0
   ) {
     throw new Error("summary.rounds must be a non-negative integer");
+  }
+  // Optional for old checkpoints, but a present value is an operator-facing
+  // count and must not reach the status logic as a string or NaN.
+  if (value.awaitingSpec !== undefined) {
+    if (
+      typeof value.awaitingSpec !== "number" ||
+      !Number.isInteger(value.awaitingSpec) ||
+      value.awaitingSpec < 0
+    ) {
+      throw new Error("summary.awaitingSpec must be a non-negative integer");
+    }
   }
 }
 

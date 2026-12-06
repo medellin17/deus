@@ -390,3 +390,33 @@
 - **Rule:** Controlled live runs use only operator-approved models and temp git repositories; HungerG is excluded, and swarm/limit evidence must include an unchanged git fingerprint.
   **Why:** Verification must not silently select a paid profile model or mutate the development repository.
   **Check:** C11 stack/team/swarm logs name Hy4 Free or DeepSeek V4.1 Flash `high`; `swarm-handoff.json` and `swarm-limit.json` both record `git.changed=false`.
+
+## Orchestration C15 — board ideas phase 1
+
+- **Rule:** ready parity: `--board-graph` and `--team-run` pick the same ready set — both apply the shared `readyTasks` predicate from `board-ready.ts` to the same team task list (`selectReadyTasks` is the runner-side implementation).
+  **Why:** The graph is the runner's projection; drift means the board shows "ready" for tasks the runner won't take, or vice versa.
+  **Check:** `board-graph.test.ts` "matches selectReadyTasks by ID and order on a mixed board"; `team.test.ts` `selectReadyTasks` suite (C7).
+
+- **Rule:** `listTeamTasks` has no `limit`: the ready/planning/`awaitingSpec` paths see every team task, so graph parity holds past 1000 tasks; `waiting`, `review` and recovery keep `limit: 1_000`.
+  **Why:** The old 1000-task cap truncated the ready set and broke graph parity on large boards.
+  **Check:** `board-graph.test.ts` "keeps parity past the old 1000-task cap"; `board-ready.ts` `listTeamTasks`.
+
+- **Rule:** `--board-message` writes only the `task/human-message` event: it does not change the task status and does not read or write the runner's `task/message` events; the runner sees the note only in the rework prompt (last three, clipped to 500 chars).
+  **Why:** A human note is context, not state; mixing the two event types would change the rework-prompt semantics.
+  **Check:** `team.test.ts` "clips human notes in the prompt but keeps the full event"; `board.test.ts` `addHumanMessage`; `cli-board.test.ts` `--board-message` suite.
+
+- **Rule:** `awaiting_spec` is not taken by `--team-run` (ready is an allowlist of `backlog` and expired `claimed`), is not counted in `waiting`; while `awaitingSpec > 0` the run exits 2 and `team.json.status` is `waiting`, not an error; errors and the cost cap still win.
+  **Why:** A pause is "a human must prepare a spec", not "work for the runner" and not infrastructure failure; `closeTeam` refuses while `awaiting_spec` is present (C5), `--resume` does not touch it (C8).
+  **Check:** `team.test.ts` "does not take an awaiting_spec task even when named explicitly", "parks an awaiting_spec task without a session and reports exit 2"; `team-state.ts` `awaitingSpec` validation.
+
+- **Rule:** `spec-ready` is status-only: from `awaiting_spec` to `backlog`, clears leftover claim/lease/`execution_ref`, does not change `attempt`; it does not read or write `SPEC.md`, no hash, no approval, no model/session/cost (budget is C14) and it is a UX gate, not a verification gate (C11).
+  **Why:** Phase 1 owns no spec content; a UX gate must not create a second source of truth or hidden cost (the C3 approval hash/checkpoint is deferred to phase 2).
+  **Check:** `board.test.ts` `awaitSpec`/`markSpecReady`; `team.test.ts` "runs ready work while an awaiting_spec task stays parked".
+
+- **Rule:** Schema v6 adds only `awaiting_spec` to `CHECK(board_tasks.status)`; there are no `flow`/`stack_run` columns. The migration is a single-transaction table rebuild, idempotent via `user_version`, forward-only; read-only paths (`--board`, `--board-graph`) work on v5 without migrating.
+  **Why:** Dead columns without a writer are a trap for the next phase (SPEC §6); v5 read-only means the graph works on old boards before the first write command migrates.
+  **Check:** `board.test.ts` v4→v6 migration test + `store.ts` `migrateBoardTasksV6`; `cli-board.test.ts` `--board-graph` read-only.
+
+- **Rule:** `--board-graph` is read-only: it creates no `.deus`, migrates nothing and writes no events; exit 0 when clean, exit 1 on diagnostics (cycle, missing dependency, corrupt `depends_on_json`) — the graph is still printed.
+  **Why:** The graph is an observation and a read should be safe to run next to a live run.
+  **Check:** `cli-board.test.ts` `--board-graph` suite; `board-graph.test.ts` `buildTeamGraph`/`renderGraphText`.

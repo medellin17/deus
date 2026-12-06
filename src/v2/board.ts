@@ -18,7 +18,8 @@ export type BoardStatus =
   | "review"
   | "done"
   | "blocked"
-  | "cancelled";
+  | "cancelled"
+  | "awaiting_spec";
 
 export type TeamStatus = "active" | "done" | "archived";
 
@@ -78,6 +79,8 @@ export interface BoardTask {
   status: BoardStatus;
   priority: number;
   dependsOn: string[];
+  /** False when `depends_on_json` is corrupt: the task is not ready and never claims. */
+  dependsOnValid: boolean;
   executionRef?: string;
   resultSummary?: string;
   blockedReason?: string;
@@ -155,8 +158,27 @@ export interface Board {
   block(taskId: string, actor: string, reason: string, claimToken?: string): void;
   retry(taskId: string, actor: string): void;
   cancel(taskId: string, actor: string, claimToken?: string): void;
+  /**
+   * Parks a `backlog` task in `awaiting_spec`: a human pause, not a run. No
+   * claim/lease is created and `attempt` stays the same. Only `backlog` is
+   * allowed; every other status is `invalid_transition`.
+   */
+  awaitSpec(taskId: string, actor: string, options?: { reason?: string }): void;
+  /**
+   * Returns an `awaiting_spec` task to `backlog` without touching `SPEC.md`,
+   * the model, a session or the budget. Only `awaiting_spec` is allowed;
+   * `attempt`, `result_summary` and artifacts are left as they were.
+   */
+  markSpecReady(taskId: string, actor: string): void;
   /** Appends a comment event; allowed on terminal tasks, never changes status. */
   addMessage(taskId: string, actor: string, text: string): void;
+  /**
+   * Appends a human note (`task/human-message`); journal only, allowed in any
+   * status, never changes status, claim, lease, wake or budget.
+   */
+  addHumanMessage(taskId: string, actor: string, text: string): void;
+  /** Latest human notes, newest first; read-only. */
+  humanMessages(taskId: string, limit?: number): BoardEvent[];
 
   list(filter?: { teamId?: string; status?: BoardStatus; limit?: number }): BoardTask[];
   events(filter?: {
@@ -239,6 +261,23 @@ function parseJson<T>(value: string, fallback: T): T {
   }
 }
 
+/**
+ * A corrupt `depends_on_json` must not look like "no dependencies": the flag
+ * keeps the difference, and ready/claim treat it as fail-closed.
+ */
+function parseDependsOn(value: string): { dependsOn: string[]; dependsOnValid: boolean } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return { dependsOn: [], dependsOnValid: false };
+  }
+  if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== "string")) {
+    return { dependsOn: [], dependsOnValid: false };
+  }
+  return { dependsOn: parsed as string[], dependsOnValid: true };
+}
+
 function actorOf(token: string): string {
   const colon = token.indexOf(":");
   return colon === -1 ? token : token.slice(0, colon);
@@ -258,6 +297,7 @@ function toTeam(row: TeamRow): Team {
 }
 
 function toTask(row: TaskRow): BoardTask {
+  const { dependsOn, dependsOnValid } = parseDependsOn(row.depends_on_json);
   return {
     boardTaskId: row.board_task_id,
     teamId: row.team_id,
@@ -269,7 +309,8 @@ function toTask(row: TaskRow): BoardTask {
     model: row.model ?? undefined,
     status: row.status,
     priority: row.priority,
-    dependsOn: parseJson<string[]>(row.depends_on_json, []),
+    dependsOn,
+    dependsOnValid,
     executionRef: row.execution_ref ?? undefined,
     resultSummary: row.result_summary ?? undefined,
     blockedReason: row.blocked_reason ?? undefined,
@@ -505,7 +546,14 @@ class SqliteBoard implements Board {
         );
       }
 
-      for (const dependency of parseJson<string[]>(row.depends_on_json, [])) {
+      const dependencies = parseDependsOn(row.depends_on_json);
+      if (!dependencies.dependsOnValid) {
+        throw new BoardError(
+          "invalid_transition",
+          "cannot claim a task with corrupt depends_on_json",
+        );
+      }
+      for (const dependency of dependencies.dependsOn) {
         const dependent = this.mustTaskRow(dependency, false);
         if (!dependent || dependent.status !== "done") {
           throw new BoardError(
@@ -784,7 +832,7 @@ class SqliteBoard implements Board {
     this.write(() => {
       const row = this.mustTaskRow(taskId);
       this.assertTeamActive(row.team_id);
-      if (!["backlog", "claimed", "running", "review", "blocked"].includes(row.status)) {
+      if (!["backlog", "claimed", "running", "review", "blocked", "awaiting_spec"].includes(row.status)) {
         throw new BoardError(
           "invalid_transition",
           `cannot cancel a task in status ${row.status}`,
@@ -807,6 +855,61 @@ class SqliteBoard implements Board {
     });
   }
 
+  awaitSpec(taskId: string, actor: string, options: { reason?: string } = {}): void {
+    this.write(() => {
+      const row = this.mustTaskRow(taskId);
+      this.assertTeamActive(row.team_id);
+      if (row.status !== "backlog") {
+        throw new BoardError(
+          "invalid_transition",
+          `cannot await spec for a task in status ${row.status}`,
+        );
+      }
+
+      const reason = options.reason?.trim() ? options.reason.trim() : undefined;
+      const now = nowIso();
+      this.db
+        .prepare(
+          `UPDATE board_tasks
+              SET status = 'awaiting_spec', updated_at = ?
+            WHERE board_task_id = ?`,
+        )
+        .run(now, taskId);
+      this.recordEvent(row.team_id, taskId, "task/awaiting-spec", actor, {
+        previousStatus: row.status,
+        ...(reason === undefined ? {} : { reason }),
+      });
+      // A human pause is not a heading notification: no wake is enqueued.
+    });
+  }
+
+  markSpecReady(taskId: string, actor: string): void {
+    this.write(() => {
+      const row = this.mustTaskRow(taskId);
+      this.assertTeamActive(row.team_id);
+      if (row.status !== "awaiting_spec") {
+        throw new BoardError(
+          "invalid_transition",
+          `cannot mark spec ready for a task in status ${row.status}`,
+        );
+      }
+
+      const now = nowIso();
+      this.db
+        .prepare(
+          `UPDATE board_tasks
+              SET status = 'backlog', claim_token = NULL, lease_until = NULL,
+                  execution_ref = NULL, updated_at = ?
+            WHERE board_task_id = ?`,
+        )
+        .run(now, taskId);
+      this.recordEvent(row.team_id, taskId, "task/spec-ready", actor, {
+        previousStatus: row.status,
+      });
+      // `attempt`, `result_summary` and artifacts are deliberately untouched.
+    });
+  }
+
   addMessage(taskId: string, actor: string, text: string): void {
     if (text.trim().length === 0) {
       throw new BoardError("invalid_transition", "message must not be empty");
@@ -816,6 +919,31 @@ class SqliteBoard implements Board {
       const row = this.mustTaskRow(taskId);
       this.recordEvent(row.team_id, taskId, "task/message", actor, { text });
     });
+  }
+
+  addHumanMessage(taskId: string, actor: string, text: string): void {
+    if (text.trim().length === 0) {
+      throw new BoardError("invalid_input", "message must not be empty");
+    }
+
+    this.write(() => {
+      const row = this.mustTaskRow(taskId);
+      this.recordEvent(row.team_id, taskId, "task/human-message", actor, { text });
+    });
+  }
+
+  humanMessages(taskId: string, limit = 3): BoardEvent[] {
+    this.mustTaskRow(taskId);
+    const requested = Number.isFinite(limit) ? Math.max(0, Math.trunc(limit)) : 3;
+    if (requested === 0) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM board_events
+          WHERE board_task_id = ? AND event_type = 'task/human-message'
+          ORDER BY id DESC LIMIT ?`,
+      )
+      .all(taskId, requested) as EventRow[];
+    return rows.map(toEvent);
   }
 
   list(

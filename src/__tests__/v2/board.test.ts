@@ -53,6 +53,84 @@ function isBoardError(code: string) {
   return (error: unknown) => error instanceof BoardError && error.code === code;
 }
 
+const TASK_COLUMNS = [
+  "board_task_id",
+  "team_id",
+  "title",
+  "goal",
+  "done_when",
+  "assignee",
+  "workspace",
+  "model",
+  "status",
+  "priority",
+  "depends_on_json",
+  "execution_ref",
+  "result_summary",
+  "blocked_reason",
+  "artifacts_json",
+  "verification_json",
+  "created_by",
+  "claim_token",
+  "lease_until",
+  "attempt",
+  "created_at",
+  "updated_at",
+  "claimed_at",
+  "finished_at",
+  "last_event_id",
+].join(", ");
+
+/** Turns a real v6 database into the v5 shape: same rows, CHECK without `awaiting_spec`. */
+function downgradeToV5(dir: string): void {
+  const db = new Database(path.join(dir, ".deus", "board.db"));
+  db.exec(`
+    CREATE TABLE board_tasks_v5 (
+        board_task_id   TEXT PRIMARY KEY,
+        team_id         TEXT NOT NULL,
+        title           TEXT NOT NULL,
+        goal            TEXT NOT NULL,
+        done_when       TEXT NOT NULL DEFAULT '',
+        assignee        TEXT,
+        workspace       TEXT,
+        model           TEXT,
+        status          TEXT NOT NULL CHECK(status IN (
+            'backlog', 'claimed', 'running', 'review', 'done', 'blocked', 'cancelled'
+        )),
+        priority        INTEGER NOT NULL DEFAULT 0,
+        depends_on_json TEXT NOT NULL DEFAULT '[]',
+        execution_ref   TEXT,
+        result_summary  TEXT,
+        blocked_reason  TEXT,
+        artifacts_json  TEXT NOT NULL DEFAULT '[]',
+        verification_json TEXT,
+        created_by      TEXT NOT NULL,
+        claim_token     TEXT,
+        lease_until     TEXT,
+        attempt         INTEGER NOT NULL DEFAULT 1,
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL,
+        claimed_at      TEXT,
+        finished_at     TEXT,
+        last_event_id   TEXT
+    );
+    INSERT INTO board_tasks_v5 (${TASK_COLUMNS})
+      SELECT ${TASK_COLUMNS} FROM board_tasks;
+    DROP TABLE board_tasks;
+    ALTER TABLE board_tasks_v5 RENAME TO board_tasks;
+    CREATE INDEX idx_board_tasks_team_status
+        ON board_tasks(team_id, status, priority DESC, created_at);
+    CREATE INDEX idx_board_tasks_assignee
+        ON board_tasks(assignee, status);
+    CREATE UNIQUE INDEX idx_board_tasks_execution
+        ON board_tasks(execution_ref) WHERE execution_ref IS NOT NULL;
+    CREATE INDEX idx_board_tasks_lease
+        ON board_tasks(status, lease_until);
+  `);
+  db.pragma("user_version = 5");
+  db.close();
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -123,8 +201,12 @@ void describe("board", () => {
 
     const check = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
     const version = check.pragma("user_version", { simple: true }) as number;
+    const migratedModel = check
+      .prepare(`SELECT model FROM board_tasks WHERE board_task_id = ?`)
+      .get(old.boardTaskId) as { model: string | null };
     check.close();
     assert.equal(version, SCHEMA_VERSION);
+    assert.equal(migratedModel.model, null);
   });
 
   void it("claims through CAS: only the first claim wins", () => {
@@ -383,6 +465,178 @@ void describe("board", () => {
     );
   });
 
+  void it("parks a backlog task in awaiting_spec without a claim or attempt bump", () => {
+    const board = newBoard();
+    const task = newTask(board);
+
+    board.awaitSpec(task.boardTaskId, "human", { reason: "need a spec" });
+
+    const parked = board.getTask(task.boardTaskId);
+    assert.equal(parked?.status, "awaiting_spec");
+    assert.equal(parked?.attempt, task.attempt);
+    assert.equal(parked?.executionRef, undefined);
+    assert.equal(parked?.leaseUntil, undefined);
+    assert.equal(parked?.claimedAt, undefined);
+    assert.deepEqual(
+      board.list({ status: "awaiting_spec" }).map((item) => item.boardTaskId),
+      [task.boardTaskId],
+    );
+
+    const events = board.events({ taskId: task.boardTaskId });
+    assert.equal(events[events.length - 1].type, "task/awaiting-spec");
+    assert.deepEqual(events[events.length - 1].payload, {
+      previousStatus: "backlog",
+      reason: "need a spec",
+    });
+  });
+
+  void it("rejects await-spec from every non-backlog status and on repeat", () => {
+    const board = newBoard();
+    const make = () => newTask(board);
+
+    const claimed = make();
+    const claim = board.claim(claimed.boardTaskId, "main");
+    assert.ok(claim);
+
+    const running = make();
+    const runningClaim = board.claim(running.boardTaskId, "main");
+    assert.ok(runningClaim);
+    board.start(running.boardTaskId, runningClaim.claimToken, `run-await/${running.boardTaskId}`);
+
+    const review = make();
+    const reviewClaim = board.claim(review.boardTaskId, "main");
+    assert.ok(reviewClaim);
+    board.start(review.boardTaskId, reviewClaim.claimToken, `run-await/${review.boardTaskId}`);
+    board.submit(review.boardTaskId, reviewClaim.claimToken, { status: "passed" }, { summary: "ok" });
+
+    const blocked = make();
+    board.block(blocked.boardTaskId, "main", "stuck");
+
+    const done = make();
+    complete(board, done.boardTaskId);
+
+    const cancelled = make();
+    board.cancel(cancelled.boardTaskId, "main");
+
+    const repeat = make();
+    board.awaitSpec(repeat.boardTaskId, "main");
+
+    for (const task of [claimed, running, review, blocked, done, cancelled, repeat]) {
+      const before = board.getTask(task.boardTaskId)?.status;
+      assert.throws(
+        () => board.awaitSpec(task.boardTaskId, "main"),
+        isBoardError("invalid_transition"),
+        `await-spec should be rejected from ${before}`,
+      );
+      assert.equal(board.getTask(task.boardTaskId)?.status, before);
+    }
+  });
+
+  void it("markSpecReady returns to backlog, keeping attempt and evidence", () => {
+    const dir = tempDir();
+    const board = openBoard(dir);
+    boards.push(board);
+    const task = newTask(board);
+    board.awaitSpec(task.boardTaskId, "human");
+
+    // Simulate leftovers from a crash mid-transition: claim/lease/execution
+    // plus a non-default attempt, summary and artifacts that must survive.
+    const db = new Database(path.join(dir, ".deus", "board.db"));
+    db.prepare(
+      `UPDATE board_tasks
+          SET attempt = 5, claim_token = 'stale:token', lease_until = ?,
+              execution_ref = 'run/stale', result_summary = 'keep me',
+              artifacts_json = '["artifact.log"]'
+        WHERE board_task_id = ?`,
+    ).run(new Date(Date.now() + 60_000).toISOString(), task.boardTaskId);
+    const wakesBefore = (db.prepare(`SELECT COUNT(*) AS n FROM wake_events`).get() as { n: number }).n;
+    db.close();
+
+    board.markSpecReady(task.boardTaskId, "human");
+
+    const ready = board.getTask(task.boardTaskId);
+    assert.equal(ready?.status, "backlog");
+    assert.equal(ready?.attempt, 5);
+    assert.equal(ready?.executionRef, undefined);
+    assert.equal(ready?.leaseUntil, undefined);
+    assert.equal(ready?.resultSummary, "keep me");
+    assert.deepEqual(ready?.artifacts, ["artifact.log"]);
+
+    const check = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
+    const row = check
+      .prepare(`SELECT claim_token, execution_ref FROM board_tasks WHERE board_task_id = ?`)
+      .get(task.boardTaskId) as { claim_token: string | null; execution_ref: string | null };
+    const wakesAfter = (check.prepare(`SELECT COUNT(*) AS n FROM wake_events`).get() as { n: number }).n;
+    check.close();
+    assert.equal(row.claim_token, null);
+    assert.equal(row.execution_ref, null);
+    assert.equal(wakesAfter, wakesBefore, "spec-ready must not enqueue a wake");
+
+    const events = board.events({ taskId: task.boardTaskId });
+    assert.equal(events[events.length - 1].type, "task/spec-ready");
+    assert.deepEqual(events[events.length - 1].payload, {
+      previousStatus: "awaiting_spec",
+    });
+  });
+
+  void it("rejects spec-ready outside awaiting_spec", () => {
+    const board = newBoard();
+    const task = newTask(board);
+
+    assert.throws(
+      () => board.markSpecReady(task.boardTaskId, "human"),
+      isBoardError("invalid_transition"),
+    );
+    assert.equal(board.getTask(task.boardTaskId)?.status, "backlog");
+  });
+
+  void it("cancels an awaiting_spec task", () => {
+    const board = newBoard();
+    const task = newTask(board);
+    board.awaitSpec(task.boardTaskId, "human");
+
+    board.cancel(task.boardTaskId, "human");
+
+    assert.equal(board.getTask(task.boardTaskId)?.status, "cancelled");
+  });
+
+  void it("forbids claim/start/submit/accept/rework/retry/block from awaiting_spec", () => {
+    const board = newBoard();
+    const task = newTask(board);
+    board.awaitSpec(task.boardTaskId, "human");
+    const token = "main:deadbeef";
+
+    assert.throws(
+      () => board.claim(task.boardTaskId, "main"),
+      isBoardError("invalid_transition"),
+    );
+    assert.throws(
+      () => board.start(task.boardTaskId, token, "run/x"),
+      isBoardError("invalid_transition"),
+    );
+    assert.throws(
+      () => board.submit(task.boardTaskId, token, { status: "passed" }, { summary: "ok" }),
+      isBoardError("invalid_transition"),
+    );
+    assert.throws(
+      () => board.accept(task.boardTaskId, "main"),
+      isBoardError("invalid_transition"),
+    );
+    assert.throws(
+      () => board.rework(task.boardTaskId, "main"),
+      isBoardError("invalid_transition"),
+    );
+    assert.throws(
+      () => board.retry(task.boardTaskId, "main"),
+      isBoardError("invalid_transition"),
+    );
+    assert.throws(
+      () => board.block(task.boardTaskId, "main", "why"),
+      isBoardError("invalid_transition"),
+    );
+    assert.equal(board.getTask(task.boardTaskId)?.status, "awaiting_spec");
+  });
+
   void it("keeps cancelled tasks immutable", () => {
     const board = newBoard();
     const task = newTask(board);
@@ -415,6 +669,50 @@ void describe("board", () => {
     assert.throws(
       () => board.addMessage(task.boardTaskId, "main", "   "),
       isBoardError("invalid_transition"),
+    );
+  });
+
+  void it("records a human message in any status without changing it", () => {
+    const board = newBoard();
+    const task = newTask(board);
+    complete(board, task.boardTaskId);
+    const before = board.events({ taskId: task.boardTaskId }).length;
+
+    board.addHumanMessage(task.boardTaskId, "me", "please fix the failing test");
+
+    const events = board.events({ taskId: task.boardTaskId });
+    assert.equal(board.getTask(task.boardTaskId)?.status, "done");
+    assert.equal(events.length, before + 1);
+    assert.equal(events[events.length - 1].type, "task/human-message");
+    assert.equal(events[events.length - 1].actor, "me");
+    assert.deepEqual(events[events.length - 1].payload, {
+      text: "please fix the failing test",
+    });
+    // The runner's task/message stays a separate type.
+    board.addMessage(task.boardTaskId, "runner", "gate failed: tests are red");
+    const types = board
+      .events({ taskId: task.boardTaskId })
+      .map((event) => event.type)
+      .filter((type) => type === "task/human-message" || type === "task/message");
+    assert.deepEqual(types, ["task/human-message", "task/message"]);
+
+    board.addHumanMessage(task.boardTaskId, "main", "second note");
+    assert.deepEqual(
+      board.humanMessages(task.boardTaskId).map((event) => event.payload),
+      [{ text: "second note" }, { text: "please fix the failing test" }],
+    );
+    assert.deepEqual(
+      board.humanMessages(task.boardTaskId, 1).map((event) => event.payload),
+      [{ text: "second note" }],
+    );
+
+    assert.throws(
+      () => board.addHumanMessage(task.boardTaskId, "me", "   "),
+      isBoardError("invalid_input"),
+    );
+    assert.throws(
+      () => board.addHumanMessage("bt-ghost", "me", "hello"),
+      isBoardError("not_found"),
     );
   });
 
@@ -644,5 +942,151 @@ void describe("board", () => {
     boards.push(readonly);
 
     assert.equal(readonly.getTask(task.boardTaskId)?.title, task.title);
+  });
+
+  void it("migrates a v5 board to v6 preserving rows, indexes and events", () => {
+    const dir = tempDir();
+    const board = newBoard(dir);
+    const dependency = newTask(board, { title: "dependency" });
+    complete(board, dependency.boardTaskId);
+    const modelled = newTask(board, {
+      title: "modelled",
+      model: "opencode-go/deepseek-v4.1-flash#low",
+      dependsOn: [dependency.boardTaskId],
+    });
+    const running = newTask(board, { title: "running" });
+    const claim = board.claim(running.boardTaskId, "main");
+    assert.ok(claim);
+    board.start(running.boardTaskId, claim.claimToken, `run-test/${running.boardTaskId}`);
+    const eventsBefore = board.events().length;
+    board.close();
+
+    downgradeToV5(dir);
+
+    const v5 = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
+    assert.equal(v5.pragma("user_version", { simple: true }), 5);
+    v5.close();
+
+    const migrated = newBoard(dir);
+    assert.equal(SCHEMA_VERSION, 6);
+
+    const check = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
+    assert.equal(check.pragma("user_version", { simple: true }), 6);
+
+    const columns = (check.prepare(`PRAGMA table_info(board_tasks)`).all() as Array<{ name: string }>)
+      .map((column) => column.name);
+    assert.ok(columns.includes("model"));
+    assert.ok(!columns.includes("flow"));
+    assert.ok(!columns.includes("stack_run"));
+
+    const indexes = (check.prepare(`PRAGMA index_list(board_tasks)`).all() as Array<{ name: string }>)
+      .map((index) => index.name);
+    assert.ok(indexes.includes("idx_board_tasks_team_status"));
+    assert.ok(indexes.includes("idx_board_tasks_assignee"));
+    assert.ok(indexes.includes("idx_board_tasks_execution"));
+    assert.ok(indexes.includes("idx_board_tasks_lease"));
+
+    const rows = check
+      .prepare(`SELECT board_task_id, status, model, execution_ref FROM board_tasks`)
+      .all() as Array<{
+      board_task_id: string;
+      status: string;
+      model: string | null;
+      execution_ref: string | null;
+    }>;
+    assert.equal(rows.length, 3);
+    const byId = new Map(rows.map((row) => [row.board_task_id, row]));
+    assert.equal(byId.get(dependency.boardTaskId)?.status, "done");
+    assert.equal(byId.get(modelled.boardTaskId)?.status, "backlog");
+    assert.equal(byId.get(modelled.boardTaskId)?.model, "opencode-go/deepseek-v4.1-flash#low");
+    assert.equal(byId.get(running.boardTaskId)?.status, "running");
+    assert.equal(byId.get(running.boardTaskId)?.execution_ref, `run-test/${running.boardTaskId}`);
+
+    const eventsAfter = (
+      check.prepare(`SELECT COUNT(*) AS count FROM board_events`).get() as { count: number }
+    ).count;
+    assert.equal(eventsAfter, eventsBefore);
+    check.close();
+
+    assert.equal(migrated.getTask(dependency.boardTaskId)?.status, "done");
+    assert.equal(
+      migrated.getTask(modelled.boardTaskId)?.model,
+      "opencode-go/deepseek-v4.1-flash#low",
+    );
+  });
+
+  void it("reopening a v6 board keeps the version and data unchanged", () => {
+    const dir = tempDir();
+    const first = newBoard(dir);
+    const task = newTask(first, { model: "opencode-go/deepseek-v4.1-flash#low" });
+    first.close();
+
+    const second = newBoard(dir);
+    const snapshot = second.list().map((item) => `${item.boardTaskId}:${item.status}:${item.model}`);
+    second.close();
+
+    const third = newBoard(dir);
+    assert.deepEqual(
+      third.list().map((item) => `${item.boardTaskId}:${item.status}:${item.model}`),
+      snapshot,
+    );
+    assert.equal(third.getTask(task.boardTaskId)?.model, "opencode-go/deepseek-v4.1-flash#low");
+
+    const check = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
+    assert.equal(check.pragma("user_version", { simple: true }), 6);
+    check.close();
+  });
+
+  void it("v6 CHECK accepts awaiting_spec and rejects an unknown status", () => {
+    const dir = tempDir();
+    const board = newBoard(dir);
+    const teamId = mainTeamId(board);
+    board.close();
+
+    const db = new Database(path.join(dir, ".deus", "board.db"));
+    const now = new Date().toISOString();
+    const insert = db.prepare(
+      `INSERT INTO board_tasks
+         (board_task_id, team_id, title, goal, status, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insert.run("task-awaiting", teamId, "pending spec", "wait", "awaiting_spec", "main", now, now);
+    assert.throws(
+      () => insert.run("task-bogus", teamId, "bogus", "x", "bogus", "main", now, now),
+      /CHECK constraint failed/,
+    );
+    db.close();
+  });
+
+  void it("opens a v5 board readonly without migrating it", () => {
+    const dir = tempDir();
+    const board = newBoard(dir);
+    const task = newTask(board, { model: "opencode-go/deepseek-v4.1-flash#low" });
+    board.close();
+
+    downgradeToV5(dir);
+    const before = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
+    const eventsBefore = (
+      before.prepare(`SELECT COUNT(*) AS count FROM board_events`).get() as { count: number }
+    ).count;
+    before.close();
+
+    const readonly = openBoard(dir, { readonly: true });
+    assert.equal(readonly.getTask(task.boardTaskId)?.title, task.title);
+    readonly.close();
+
+    const after = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
+    assert.equal(after.pragma("user_version", { simple: true }), 5);
+    const sql = (
+      after.prepare(`SELECT sql FROM sqlite_master WHERE name = 'board_tasks'`).get() as {
+        sql: string;
+      }
+    ).sql;
+    assert.ok(!sql.includes("awaiting_spec"));
+    const eventsAfter = (
+      after.prepare(`SELECT COUNT(*) AS count FROM board_events`).get() as { count: number }
+    ).count;
+    assert.equal(eventsAfter, eventsBefore);
+    after.close();
   });
 });

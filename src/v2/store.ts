@@ -10,7 +10,7 @@ import Database from "better-sqlite3";
  * Both the board and the wake outbox live in this file because a status change
  * and the event it produces must be committed in one transaction.
  */
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS teams (
@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS board_tasks (
     workspace       TEXT,
     model           TEXT,
     status          TEXT NOT NULL CHECK(status IN (
-        'backlog', 'claimed', 'running', 'review', 'done', 'blocked', 'cancelled'
+        'backlog', 'claimed', 'running', 'review', 'done', 'blocked', 'cancelled',
+        'awaiting_spec'
     )),
     priority        INTEGER NOT NULL DEFAULT 0,
     depends_on_json TEXT NOT NULL DEFAULT '[]',
@@ -154,6 +155,70 @@ function ensureBoardTaskColumns(db: Database.Database): void {
   }
 }
 
+/**
+ * v6 adds the `awaiting_spec` status. SQLite cannot change an existing CHECK, so
+ * the table is rebuilt in place. Runs after `ensureBoardTaskColumns`: by then
+ * `model` always exists, so the copy can list it directly (NULL on the v4 path).
+ */
+function migrateBoardTasksV6(db: Database.Database): void {
+  db.exec(`
+    CREATE TABLE board_tasks_new (
+        board_task_id   TEXT PRIMARY KEY,
+        team_id         TEXT NOT NULL,
+        title           TEXT NOT NULL,
+        goal            TEXT NOT NULL,
+        done_when       TEXT NOT NULL DEFAULT '',
+        assignee        TEXT,
+        workspace       TEXT,
+        model           TEXT,
+        status          TEXT NOT NULL CHECK(status IN (
+            'backlog', 'claimed', 'running', 'review', 'done', 'blocked', 'cancelled',
+            'awaiting_spec'
+        )),
+        priority        INTEGER NOT NULL DEFAULT 0,
+        depends_on_json TEXT NOT NULL DEFAULT '[]',
+        execution_ref   TEXT,
+        result_summary  TEXT,
+        blocked_reason  TEXT,
+        artifacts_json  TEXT NOT NULL DEFAULT '[]',
+        verification_json TEXT,
+        created_by      TEXT NOT NULL,
+        claim_token     TEXT,
+        lease_until     TEXT,
+        attempt         INTEGER NOT NULL DEFAULT 1,
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL,
+        claimed_at      TEXT,
+        finished_at     TEXT,
+        last_event_id   TEXT
+    );
+    INSERT INTO board_tasks_new (
+        board_task_id, team_id, title, goal, done_when, assignee, workspace, model,
+        status, priority, depends_on_json, execution_ref, result_summary,
+        blocked_reason, artifacts_json, verification_json, created_by, claim_token,
+        lease_until, attempt, created_at, updated_at, claimed_at, finished_at,
+        last_event_id
+    )
+    SELECT
+        board_task_id, team_id, title, goal, done_when, assignee, workspace, model,
+        status, priority, depends_on_json, execution_ref, result_summary,
+        blocked_reason, artifacts_json, verification_json, created_by, claim_token,
+        lease_until, attempt, created_at, updated_at, claimed_at, finished_at,
+        last_event_id
+      FROM board_tasks;
+    DROP TABLE board_tasks;
+    ALTER TABLE board_tasks_new RENAME TO board_tasks;
+    CREATE INDEX IF NOT EXISTS idx_board_tasks_team_status
+        ON board_tasks(team_id, status, priority DESC, created_at);
+    CREATE INDEX IF NOT EXISTS idx_board_tasks_assignee
+        ON board_tasks(assignee, status);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_board_tasks_execution
+        ON board_tasks(execution_ref) WHERE execution_ref IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_board_tasks_lease
+        ON board_tasks(status, lease_until);
+  `);
+}
+
 interface LegacyWakeBatch {
   batch_id: string;
   recipient_json: string;
@@ -238,6 +303,7 @@ function migrate(db: Database.Database): void {
     // outbox predate `batch_id`.
     ensureWakeColumns(db);
     ensureBoardTaskColumns(db);
+    if (version < 6) migrateBoardTasksV6(db);
     db.exec(`CREATE INDEX IF NOT EXISTS idx_wake_events_batch ON wake_events(batch_id)`);
     backfillWakeBatches(db);
     if (version < 2) {

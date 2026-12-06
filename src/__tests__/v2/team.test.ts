@@ -12,6 +12,7 @@ import { BoardError, openBoard, type Board } from "../../v2/board.ts";
 import type { OpenCodeClient } from "../../v2/client.ts";
 import { RunBusyError } from "../../v2/lock.ts";
 import {
+  humanNotes,
   runCodingTeam,
   resolveTaskAgent,
   resolveTaskModel,
@@ -245,6 +246,16 @@ void describe("selectReadyTasks", () => {
       selectReadyTasks(board, teamId, [taskId, taskId]).map((task) => task.boardTaskId),
       [taskId],
     );
+  });
+
+  void it("does not take an awaiting_spec task even when named explicitly", () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "pause");
+    board.awaitSpec(taskId, "lead");
+
+    assert.deepEqual(selectReadyTasks(board, teamId), []);
+    assert.deepEqual(selectReadyTasks(board, teamId, [taskId]), []);
   });
 
   void it("rejects a task from another team", () => {
@@ -576,6 +587,93 @@ void describe("runCodingTeam", () => {
     assert.match(prompts[1], /```diff/);
   });
 
+  void it("clips human notes in the prompt but keeps the full event", () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "long note");
+    const long = "x".repeat(600);
+    board.addHumanMessage(taskId, "me", long);
+
+    const notes = humanNotes(board, taskId);
+    assert.equal(notes.length, 1);
+    assert.equal(notes[0].length, 500);
+    assert.ok(notes[0].endsWith("…"));
+    assert.deepEqual(board.humanMessages(taskId)[0].payload, { text: long });
+    board.close();
+  });
+
+  void it("puts a human note after block and retry before the goal", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "retry with a human note");
+
+    const claim = board.claim(taskId, "lead");
+    assert.ok(claim);
+    board.start(taskId, claim.claimToken, `run-block/${taskId}`);
+    board.block(taskId, "lead", "gate failed: tests are red", claim.claimToken);
+    board.addMessage(taskId, "runner", "gate failed: tests are red");
+    board.addHumanMessage(taskId, "me", "fix the failing test first");
+    board.retry(taskId, "lead");
+
+    const { executor, prompts } = fakeExecutor({
+      run: (input) => {
+        fs.writeFileSync(path.join(input.workDir, "fixed.txt"), "x\n", "utf-8");
+      },
+    });
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-humannote", executor),
+    });
+
+    assert.equal(result.merged, 1, result.tasks[0]?.reason ?? "");
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0], /fix the failing test first/);
+    assert.doesNotMatch(prompts[0], /gate failed:/);
+    assert.ok(
+      prompts[0].indexOf("fix the failing test first") < prompts[0].indexOf("Цель:"),
+      "the human note must come before the goal",
+    );
+    assert.equal(
+      board.events({ taskId }).filter((event) => event.type === "task/human-message").length,
+      1,
+    );
+    assert.equal(
+      board.events({ taskId }).filter((event) => event.type === "task/message").length,
+      1,
+    );
+    board.close();
+  });
+
+  void it("keeps rework notes ahead of human notes and skips resultSummary", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "mixed notes");
+
+    const claim = board.claim(taskId, "lead");
+    assert.ok(claim);
+    board.start(taskId, claim.claimToken, `run-mixed/${taskId}`);
+    board.submit(taskId, claim.claimToken, { status: "passed" }, { summary: "runner verdict" });
+    board.rework(taskId, "lead", "lead note");
+    board.addHumanMessage(taskId, "me", "human note");
+
+    const { executor, prompts } = fakeExecutor({
+      run: (input) => {
+        fs.writeFileSync(path.join(input.workDir, "mixed.txt"), "x\n", "utf-8");
+      },
+    });
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-mixednotes", executor),
+    });
+
+    assert.equal(result.merged, 1, result.tasks[0]?.reason ?? "");
+    const prompt = prompts[0];
+    const lead = prompt.indexOf("lead note");
+    const human = prompt.indexOf("human note");
+    assert.ok(lead >= 0 && human > lead, "rework notes come before human notes");
+    assert.ok(human < prompt.indexOf("Цель:"));
+    assert.doesNotMatch(prompt, /runner verdict/);
+    board.close();
+  });
+
   void it("blocks a task that exhausted its attempts instead of looping", async () => {
     const repo = makeRepo();
     const { board, teamId } = makeBoard(repo);
@@ -653,6 +751,180 @@ void describe("runCodingTeam", () => {
     assert.equal(result.tasks.length, 0);
     assert.equal(result.waiting, 2, "both the dependency and the waiting task remain");
     assert.equal(teamExitCode(result), 2);
+  });
+
+  void it("parks an awaiting_spec task without a session and reports exit 2", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "needs a spec");
+    board.awaitSpec(taskId, "lead");
+
+    const { executor, calls } = fakeExecutor({ run: () => undefined });
+    const result = await runCodingTeam(
+      {} as OpenCodeClient,
+      board,
+      teamOptions(repo, teamId, "run-awaiting", executor),
+    );
+
+    assert.equal(calls.length, 0, "a human pause must not open a session");
+    assert.equal(result.awaitingSpec, 1);
+    assert.equal(result.waiting, 0, "awaiting_spec is not the team queue");
+    assert.equal(teamExitCode(result), 2);
+    const record = loadTeamRun(repo, "run-awaiting");
+    assert.equal(record?.status, "waiting");
+    assert.equal(record?.summary.awaitingSpec, 1);
+  });
+
+  void it("runs ready work while an awaiting_spec task stays parked", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const paused = addTask(board, teamId, "needs a spec");
+    board.awaitSpec(paused, "lead");
+    const ready = addTask(board, teamId, "ready");
+
+    const { executor, calls } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+    const result = await runCodingTeam(
+      {} as OpenCodeClient,
+      board,
+      teamOptions(repo, teamId, "run-mixed", executor),
+    );
+
+    assert.equal(calls.length, 1);
+    assert.equal(result.merged, 1);
+    assert.equal(result.awaitingSpec, 1);
+    assert.equal(result.waiting, 0);
+    assert.equal(board.getTask(paused)?.status, "awaiting_spec");
+    assert.equal(board.getTask(ready)?.status, "done");
+    assert.equal(teamExitCode(result), 2);
+  });
+
+  void it("warns instead of failing when --team-tasks names an awaiting_spec task", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "needs a spec");
+    board.awaitSpec(taskId, "lead");
+
+    const progress: string[] = [];
+    const { executor, calls } = fakeExecutor({ run: () => undefined });
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-taskspause", executor),
+      taskIds: [taskId],
+      onProgress: (line) => progress.push(line),
+    });
+
+    assert.equal(calls.length, 0);
+    assert.equal(result.tasks.length, 0);
+    assert.equal(result.awaitingSpec, 1);
+    assert.match(progress.join("\n"), /is awaiting spec; it will not run/);
+    assert.equal(teamExitCode(result), 2);
+  });
+
+  void it("keeps a resume off awaiting_spec and continues the other tasks", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const paused = addTask(board, teamId, "needs a spec");
+    board.awaitSpec(paused, "lead");
+    const first = fakeExecutor({ run: () => undefined });
+    await runCodingTeam(
+      {} as OpenCodeClient,
+      board,
+      teamOptions(repo, teamId, "run-pauseresume", first.executor),
+    );
+
+    const ready = addTask(board, teamId, "ready after resume");
+    const { executor, calls } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+    const resumed = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-pauseresume", executor),
+      resume: true,
+    });
+
+    assert.equal(calls.length, 1);
+    assert.equal(resumed.merged, 1);
+    assert.equal(resumed.awaitingSpec, 1);
+    assert.equal(board.getTask(paused)?.status, "awaiting_spec");
+    assert.equal(board.getTask(ready)?.status, "done");
+    assert.equal(loadTeamRun(repo, "run-pauseresume")?.status, "waiting");
+  });
+
+  void it("counts awaiting_spec past 1000 tasks without losing ready work", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const blocker = addTask(board, teamId, "blocker");
+    board.cancel(blocker, "lead");
+    for (let i = 0; i < 998; i += 1) {
+      board.createTask({
+        teamId,
+        title: `filler ${i}`,
+        goal: "g",
+        actor: "lead",
+        dependsOn: [blocker],
+      });
+    }
+    const ready = addTask(board, teamId, "ready past the cap");
+    const paused = addTask(board, teamId, "pause past the cap");
+    board.awaitSpec(paused, "lead");
+
+    const { executor, calls } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+    const result = await runCodingTeam(
+      {} as OpenCodeClient,
+      board,
+      teamOptions(repo, teamId, "run-awaitcap", executor),
+    );
+
+    assert.equal(calls.length, 1);
+    assert.equal(result.merged, 1);
+    assert.equal(result.awaitingSpec, 1);
+    assert.equal(board.getTask(ready)?.status, "done");
+    assert.equal(board.getTask(paused)?.status, "awaiting_spec");
+  });
+
+  void it("lets a cost cap win over an awaiting_spec pause", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const paused = addTask(board, teamId, "needs a spec");
+    board.awaitSpec(paused, "lead");
+    addTask(board, teamId, "runs into the cap");
+    addTask(board, teamId, "skipped after the cap");
+    const executor: Executor = {
+      async run(input) {
+        fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8");
+        return { ...ok(input), cost: 0.1, costKnown: true };
+      },
+    };
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-awaitcap2", executor),
+      maxParallel: 1,
+      maxCost: 0.1,
+    });
+
+    assert.equal(result.costCapped, true);
+    assert.equal(result.awaitingSpec, 1);
+    assert.equal(teamExitCode(result), 1, "a pause must not hide the cost cap");
+    const record = loadTeamRun(repo, "run-awaitcap2");
+    assert.equal(record?.status, "failed");
+    assert.equal(record?.summary.awaitingSpec, 1);
+  });
+
+  void it("refuses closeTeam while a task awaits a spec", () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "needs a spec");
+    board.awaitSpec(taskId, "lead");
+
+    assert.throws(
+      () => board.closeTeam(teamId, "lead"),
+      (error: unknown) =>
+        error instanceof BoardError &&
+        error.code === "invalid_transition" &&
+        /non-terminal task/.test(error.message),
+    );
   });
 
   void it("never runs more agents than the parallel limit", async () => {
@@ -2065,6 +2337,40 @@ void describe("team resume", () => {
         error instanceof TeamError &&
         error.code === "invalid_checkpoint" &&
         /summary\.cost/.test(error.message),
+    );
+    assert.equal(calls.length, 0);
+  });
+
+  void it("reads an old checkpoint without awaitingSpec as zero", () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "old checkpoint");
+    seedTeamRun(repo, teamId, "run-oldawait");
+
+    const record = loadTeamRun(repo, "run-oldawait");
+    assert.ok(record);
+    assert.equal(record?.summary.awaitingSpec ?? 0, 0);
+  });
+
+  void it("refuses a checkpoint with a malformed awaitingSpec count", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "bad awaiting spec");
+    seedTeamRun(repo, teamId, "run-badauntil", {
+      awaitingSpec: "x" as unknown as number,
+    });
+    const { executor, calls } = fakeExecutor({ run: () => undefined });
+
+    await assert.rejects(
+      () =>
+        runCodingTeam({} as OpenCodeClient, board, {
+          ...teamOptions(repo, teamId, "run-badauntil", executor),
+          resume: true,
+        }),
+      (error: unknown) =>
+        error instanceof TeamError &&
+        error.code === "invalid_checkpoint" &&
+        /summary\.awaitingSpec/.test(error.message),
     );
     assert.equal(calls.length, 0);
   });
