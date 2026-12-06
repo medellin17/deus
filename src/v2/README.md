@@ -1010,8 +1010,8 @@ opencode-go/hy4-flash-free#high
 `--model tokenharbor/deepseek-v4.1-flash#high`.
 
 Стоимость трёхзначная: известный ноль, известное число и `unknown`. Явно бесплатными
-считаются `opencode-go/hungerg-free`, `opencode-go/hy4-flash-free` и
-`tokenharbor/deepseek-v4.1-flash:free`. Положительная finite cost провайдера старше таблицы;
+считаются `opencode-go/hungerg-free`, `opencode-go/hy4-flash-free`,
+`tokenharbor/deepseek-v4.1-flash:free` и `bonsai/bonsai`. Положительная finite cost провайдера старше таблицы;
 иначе раннер использует finite tokens и таблицу цен (`src/v2/pricing.ts`). Платная модель
 без tokens, неизвестная модель без reported cost и invalid numerics дают `unknown`, а не
 `$0.0000`. Стоимость повторных попыток суммируется, unknown переживает retries и resume.
@@ -1114,4 +1114,17 @@ npm run v2:smoke
 | `src/v2/sessions.ts` | Адрес сессии, follow-up, резолв задачи доски в сессию |
 | `src/v2/pricing.ts` | Оценка стоимости по токенам |
 | `src/v2/worktree.ts` | Создание/удаление worktree и линк `node_modules` |
+| `src/v2/stack.ts` | Stack-пайплайн: роли architect→verifier, SPEC/PLAN, gate, стоимость |
+| `src/v2/stack-plan.ts` | `PLAN.md`/`plan.json`: разбор и валидация карточек, лимит карточек |
+| `src/v2/roles.ts` | Пять фиксированных stack-ролей и mechanical executor, их права |
+| `src/v2/model.ts` | Разбор `provider/model#variant`, профили моделей, валидация |
+| `src/v2/agents.ts` | Живой `agent.list` → PlanAgent/AgentRef для моделей и assignee |
+| `src/v2/block.ts` | Machine-readable `BLOCKED`-отчёт реализатора: defect, evidence, fix |
+| `src/v2/verdict.ts` | Типы verdict/findings, разбор JSON-вердикта |
+| `src/v2/workspace.ts` | Read-only/write overlay шага, cwd сессии, `WorkspaceError` |
+| `src/v2/lead.ts` | Auto-lead: заметки, решения, deny-правила сессии, merge/gate из вердикта |
+| `src/v2/gitflow.ts` | Git plumbing: коммит worktree в ветку и безопасный merge |
+| `src/v2/lock.ts` | Один прогон на проект: advisory lock |
+| `src/v2/http.ts` | Дедлайны HTTP-запросов, `RequestTimeoutError` |
+| `src/v2/types.ts` | Общие типы: `PermissionRule`, `PipelineStepDef` и др. |
 | `src/v2/cli.ts` | CLI |

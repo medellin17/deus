@@ -6,7 +6,7 @@
 > **Связанные документы:** [`src/v2/README.md`](src/v2/README.md), [`.context/next-steps-deus.md`](.context/next-steps-deus.md), [`.context/team-roadmap-deus-2026-11-22.md`](.context/team-roadmap-deus-2026-11-22.md).
 > **Решения по Critical:** [`DESIGN-DECISIONS.md`](DESIGN-DECISIONS.md).
 > **Пилот:** [`PILOT-LONG-HORIZON.md`](PILOT-LONG-HORIZON.md).
-> **Ревью:** [`.context/plan-review-report-long-horizon-2026-11-23.md`](.context/plan-review-report-long-horizon-2026-11-23.md).
+> **Ревью:** локальный отчёт (не входит в клон).
 > **Внимание:** §5.1, §5.2, §5.4, §6.2, §6.5, §7, §8.1, §9.3 — исходная версия. Решения по C1–C4 и M1–M3 заменены на [`DESIGN-DECISIONS.md`](DESIGN-DECISIONS.md); при расхождении приоритет у addendum.
 
 ---

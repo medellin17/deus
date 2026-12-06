@@ -62,7 +62,7 @@ You run on `deepseek-v4-pro`. Most sub-agents run on `deepseek-v4-flash`. Except
 
 ## Pipeline Selection
 
-Полная таблица пайплайнов: [quick-reference.md](../../../.opencode/skills/agentic-orchestrator/references/pipelines/quick-reference.md).
+Полная таблица пайплайнов: [quick-reference.md](../skills/agentic-orchestrator/references/pipelines/quick-reference.md).
 
 Краткая схема выбора:
 

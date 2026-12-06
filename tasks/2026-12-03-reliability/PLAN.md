@@ -2,7 +2,7 @@
 
 > Задача: `SPEC.md` (2026-12-03), статус `implemented`; live matrix — отдельно
 > Порядок: C1 → C2 → C3 → C4
-> Review: ожидается `.context/plan-review-report-reliability.md`
+> Review: done — `.context/plan-review-report-reliability.md`
 
 ## Design brief
 

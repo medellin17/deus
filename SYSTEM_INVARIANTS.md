@@ -2,12 +2,24 @@
 
 ## Runtime P1 — R1 async gate
 
-- `runCheck` and `runGate` are async. Every call site must `await` them; a synchronous gate blocks all sessions in the process.
-- Every gate call passes the run `AbortSignal`. A check aborted by the run is not a normal red gate and must not trigger retry.
-- An interrupted baseline is never persisted as a partial red baseline. Resume uses skipped/unavailable baseline and therefore strict checks.
-- Abort is checked before commit, merge and accept. Pipeline `applyRun` receives the top-level signal, not only the conflict resolver signal.
-- If abort happens after a merge created by this run, rollback is attempted only when HEAD still equals that merge commit and `reset --keep` is safe.
-- `done` still requires a real passed gate and post-gate. Async conversion does not weaken baseline, merge or rollback semantics.
+- **Rule:** `runCheck` and `runGate` are async; every call site must `await` them.
+  **Why:** A synchronous gate blocks all sessions in the process.
+  **Check:** `src/__tests__/v2/gate.test.ts` ("does not block the event loop while a check runs").
+- **Rule:** Every gate call passes the run `AbortSignal`; a check aborted by the run is not a normal red gate and must not trigger retry.
+  **Why:** Abort must stop work promptly without being mistaken for a failing check.
+  **Check:** `src/__tests__/v2/gate.test.ts` ("aborts a running check", "marks an interrupted gate as aborted").
+- **Rule:** An interrupted baseline is never persisted as a partial red baseline; resume uses skipped/unavailable baseline and therefore strict checks.
+  **Why:** A partial snapshot would permanently weaken the comparison for later steps.
+  **Check:** `src/__tests__/v2/pipeline.test.ts` ("does not save an aborted baseline as a red baseline").
+- **Rule:** Abort is checked before commit, merge and accept; pipeline `applyRun` receives the top-level signal, not only the conflict resolver signal.
+  **Why:** A cancelled run must not land changes after the user stopped it.
+  **Check:** `src/__tests__/v2/apply.test.ts` ("does not commit or merge when already aborted").
+- **Rule:** If abort happens after a merge created by this run, rollback is attempted only when HEAD still equals that merge commit and `reset --keep` is safe.
+  **Why:** Rolling back past work that arrived after the merge would destroy unrelated commits.
+  **Check:** `src/__tests__/v2/apply.test.ts` ("rolls back its own merge when aborted after merge").
+- **Rule:** `done` still requires a real passed gate and post-gate; async conversion does not weaken baseline, merge or rollback semantics.
+  **Why:** Async must not turn a task green without verification.
+  **Check:** `src/__tests__/v2/pipeline.test.ts`, `src/__tests__/v2/team.test.ts` (done requires passed gate).
 
 ## Runtime P1 — R2 HTTP deadlines and delivery safety
 

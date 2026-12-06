@@ -25,6 +25,8 @@ otherwise the `deus/run-*` branch is left for manual merge. `--pipeline auto` as
 for a validated step list, `--plan-only` shows it before running.
 See [`src/v2/README.md`](src/v2/README.md) for details, config, resume, and safety rules.
 
+> **Frozen (2026-12-06):** V1 is no longer developed and should not be used for new work. The full V1 code and docs are kept as a historical reference; deletion is a separate decision. Use V2.
+
 ## Legacy V1 quick start
 
 ```bash
@@ -117,14 +119,14 @@ Each run creates a timestamped folder in the target project:
 - **Checkpoints** — при переполнении контекста (>140k токенов) оркестратор сохраняет состояние и автоматически делает до 5 попыток resume.
 
 Подробнее об агентах, пайплайнах и KB V1: [V1-ORCHESTRATOR.md](./V1-ORCHESTRATOR.md);
-архитектура V2: [ARCHITECTURE.md](./ARCHITECTURE.md). Карта всех документов: [INDEX.md](./INDEX.md).
+архитектура: [ARCHITECTURE.md](./ARCHITECTURE.md) (§0 — V2, §1–9 — legacy V1 SDK). Карта всех документов: [INDEX.md](./INDEX.md).
 
 ## Environment
 
 | Variable | Purpose |
 |----------|---------|
-| `OPENCODE_URL` | Server URL (default: `http://localhost:4096`) |
-| `GEMINI_API_KEY` | Gemini embeddings key (optional, for RAG) |
+| `OPENCODE_URL` | Server URL (default: `http://localhost:4096`) (V1 only) |
+| `GEMINI_API_KEY` | Gemini embeddings key (optional, for RAG) (V1 only) |
 
 ## Adding an Agent
 
@@ -135,7 +137,7 @@ Each run creates a timestamped folder in the target project:
 ## Requirements
 
 - Node.js 20+
-- OpenCode CLI (`npm i -g opencode`)
+- OpenCode CLI: V2 — `@opencode/cli` (2.x); V1 — `opencode-ai` (1.x, frozen)
 - `GEMINI_API_KEY` (optional, for embeddings)
 
 ## Related Projects
