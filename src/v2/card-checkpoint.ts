@@ -1,0 +1,648 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+import type { TaskFlow } from "./board.ts";
+import { confirmSpecStatus } from "./stack.ts";
+
+/**
+ * `.deus/runs/<stackRun>/<taskId>/card.json` is the durable stack checkpoint:
+ * phase, approval, SPEC hash and the session ledger. This module is its only
+ * writer; the board never reads it and `card.json` never belongs in a worktree.
+ * Every read/validation happens before a paid session starts.
+ */
+export const CARD_VERSION = 1;
+
+export type CardPhase =
+  | "discover"
+  | "awaiting_spec"
+  | "planning"
+  | "plan_review"
+  | "implementing"
+  | "verifying"
+  | "closing";
+
+export type CardStatus =
+  | "running"
+  | "waiting"
+  | "blocked"
+  | "failed"
+  | "interrupted"
+  | "succeeded"
+  | "cancelled";
+
+export type CardApprovalMode = "auto" | "human";
+
+export type CardUsageState = "pending" | "complete";
+
+const PHASES: readonly CardPhase[] = [
+  "discover",
+  "awaiting_spec",
+  "planning",
+  "plan_review",
+  "implementing",
+  "verifying",
+  "closing",
+];
+const STATUSES: readonly CardStatus[] = [
+  "running",
+  "waiting",
+  "blocked",
+  "failed",
+  "interrupted",
+  "succeeded",
+  "cancelled",
+];
+/** A card always carries a `stack_run`; `flow=session` therefore cannot have one. */
+const CARD_FLOWS: readonly TaskFlow[] = ["stack", "stack_strict"];
+
+const MAX_QUESTIONS = 20;
+const MAX_QUESTION_LENGTH = 2000;
+
+export type CardCheckpointErrorCode = "invalid_checkpoint" | "invalid_input";
+
+export class CardCheckpointError extends Error {
+  constructor(
+    readonly code: CardCheckpointErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "CardCheckpointError";
+  }
+}
+
+/** CAS mismatch: the file on disk is not the file the caller validated. */
+export class CardConflictError extends CardCheckpointError {
+  constructor(message: string) {
+    super("invalid_checkpoint", message);
+    this.name = "CardConflictError";
+  }
+}
+
+export interface CardSpecRef {
+  path: string;
+  hash: string;
+}
+
+export interface CardPlanRef {
+  path: string;
+  planJsonPath: string;
+  hash: string;
+}
+
+export interface CardApproval {
+  hash: string;
+  approvedAt: string;
+  mode: CardApprovalMode;
+}
+
+export interface CardUsage {
+  usageKey: string;
+  sessionId: string;
+  role: string;
+  agent: string;
+  model: string;
+  attempt: number;
+  phase: CardPhase;
+  /** Absent when the cost is unknown; unknown is never stored as zero. */
+  cost?: number;
+  costKnown: boolean;
+  state: CardUsageState;
+  recordedAt: string;
+}
+
+export interface CardCheckpoint {
+  version: typeof CARD_VERSION;
+  taskId: string;
+  stackRun: string;
+  flow: TaskFlow;
+  phase: CardPhase;
+  status: CardStatus;
+  attempt: number;
+  worktree?: string;
+  spec?: CardSpecRef;
+  questions: string[];
+  approval?: CardApproval;
+  plan?: CardPlanRef;
+  planRework: number;
+  planLimitRework: boolean;
+  currentCard: number;
+  cardRework: number;
+  cardPlanRework: number;
+  gateAttempt: number;
+  usage: CardUsage[];
+  createdAt: string;
+  updatedAt: string;
+  /** Fields owned by later phases (2b/2c) survive read-modify-write. */
+  [extra: string]: unknown;
+}
+
+export interface CardSnapshot {
+  card: CardCheckpoint;
+  /** SHA-256 of the exact bytes that were read; the CAS token. */
+  fileHash: string;
+}
+
+export interface InitCardInput {
+  taskId: string;
+  stackRun: string;
+  flow: TaskFlow;
+  attempt: number;
+  worktree?: string;
+}
+
+export interface AppendUsageInput {
+  role: string;
+  agent: string;
+  model: string;
+  sessionId: string;
+  cost?: number;
+  costKnown: boolean;
+  attempt: number;
+  phase: CardPhase;
+  state?: CardUsageState;
+}
+
+export interface WriteCardOptions {
+  /** `undefined` means "no file may exist yet"; any mismatch is a conflict. */
+  expectFileHash?: string;
+}
+
+const RUN_ID = /^run-[A-Za-z0-9]+$/;
+const TASK_ID = /^bt-[A-Za-z0-9]+$/;
+
+function assertIdentifier(value: unknown, pattern: RegExp, label: string): asserts value is string {
+  if (typeof value !== "string" || !pattern.test(value)) {
+    throw new CardCheckpointError("invalid_input", `${label} is not a valid identifier`);
+  }
+}
+
+function cardDirPath(projectDir: string, stackRun: string, taskId: string): string {
+  return path.join(projectDir, ".deus", "runs", stackRun, taskId);
+}
+
+/** `.deus/runs/<stackRun>/<taskId>/`; rejects traversal-shaped ids. */
+export function cardDirFor(projectDir: string, stackRun: string, taskId: string): string {
+  assertIdentifier(stackRun, RUN_ID, "stackRun");
+  assertIdentifier(taskId, TASK_ID, "taskId");
+  return cardDirPath(projectDir, stackRun, taskId);
+}
+
+export function cardFile(projectDir: string, stackRun: string, taskId: string): string {
+  return path.join(cardDirFor(projectDir, stackRun, taskId), "card.json");
+}
+
+function cardFileInDir(cardDir: string): string {
+  return path.join(cardDir, "card.json");
+}
+
+function hashBytes(bytes: Buffer): string {
+  return crypto.createHash("sha256").update(bytes).digest("hex");
+}
+
+function writeAtomic(file: string, text: string): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, text, "utf-8");
+  fs.renameSync(tmp, file);
+}
+
+function assertCardIdentifier(
+  value: unknown,
+  pattern: RegExp,
+  label: string,
+): asserts value is string {
+  if (typeof value !== "string" || !pattern.test(value)) {
+    invalid(`${label} is not a valid identifier`);
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function invalid(message: string): never {
+  throw new CardCheckpointError("invalid_checkpoint", message);
+}
+
+function validateSpecRef(value: unknown, label: string): void {
+  if (!isRecord(value)) invalid(`${label} must be an object`);
+  if (!isNonEmptyString(value.path)) invalid(`${label}.path must be a non-empty string`);
+  if (!isNonEmptyString(value.hash)) invalid(`${label}.hash must be a non-empty string`);
+}
+
+function validateUsage(usage: unknown, card: { stackRun: string; taskId: string }): void {
+  if (!Array.isArray(usage)) invalid("usage must be an array");
+  const seen = new Set<string>();
+  for (let index = 0; index < usage.length; index++) {
+    const entry = usage[index];
+    if (!isRecord(entry)) invalid(`usage[${index}] must be an object`);
+    const expectedKey = `${card.stackRun}/${card.taskId}/${index + 1}`;
+    if (entry.usageKey !== expectedKey) {
+      invalid(`usage[${index}].usageKey must be ${expectedKey}`);
+    }
+    if (seen.has(entry.usageKey)) invalid(`duplicate usageKey ${String(entry.usageKey)}`);
+    seen.add(entry.usageKey);
+    for (const field of ["sessionId", "role", "agent", "model", "recordedAt"] as const) {
+      if (!isNonEmptyString(entry[field])) invalid(`usage[${index}].${field} must be non-empty`);
+    }
+    if (!isCount(entry.attempt) || entry.attempt < 1) {
+      invalid(`usage[${index}].attempt must be a positive integer`);
+    }
+    if (!PHASES.includes(entry.phase as CardPhase)) invalid(`usage[${index}].phase is invalid`);
+    if (entry.state !== "pending" && entry.state !== "complete") {
+      invalid(`usage[${index}].state is invalid`);
+    }
+    if (typeof entry.costKnown !== "boolean") invalid(`usage[${index}].costKnown must be boolean`);
+    if (entry.costKnown) {
+      if (
+        typeof entry.cost !== "number" ||
+        !Number.isFinite(entry.cost) ||
+        entry.cost < 0
+      ) {
+        invalid(`usage[${index}].cost must be a finite non-negative number when costKnown`);
+      }
+    } else if (entry.cost !== undefined) {
+      invalid(`usage[${index}].cost must be absent when cost is unknown`);
+    }
+  }
+}
+
+/**
+ * Full schema and invariant check shared by read, init and write. A checkpoint
+ * that fails any rule is `invalid_checkpoint` before it can drive a session.
+ */
+export function validateCard(value: unknown): asserts value is CardCheckpoint {
+  if (!isRecord(value)) invalid("card must be an object");
+  if (value.version !== CARD_VERSION) invalid(`card.version must be ${CARD_VERSION}`);
+  assertCardIdentifier(value.taskId, TASK_ID, "taskId");
+  assertCardIdentifier(value.stackRun, RUN_ID, "stackRun");
+  if (typeof value.flow !== "string" || !CARD_FLOWS.includes(value.flow as TaskFlow)) {
+    invalid(`card.flow must be one of ${CARD_FLOWS.join(", ")}`);
+  }
+  if (typeof value.phase !== "string" || !PHASES.includes(value.phase as CardPhase)) {
+    invalid("card.phase is invalid");
+  }
+  if (typeof value.status !== "string" || !STATUSES.includes(value.status as CardStatus)) {
+    invalid("card.status is invalid");
+  }
+  const phase = value.phase as CardPhase;
+  const status = value.status as CardStatus;
+
+  if (!isCount(value.attempt) || value.attempt < 1) {
+    invalid("card.attempt must be a positive integer");
+  }
+  if (value.worktree !== undefined && !isNonEmptyString(value.worktree)) {
+    invalid("card.worktree must be a non-empty string when present");
+  }
+  for (const field of [
+    "planRework",
+    "currentCard",
+    "cardRework",
+    "cardPlanRework",
+    "gateAttempt",
+  ] as const) {
+    if (!isCount(value[field])) invalid(`card.${field} must be a non-negative integer`);
+  }
+  if (typeof value.planLimitRework !== "boolean") {
+    invalid("card.planLimitRework must be boolean");
+  }
+  if (!isNonEmptyString(value.createdAt)) invalid("card.createdAt must be a non-empty string");
+  if (!isNonEmptyString(value.updatedAt)) invalid("card.updatedAt must be a non-empty string");
+
+  if (value.spec !== undefined) validateSpecRef(value.spec, "card.spec");
+  if (value.plan !== undefined) {
+    validateSpecRef(value.plan, "card.plan");
+    if (!isRecord(value.plan) || !isNonEmptyString(value.plan.planJsonPath)) {
+      invalid("card.plan.planJsonPath must be a non-empty string");
+    }
+  }
+
+  if (!Array.isArray(value.questions)) invalid("card.questions must be an array");
+  if (value.questions.length > MAX_QUESTIONS) {
+    invalid(`card.questions must contain at most ${MAX_QUESTIONS} entries`);
+  }
+  for (const [index, question] of value.questions.entries()) {
+    if (typeof question !== "string") invalid(`card.questions[${index}] must be a string`);
+    if (question.length > MAX_QUESTION_LENGTH) {
+      invalid(`card.questions[${index}] exceeds ${MAX_QUESTION_LENGTH} characters`);
+    }
+  }
+
+  if (value.approval !== undefined) {
+    const approval = value.approval;
+    if (!isRecord(approval)) invalid("card.approval must be an object");
+    if (!isNonEmptyString(approval.hash)) invalid("card.approval.hash must be non-empty");
+    if (!isNonEmptyString(approval.approvedAt)) {
+      invalid("card.approval.approvedAt must be non-empty");
+    }
+    if (approval.mode !== "auto" && approval.mode !== "human") {
+      invalid("card.approval.mode is invalid");
+    }
+    if (!isRecord(value.spec)) invalid("card.approval requires card.spec");
+    if (value.spec.hash !== approval.hash) {
+      invalid("card.spec.hash must equal card.approval.hash");
+    }
+  }
+
+  if (status === "waiting" && phase !== "awaiting_spec") {
+    invalid("status=waiting is only allowed in phase=awaiting_spec");
+  }
+  if (phase === "awaiting_spec" && status !== "waiting" && status !== "cancelled") {
+    invalid("phase=awaiting_spec requires status=waiting or cancelled");
+  }
+  if (status === "succeeded" && phase !== "closing") {
+    invalid("status=succeeded is only allowed in phase=closing");
+  }
+
+  const approvalRequired: readonly CardPhase[] = [
+    "planning",
+    "plan_review",
+    "implementing",
+    "verifying",
+    "closing",
+  ];
+  if (approvalRequired.includes(phase) && value.approval === undefined) {
+    invalid(`phase=${phase} requires an approval`);
+  }
+  const planRequired: readonly CardPhase[] = [
+    "plan_review",
+    "implementing",
+    "verifying",
+    "closing",
+  ];
+  if (planRequired.includes(phase) && value.plan === undefined) {
+    invalid(`phase=${phase} requires a plan`);
+  }
+
+  validateUsage(value.usage, { stackRun: value.stackRun, taskId: value.taskId });
+}
+
+function parseCardFile(file: string, bytes: Buffer): CardCheckpoint {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(bytes.toString("utf-8"));
+  } catch {
+    throw new CardCheckpointError("invalid_checkpoint", `${file} is not valid JSON`);
+  }
+  validateCard(raw);
+  return raw;
+}
+
+/** Read-only: missing file is `undefined`; anything unreadable is a bad checkpoint. */
+export function readCard(
+  projectDir: string,
+  stackRun: string,
+  taskId: string,
+): CardSnapshot | undefined {
+  const file = cardFile(projectDir, stackRun, taskId);
+  let bytes: Buffer;
+  try {
+    bytes = fs.readFileSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new CardCheckpointError(
+      "invalid_checkpoint",
+      `cannot read ${file}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  const card = parseCardFile(file, bytes);
+  if (card.taskId !== taskId) {
+    invalid(`${file} belongs to task ${card.taskId}, not ${taskId}`);
+  }
+  if (card.stackRun !== stackRun) {
+    invalid(`${file} belongs to run ${card.stackRun}, not ${stackRun}`);
+  }
+  return { card, fileHash: hashBytes(bytes) };
+}
+
+const KNOWN_KEYS = new Set<string>([
+  "version",
+  "taskId",
+  "stackRun",
+  "flow",
+  "phase",
+  "status",
+  "attempt",
+  "worktree",
+  "spec",
+  "questions",
+  "approval",
+  "plan",
+  "planRework",
+  "planLimitRework",
+  "currentCard",
+  "cardRework",
+  "cardPlanRework",
+  "gateAttempt",
+  "usage",
+  "createdAt",
+  "updatedAt",
+]);
+
+function writeCardFile(
+  file: string,
+  card: CardCheckpoint,
+  expectFileHash: string | undefined,
+): CardSnapshot {
+  let existing: Buffer | undefined;
+  try {
+    existing = fs.readFileSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw new CardCheckpointError(
+        "invalid_checkpoint",
+        `cannot read ${file}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  if (expectFileHash === undefined) {
+    if (existing !== undefined) {
+      throw new CardConflictError(`${file} already exists but no file was expected`);
+    }
+  } else {
+    if (existing === undefined) {
+      throw new CardConflictError(`${file} disappeared before the write`);
+    }
+    if (hashBytes(existing) !== expectFileHash) {
+      throw new CardConflictError(`${file} changed since it was validated`);
+    }
+  }
+
+  // Keep unknown top-level fields so 2b/2c additions survive an update.
+  let merged: CardCheckpoint = card;
+  if (existing !== undefined) {
+    const raw = parseCardFile(file, existing);
+    const extra: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(raw)) {
+      if (!KNOWN_KEYS.has(key) && !(key in card)) extra[key] = value;
+    }
+    merged = { ...extra, ...card } as CardCheckpoint;
+  }
+  merged.updatedAt = new Date().toISOString();
+  validateCard(merged);
+
+  const text = `${JSON.stringify(merged, null, 2)}\n`;
+  writeAtomic(file, text);
+  return { card: merged, fileHash: hashBytes(Buffer.from(text, "utf-8")) };
+}
+
+/**
+ * Compare-and-swap write. `expectFileHash` comes from `readCard`/`initCard`; a
+ * mismatch means another writer won and this caller must re-read, not overwrite.
+ */
+export function writeCard(
+  projectDir: string,
+  card: CardCheckpoint,
+  options: WriteCardOptions = {},
+): CardSnapshot {
+  const file = cardFile(projectDir, card.stackRun, card.taskId);
+  return writeCardFile(file, card, options.expectFileHash);
+}
+
+/** First writer of the card: a second init must go through CAS and will conflict. */
+export function initCard(projectDir: string, input: InitCardInput): CardSnapshot {
+  assertIdentifier(input.stackRun, RUN_ID, "stackRun");
+  assertIdentifier(input.taskId, TASK_ID, "taskId");
+  const now = new Date().toISOString();
+  const card: CardCheckpoint = {
+    version: CARD_VERSION,
+    taskId: input.taskId,
+    stackRun: input.stackRun,
+    flow: input.flow,
+    phase: "discover",
+    status: "running",
+    attempt: input.attempt,
+    ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
+    questions: [],
+    planRework: 0,
+    planLimitRework: false,
+    currentCard: 0,
+    cardRework: 0,
+    cardPlanRework: 0,
+    gateAttempt: 0,
+    usage: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+  return writeCard(projectDir, card, { expectFileHash: undefined });
+}
+
+/** Append-only ledger; the key position is derived, never caller-supplied. */
+export function appendUsage(card: CardCheckpoint, input: AppendUsageInput): CardCheckpoint {
+  if (!isNonEmptyString(input.role)) {
+    throw new CardCheckpointError("invalid_input", "usage role must be non-empty");
+  }
+  if (!isNonEmptyString(input.agent)) {
+    throw new CardCheckpointError("invalid_input", "usage agent must be non-empty");
+  }
+  if (!isNonEmptyString(input.model)) {
+    throw new CardCheckpointError("invalid_input", "usage model must be non-empty");
+  }
+  if (!isNonEmptyString(input.sessionId)) {
+    throw new CardCheckpointError("invalid_input", "usage sessionId must be non-empty");
+  }
+  if (!isCount(input.attempt) || input.attempt < 1) {
+    throw new CardCheckpointError("invalid_input", "usage attempt must be a positive integer");
+  }
+
+  const entry: CardUsage = {
+    usageKey: `${card.stackRun}/${card.taskId}/${card.usage.length + 1}`,
+    sessionId: input.sessionId,
+    role: input.role,
+    agent: input.agent,
+    model: input.model,
+    attempt: input.attempt,
+    phase: input.phase,
+    costKnown: input.costKnown,
+    state: input.state ?? "complete",
+    recordedAt: new Date().toISOString(),
+  };
+  if (input.costKnown) {
+    if (
+      typeof input.cost !== "number" ||
+      !Number.isFinite(input.cost) ||
+      input.cost < 0
+    ) {
+      throw new CardCheckpointError(
+        "invalid_input",
+        "costKnown=true requires a finite non-negative cost",
+      );
+    }
+    entry.cost = input.cost;
+  }
+  return { ...card, usage: [...card.usage, entry] };
+}
+
+function readSpecBytes(cardDir: string): Buffer {
+  const file = path.join(cardDir, "SPEC.md");
+  try {
+    return fs.readFileSync(file);
+  } catch (error) {
+    throw new CardCheckpointError(
+      "invalid_checkpoint",
+      `cannot read ${file}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+/**
+ * Confirm SPEC status, hash the exact approved bytes and record approval.
+ * With an approval already present the call is a pure hash check: a resume in
+ * `implementing` must not reset phase/status or rewrite the card.
+ */
+export function approveSpec(
+  snapshot: CardSnapshot,
+  cardDir: string,
+  mode: CardApprovalMode,
+): CardSnapshot {
+  validateCard(snapshot.card);
+  const card = snapshot.card;
+  if (card.status === "cancelled") {
+    throw new CardCheckpointError("invalid_checkpoint", "cancelled card cannot approve a SPEC");
+  }
+  if (card.status === "succeeded") {
+    throw new CardCheckpointError("invalid_checkpoint", "closed card cannot approve a SPEC");
+  }
+
+  if (card.approval !== undefined) {
+    const hash = hashBytes(readSpecBytes(cardDir));
+    if (hash !== card.approval.hash) {
+      throw new CardCheckpointError(
+        "invalid_checkpoint",
+        "SPEC.md changed after approval; restore it or reset the stack",
+      );
+    }
+    return snapshot;
+  }
+
+  const original = readSpecBytes(cardDir);
+  const originalText = original.toString("utf-8");
+  if (originalText.trim().length === 0) {
+    throw new CardCheckpointError("invalid_checkpoint", "SPEC.md is empty");
+  }
+  const confirmed = confirmSpecStatus(originalText);
+  if (confirmed !== originalText) {
+    writeAtomic(path.join(cardDir, "SPEC.md"), confirmed);
+  }
+  const bytes = fs.readFileSync(path.join(cardDir, "SPEC.md"));
+  const hash = hashBytes(bytes);
+
+  const next: CardCheckpoint = {
+    ...card,
+    spec: { path: "SPEC.md", hash },
+    approval: { hash, approvedAt: new Date().toISOString(), mode },
+    phase: "planning",
+    status: "running",
+  };
+  return writeCardFile(cardFileInDir(cardDir), next, snapshot.fileHash);
+}

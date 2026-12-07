@@ -409,14 +409,54 @@
   **Why:** A pause is "a human must prepare a spec", not "work for the runner" and not infrastructure failure; `closeTeam` refuses while `awaiting_spec` is present (C5), `--resume` does not touch it (C8).
   **Check:** `team.test.ts` "does not take an awaiting_spec task even when named explicitly", "parks an awaiting_spec task without a session and reports exit 2"; `team-state.ts` `awaitingSpec` validation.
 
-- **Rule:** `spec-ready` is status-only: from `awaiting_spec` to `backlog`, clears leftover claim/lease/`execution_ref`, does not change `attempt`; it does not read or write `SPEC.md`, no hash, no approval, no model/session/cost (budget is C14) and it is a UX gate, not a verification gate (C11).
-  **Why:** Phase 1 owns no spec content; a UX gate must not create a second source of truth or hidden cost (the C3 approval hash/checkpoint is deferred to phase 2).
-  **Check:** `board.test.ts` `awaitSpec`/`markSpecReady`; `team.test.ts` "runs ready work while an awaiting_spec task stays parked".
+- **Rule:** for `flow=session`, `spec-ready` is status-only: from `awaiting_spec` to `backlog`, clears leftover claim/lease/`execution_ref`, does not change `attempt`; it does not read or write `SPEC.md`, no hash, no approval, no model/session/cost (budget is C14) and it is a UX gate, not a verification gate (C11). For `flow=stack|stack_strict` (phase 2a) it is no longer status-only: it reads `SPEC.md`, confirms `Status:`, computes SHA-256, writes `approval` and `phase=planning` — see C16.
+  **Why:** Phase 1 owns no spec content; a UX gate must not create a second source of truth or hidden cost. The C3 approval hash/checkpoint stayed deferred through phase 1 and now lands only on stack cards as the C16 checkpoint.
+  **Check:** `board.test.ts` `awaitSpec`/`markSpecReady` (session, status-only); stack `spec-ready` approval/hash in `cli.ts` + `card-checkpoint.ts` (C16); `team.test.ts` "runs ready work while an awaiting_spec task stays parked".
 
-- **Rule:** Schema v6 adds only `awaiting_spec` to `CHECK(board_tasks.status)`; there are no `flow`/`stack_run` columns. The migration is a single-transaction table rebuild, idempotent via `user_version`, forward-only; read-only paths (`--board`, `--board-graph`) work on v5 without migrating.
-  **Why:** Dead columns without a writer are a trap for the next phase (SPEC §6); v5 read-only means the graph works on old boards before the first write command migrates.
-  **Check:** `board.test.ts` v4→v6 migration test + `store.ts` `migrateBoardTasksV6`; `cli-board.test.ts` `--board-graph` read-only.
+- **Rule:** Schema v6 adds only `awaiting_spec` to `CHECK(board_tasks.status)`; v6 itself has no `flow`/`stack_run`. v7 (phase 2a) adds those two columns through a separate single-transaction rebuild (C16). Every migration is idempotent via `user_version`, forward-only; read-only paths (`--board`, `--board-graph`) work on v6 without migrating.
+  **Why:** v6 owns the spec pause only; mixing the 2a columns into the same phase would make the phase-1 contract and its read-only guarantee depend on phase-2 code.
+  **Check:** `board.test.ts` v4→v6/v6→v7 migration tests + `store.ts` `migrateBoardTasksV6`; `cli-board.test.ts` `--board-graph` read-only.
 
 - **Rule:** `--board-graph` is read-only: it creates no `.deus`, migrates nothing and writes no events; exit 0 when clean, exit 1 on diagnostics (cycle, missing dependency, corrupt `depends_on_json`) — the graph is still printed.
   **Why:** The graph is an observation and a read should be safe to run next to a live run.
   **Check:** `cli-board.test.ts` `--board-graph` suite; `board-graph.test.ts` `buildTeamGraph`/`renderGraphText`.
+
+## Orchestration C16 — board phase 2a: durability + planning
+
+- **Rule:** Schema v7 rebuilds `board_tasks` with `flow TEXT NOT NULL DEFAULT 'session' CHECK(flow IN ('session','stack','stack_strict'))` and `stack_run TEXT NULL`; existing rows become `flow='session', stack_run=NULL`, `stack_run` is a `run-…` id and is not unique, and a partial index covers non-NULL values. `SCHEMA_VERSION=7`, one `BEGIN IMMEDIATE`, idempotent via `user_version`, forward-only; v6 read-only does not migrate; v>7 is an error.
+  **Why:** `flow` selects the money/session path, so forbidden values must be unrepresentable, and phase-1 boards must stay readable before the first write.
+  **Check:** `board.test.ts` "migrates a v6 board to v7…", "reopening a v7 board keeps the version and data unchanged", "does not rebuild a fresh v7 table during migration"; `cli-board.test.ts` read-only v6 suite.
+
+- **Rule:** `card.json` under `.deus/runs/<stackRun>/<taskId>/` has exactly one writer, `card-checkpoint`; `Board` never reads it. Every write is `tmp → rename` and a CAS on the SHA-256 of the exact bytes read (`expectFileHash`); a stale hash conflicts, a broken/foreign/version-mismatched card is `invalid_checkpoint`, and `card.flow` must equal the task flow.
+  **Why:** Two writers or a last-write-wins replace would let a crash or concurrent run erase approval/usage evidence; CAS makes a lost race visible instead of silent.
+  **Check:** `card-checkpoint.test.ts` "conflicts on a second init instead of overwriting", "rejects a stale hash without changing the file", "rejects a card with a foreign taskId"; `card-stack.test.ts` "blocks a broken or foreign checkpoint without a session".
+
+- **Rule:** Start order is flow guard → claim → worktree → `start` → `stackRun = task.stackRun ?? runId` → `attachStackRun` only when `stack_run` is NULL (stack flow, `running` only; another value is `invalid_transition`) → initial `card.json` (`phase=discover`, `status=running`) or validation of the existing one → first paid session.
+  **Why:** A crash before attach leaves a safe window, while a crash after discover must never replay paid work or attach a second run.
+  **Check:** `team.test.ts` "attaches after start and writes the initial card before the executor", "cross-run B continues stack run A without a second attach or card"; `board.test.ts` attach suite.
+
+- **Rule:** Cross-run resume and `retry` use `task.stackRun`; a new run id owns only its worktree/branch/`team.json`. `retry`/`cancel` keep `stack_run`; `reset-stack` is allowed only from `backlog`/`blocked`, clears `stack_run` (blocked → backlog) and leaves the old directory as evidence.
+  **Why:** The checkpoint identifies the logical work; rebinding it to every new run would lose approval/usage or create a second card.
+  **Check:** `team.test.ts` "retry and cancel keep stack_run; reset-stack clears it", "reset-stack returns to backlog and the next run creates a new stack_run".
+
+- **Rule:** Stack recovery runs on every locked run before selection: a `running` card that is `awaiting_spec` without approval is parked with `Board.awaitSpec` and no session; `implementing` is normalized to `blocked` staging; any other unfinished phase is blocked for a human `retry`. A missing card with an empty/absent directory goes to `backlog` via `recoverStack` preserving `stack_run`/`attempt`; a missing card with artifacts or a broken/foreign card is `blocked`; a valid `blocked` card is left alone.
+  **Why:** Recovery must neither repeat a paid session blindly nor turn a repairable missing file into a permanent block, while evidence-bearing directories deserve a human decision.
+  **Check:** `team.test.ts` R1(a) missing-card recovery, R1(d) awaiting-spec parking, "normalizes a running implementing card to blocked staging", "leaves a blocked staging card alone instead of blocking it again".
+
+- **Rule:** `phase` lists only unfinished phases (`discover`, `awaiting_spec`, `planning`, `plan_review`, `implementing`, `verifying`, `closing`); `blocked`/`failed`/`interrupted` are statuses with any non-awaiting phase. `waiting` is valid only with `phase=awaiting_spec` (or `cancelled` tombstone), and `succeeded` only with `closing`. A retry normalizes `blocked`/`failed`/`interrupted` to `running` before the next session.
+  **Why:** Terminal outcomes are not phases; conflating them would let an invalid checkpoint look resumable or a waiting card look runnable.
+  **Check:** `card-checkpoint.test.ts` "allows waiting only in awaiting_spec", "allows succeeded only in closing", "allows blocked/failed/interrupted with any non-awaiting phase"; `card-stack.test.ts` resume normalization.
+
+- **Rule:** 2a staging is explicit: `plan_review` `pass` writes `phase=implementing, status=blocked` once and the board becomes `blocked`; no implementing/verifying/closing session or external merge starts. Live CLI rejects `--board-flow stack|stack_strict` and `set-flow` to stack until 2c; `flow=session` behavior is unchanged.
+  **Why:** The phase boundary must be a durable stop, not an accidental partial mini-stack with unreconciled cost or unreviewed merges.
+  **Check:** `team.test.ts` "C9: a full fake run stops at implementing/blocked staging"; `cli-board.test.ts` `--board-flow` rejection suite; `team.test.ts` "keeps the session path untouched when card-stack is wired".
+
+- **Rule:** Hash guard checks SHA-256 of exact `SPEC.md`/`PLAN.md` bytes against the card before `planning`/`plan_review`; approval rewrites only `Status:` and hashes the approved bytes; a mismatch blocks with "restore it or reset the stack" and starts no session. 2b extends the same guard to implementer/verifier/commit/merge.
+  **Why:** A contract edited after approval must not silently authorize later paid work, and a partially edited file must fail closed.
+  **Check:** `card-stack.test.ts` hash-mismatch and plan-review change tests; `card-checkpoint.test.ts` approval/hash validation.
+
+- **Rule:** In 2a every stack result reported to `team.json` is `costKnown=false`, including a recovery that opens no session; the card ledger is not reconciled and a run that contains stack cards refuses `--max-cost` with `cost_not_ready` before a session.
+  **Why:** `team.json` does not own the card's spend, so a known `$0` would be a lie, and a cap cannot be enforced before reconciliation exists.
+  **Check:** `team.test.ts` "orders the flow guard before the cost guard (n2)"; `card-stack.test.ts` "refuses maxCost before reading or calling the executor"; `card-stack.test.ts` "writes unknown cost as unknown, never zero".
+
+- **Note:** C16 is the 2a form. Cost reconciliation/`appliedUsageKeys`, per-agent mini-stack budget, external merge, implementing/verifying/closing sessions and live smoke will extend this section in 2b/2c; they are not guarantees of phase 2a.

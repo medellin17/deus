@@ -19,6 +19,7 @@ function task(overrides: Partial<BoardTask> = {}): BoardTask {
     title: "create notes.md",
     goal: "Create notes.md with exactly one line: alpha",
     doneWhen: "notes.md exists with the word alpha",
+    flow: "session",
     status: "review",
     priority: 0,
     dependsOn: [],

@@ -23,6 +23,14 @@ export type BoardStatus =
 
 export type TeamStatus = "active" | "done" | "archived";
 
+export type TaskFlow = "session" | "stack" | "stack_strict";
+
+const TASK_FLOWS: readonly TaskFlow[] = ["session", "stack", "stack_strict"];
+
+export function isTaskFlow(value: string): value is TaskFlow {
+  return (TASK_FLOWS as readonly string[]).includes(value);
+}
+
 export type BoardErrorCode =
   | "not_found"
   | "not_owner"
@@ -76,6 +84,10 @@ export interface BoardTask {
   workspace?: string;
   /** Per-task model override; used by team runs and visible on the board. */
   model?: string;
+  /** v7 flow; `toTask` normalizes a read-only v6 row (no column) to `"session"`. */
+  flow: TaskFlow;
+  /** v7 stack run id; absent for session/legacy rows. */
+  stackRun?: string;
   status: BoardStatus;
   priority: number;
   dependsOn: string[];
@@ -122,6 +134,7 @@ export interface CreateTaskInput {
   assignee?: string;
   workspace?: string;
   model?: string;
+  flow?: TaskFlow;
   dependsOn?: string[];
   priority?: number;
   actor: string;
@@ -142,6 +155,19 @@ export interface Board {
 
   getTask(taskId: string): BoardTask | undefined;
   createTask(input: CreateTaskInput): BoardTask;
+  /**
+   * Binds a stack run to a `running` stack-flow task. Idempotent for the same
+   * value (no duplicate event); a different non-empty value is rejected.
+   */
+  attachStackRun(taskId: string, stackRun: string, claimToken?: string): void;
+  /** Clears `stack_run` on a parked task; the old run directory is left intact. */
+  detachStackRun(taskId: string, actor: string, reason: string): void;
+  /** Changes flow only on a pristine backlog task (no stack run attached). */
+  setFlow(taskId: string, flow: TaskFlow): void;
+  /** Discards the current stack run so the next run creates a new one. */
+  resetStack(taskId: string, actor: string, reason: string): void;
+  /** Recovers a missing-card stack run in place: same run, no attempt bump. */
+  recoverStack(taskId: string, actor: string, reason: string): void;
 
   claim(taskId: string, actor: string, leaseMs?: number): Claim | null;
   release(taskId: string, claimToken: string): void;
@@ -159,17 +185,25 @@ export interface Board {
   retry(taskId: string, actor: string): void;
   cancel(taskId: string, actor: string, claimToken?: string): void;
   /**
-   * Parks a `backlog` task in `awaiting_spec`: a human pause, not a run. No
-   * claim/lease is created and `attempt` stays the same. Only `backlog` is
-   * allowed; every other status is `invalid_transition`.
+   * Parks a task in `awaiting_spec`: from `backlog` as phase 1, or from a
+   * `running` stack-flow task owned by the token/lead with a matching
+   * `stackRun`. The latter clears claim/lease/execution. `claimed` is rejected.
    */
-  awaitSpec(taskId: string, actor: string, options?: { reason?: string }): void;
+  awaitSpec(
+    taskId: string,
+    actor: string,
+    options?: { reason?: string; claimToken?: string; stackRun?: string },
+  ): void;
   /**
    * Returns an `awaiting_spec` task to `backlog` without touching `SPEC.md`,
-   * the model, a session or the budget. Only `awaiting_spec` is allowed;
-   * `attempt`, `result_summary` and artifacts are left as they were.
+   * the model, a session or the budget. `stackRun`, when supplied, must match
+   * the attached run; `specHash`/`approvalMode` are audit-only event payload.
    */
-  markSpecReady(taskId: string, actor: string): void;
+  markSpecReady(
+    taskId: string,
+    actor: string,
+    options?: { stackRun?: string; specHash?: string; approvalMode?: string },
+  ): void;
   /** Appends a comment event; allowed on terminal tasks, never changes status. */
   addMessage(taskId: string, actor: string, text: string): void;
   /**
@@ -215,6 +249,8 @@ interface TaskRow {
   assignee: string | null;
   workspace: string | null;
   model: string | null;
+  flow?: string | null;
+  stack_run?: string | null;
   status: BoardStatus;
   priority: number;
   depends_on_json: string;
@@ -298,6 +334,7 @@ function toTeam(row: TeamRow): Team {
 
 function toTask(row: TaskRow): BoardTask {
   const { dependsOn, dependsOnValid } = parseDependsOn(row.depends_on_json);
+  const flow = row.flow ?? "session";
   return {
     boardTaskId: row.board_task_id,
     teamId: row.team_id,
@@ -307,6 +344,8 @@ function toTask(row: TaskRow): BoardTask {
     assignee: row.assignee ?? undefined,
     workspace: row.workspace ?? undefined,
     model: row.model ?? undefined,
+    flow: isTaskFlow(flow) ? flow : "session",
+    stackRun: row.stack_run ?? undefined,
     status: row.status,
     priority: row.priority,
     dependsOn,
@@ -478,6 +517,10 @@ class SqliteBoard implements Board {
     if (input.assignee !== undefined && assignee?.length === 0) {
       throw new BoardError("invalid_input", "task assignee must not be empty");
     }
+    const flow = input.flow ?? "session";
+    if (!isTaskFlow(flow)) {
+      throw new BoardError("invalid_input", `task flow is invalid: ${String(flow)}`);
+    }
 
     return this.write(() => {
       this.assertTeamActive(input.teamId);
@@ -500,8 +543,8 @@ class SqliteBoard implements Board {
         .prepare(
           `INSERT INTO board_tasks (
              board_task_id, team_id, title, goal, done_when, assignee, workspace, model,
-             status, priority, depends_on_json, created_by, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'backlog', ?, ?, ?, ?, ?)`,
+             flow, status, priority, depends_on_json, created_by, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'backlog', ?, ?, ?, ?, ?)`,
         )
         .run(
           taskId,
@@ -512,6 +555,7 @@ class SqliteBoard implements Board {
           assignee ?? null,
           input.workspace ?? null,
           model ?? null,
+          flow,
           input.priority ?? 0,
           JSON.stringify(input.dependsOn ?? []),
           input.actor,
@@ -522,6 +566,189 @@ class SqliteBoard implements Board {
         title: input.title,
       });
       return this.getTask(taskId) as BoardTask;
+    });
+  }
+
+  attachStackRun(taskId: string, stackRun: string, claimToken?: string): void {
+    if (!/^run-[A-Za-z0-9]+$/.test(stackRun)) {
+      throw new BoardError("invalid_input", `stack run id is invalid: ${stackRun}`);
+    }
+
+    this.write(() => {
+      const row = this.mustTaskRow(taskId);
+      this.assertTeamActive(row.team_id);
+      if (row.flow === "session") {
+        throw new BoardError(
+          "invalid_transition",
+          "cannot attach a stack run to a session-flow task",
+        );
+      }
+      if (row.status !== "running") {
+        throw new BoardError(
+          "invalid_transition",
+          `cannot attach a stack run in status ${row.status}`,
+        );
+      }
+      if (row.stack_run === stackRun) return;
+      if (row.stack_run !== null) {
+        throw new BoardError(
+          "invalid_transition",
+          `task already has a different stack run: ${row.stack_run}`,
+        );
+      }
+
+      const now = nowIso();
+      this.db
+        .prepare(
+          `UPDATE board_tasks SET stack_run = ?, updated_at = ? WHERE board_task_id = ?`,
+        )
+        .run(stackRun, now, taskId);
+      this.recordEvent(
+        row.team_id,
+        taskId,
+        "task/stack-attached",
+        actorOf(claimToken ?? "team"),
+        { stackRun },
+      );
+    });
+  }
+
+  detachStackRun(taskId: string, actor: string, reason: string): void {
+    this.write(() => {
+      const row = this.mustTaskRow(taskId);
+      this.assertTeamActive(row.team_id);
+      if (row.status !== "backlog" && row.status !== "blocked") {
+        throw new BoardError(
+          "invalid_transition",
+          `cannot detach a stack run in status ${row.status}`,
+        );
+      }
+
+      const previousStackRun = row.stack_run ?? undefined;
+      const now = nowIso();
+      this.db
+        .prepare(
+          `UPDATE board_tasks SET stack_run = NULL, updated_at = ? WHERE board_task_id = ?`,
+        )
+        .run(now, taskId);
+      this.recordEvent(row.team_id, taskId, "task/stack-detached", actor, {
+        reason,
+        previousStackRun,
+      });
+    });
+  }
+
+  setFlow(taskId: string, flow: TaskFlow): void {
+    if (!isTaskFlow(flow)) {
+      throw new BoardError("invalid_input", `task flow is invalid: ${String(flow)}`);
+    }
+
+    this.write(() => {
+      const row = this.mustTaskRow(taskId);
+      this.assertTeamActive(row.team_id);
+      if (row.status !== "backlog" || row.stack_run !== null) {
+        throw new BoardError(
+          "invalid_transition",
+          `cannot change flow in status ${row.status} with stack_run=${row.stack_run ?? "NULL"}`,
+        );
+      }
+      if (row.flow === flow) return;
+
+      const previousFlow = row.flow ?? "session";
+      const now = nowIso();
+      this.db
+        .prepare(`UPDATE board_tasks SET flow = ?, updated_at = ? WHERE board_task_id = ?`)
+        .run(flow, now, taskId);
+      this.recordEvent(row.team_id, taskId, "task/flow-changed", "board", {
+        previousFlow,
+        flow,
+      });
+    });
+  }
+
+  resetStack(taskId: string, actor: string, reason: string): void {
+    this.write(() => {
+      const row = this.mustTaskRow(taskId);
+      this.assertTeamActive(row.team_id);
+      if (row.status !== "backlog" && row.status !== "blocked") {
+        throw new BoardError(
+          "invalid_transition",
+          `cannot reset a stack in status ${row.status}`,
+        );
+      }
+      if (row.flow === "session" || row.stack_run === null) {
+        throw new BoardError(
+          "invalid_transition",
+          "reset requires a stack-flow task with an attached stack run",
+        );
+      }
+
+      const previousStatus = row.status;
+      const stackRun = row.stack_run;
+      const now = nowIso();
+      this.db
+        .prepare(
+          `UPDATE board_tasks
+              SET status = CASE WHEN status = 'blocked' THEN 'backlog' ELSE status END,
+                  stack_run = NULL,
+                  blocked_reason = NULL,
+                  verification_json = NULL,
+                  result_summary = NULL,
+                  execution_ref = NULL,
+                  updated_at = ?
+            WHERE board_task_id = ?`,
+        )
+        .run(now, taskId);
+      this.recordEvent(row.team_id, taskId, "task/stack-reset", actor, {
+        reason,
+        previousStatus,
+        stackRun,
+      });
+    });
+  }
+
+  recoverStack(taskId: string, actor: string, reason: string): void {
+    this.write(() => {
+      const row = this.mustTaskRow(taskId);
+      this.assertTeamActive(row.team_id);
+      if (row.flow === "session" || row.stack_run === null) {
+        throw new BoardError(
+          "invalid_transition",
+          "recover requires a stack-flow task with an attached stack run",
+        );
+      }
+      // Repeating recovery on the parked result is idempotent: no second event.
+      if (row.status === "backlog") return;
+      if (row.status !== "running" && row.status !== "blocked") {
+        throw new BoardError(
+          "invalid_transition",
+          `cannot recover a stack in status ${row.status}`,
+        );
+      }
+
+      const previousStatus = row.status;
+      const stackRun = row.stack_run;
+      const now = nowIso();
+      this.db
+        .prepare(
+          `UPDATE board_tasks
+              SET status = 'backlog',
+                  claim_token = NULL,
+                  lease_until = NULL,
+                  execution_ref = NULL,
+                  blocked_reason = NULL,
+                  verification_json = NULL,
+                  result_summary = NULL,
+                  artifacts_json = '[]',
+                  updated_at = ?
+            WHERE board_task_id = ?`,
+        )
+        .run(now, taskId);
+      this.recordEvent(row.team_id, taskId, "task/stack-recovered", actor, {
+        reason,
+        previousStatus,
+        stackRun,
+      });
     });
   }
 
@@ -855,26 +1082,56 @@ class SqliteBoard implements Board {
     });
   }
 
-  awaitSpec(taskId: string, actor: string, options: { reason?: string } = {}): void {
+  awaitSpec(
+    taskId: string,
+    actor: string,
+    options: { reason?: string; claimToken?: string; stackRun?: string } = {},
+  ): void {
     this.write(() => {
       const row = this.mustTaskRow(taskId);
       this.assertTeamActive(row.team_id);
-      if (row.status !== "backlog") {
+      if (row.status !== "backlog" && row.status !== "running") {
         throw new BoardError(
           "invalid_transition",
           `cannot await spec for a task in status ${row.status}`,
         );
       }
+      if (row.status === "running") {
+        if (row.flow === "session") {
+          throw new BoardError(
+            "invalid_transition",
+            `cannot await spec for a task in status ${row.status}`,
+          );
+        }
+        this.assertOwnerIfLive(row, actor, options.claimToken);
+        if (row.stack_run === null || options.stackRun !== row.stack_run) {
+          throw new BoardError(
+            "invalid_transition",
+            "await-spec from running requires the attached stack run",
+          );
+        }
+      }
 
       const reason = options.reason?.trim() ? options.reason.trim() : undefined;
       const now = nowIso();
-      this.db
-        .prepare(
-          `UPDATE board_tasks
-              SET status = 'awaiting_spec', updated_at = ?
-            WHERE board_task_id = ?`,
-        )
-        .run(now, taskId);
+      if (row.status === "running") {
+        this.db
+          .prepare(
+            `UPDATE board_tasks
+                SET status = 'awaiting_spec', claim_token = NULL, lease_until = NULL,
+                    execution_ref = NULL, updated_at = ?
+              WHERE board_task_id = ?`,
+          )
+          .run(now, taskId);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE board_tasks
+                SET status = 'awaiting_spec', updated_at = ?
+              WHERE board_task_id = ?`,
+          )
+          .run(now, taskId);
+      }
       this.recordEvent(row.team_id, taskId, "task/awaiting-spec", actor, {
         previousStatus: row.status,
         ...(reason === undefined ? {} : { reason }),
@@ -883,7 +1140,11 @@ class SqliteBoard implements Board {
     });
   }
 
-  markSpecReady(taskId: string, actor: string): void {
+  markSpecReady(
+    taskId: string,
+    actor: string,
+    options: { stackRun?: string; specHash?: string; approvalMode?: string } = {},
+  ): void {
     this.write(() => {
       const row = this.mustTaskRow(taskId);
       this.assertTeamActive(row.team_id);
@@ -891,6 +1152,12 @@ class SqliteBoard implements Board {
         throw new BoardError(
           "invalid_transition",
           `cannot mark spec ready for a task in status ${row.status}`,
+        );
+      }
+      if (options.stackRun !== undefined && options.stackRun !== row.stack_run) {
+        throw new BoardError(
+          "invalid_transition",
+          "spec-ready stack run does not match the attached stack run",
         );
       }
 
@@ -905,6 +1172,10 @@ class SqliteBoard implements Board {
         .run(now, taskId);
       this.recordEvent(row.team_id, taskId, "task/spec-ready", actor, {
         previousStatus: row.status,
+        ...(options.specHash === undefined ? {} : { specHash: options.specHash }),
+        ...(options.approvalMode === undefined
+          ? {}
+          : { approvalMode: options.approvalMode }),
       });
       // `attempt`, `result_summary` and artifacts are deliberately untouched.
     });

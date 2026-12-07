@@ -2,14 +2,24 @@ import assert from "node:assert";
 import { spawnSync } from "node:child_process";
 
 import Database from "better-sqlite3";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { openBoard, type Board } from "../../v2/board.ts";
+import { openBoard, type Board, type BoardTask } from "../../v2/board.ts";
 import { type BoardGraph } from "../../v2/board-graph.ts";
+import {
+  approveSpec,
+  cardDirFor,
+  cardFile,
+  initCard,
+  readCard,
+  writeCard,
+  type CardCheckpoint,
+} from "../../v2/card-checkpoint.ts";
 import { SCHEMA_VERSION } from "../../v2/store.ts";
 import { selectReadyTasks } from "../../v2/team.ts";
 
@@ -70,6 +80,144 @@ function setDependsOn(dir: string, taskId: string, json: string): void {
   const db = new Database(path.join(dir, ".deus", "board.db"));
   db.prepare(`UPDATE board_tasks SET depends_on_json = ? WHERE board_task_id = ?`).run(json, taskId);
   db.close();
+}
+
+/** Turns a real v7 database into the v6 shape: no `flow`/`stack_run` columns. */
+function downgradeToV6(dir: string): void {
+  const db = new Database(path.join(dir, ".deus", "board.db"));
+  db.exec(`
+    DROP INDEX IF EXISTS idx_board_tasks_stack_run;
+    ALTER TABLE board_tasks DROP COLUMN flow;
+    ALTER TABLE board_tasks DROP COLUMN stack_run;
+  `);
+  db.pragma("user_version = 6");
+  db.close();
+}
+
+function schemaVersion(dir: string): number {
+  const db = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
+  const version = db.pragma("user_version", { simple: true }) as number;
+  db.close();
+  return version;
+}
+
+function taskRow(dir: string, taskId: string): BoardTask {
+  const db = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
+  const row = db
+    .prepare(`SELECT status, flow, stack_run, attempt FROM board_tasks WHERE board_task_id = ?`)
+    .get(taskId) as
+    | { status: string; flow: string; stack_run: string | null; attempt: number }
+    | undefined;
+  db.close();
+  assert.ok(row, `task ${taskId} should exist`);
+  return {
+    boardTaskId: taskId,
+    flow: row.flow as BoardTask["flow"],
+    stackRun: row.stack_run ?? undefined,
+    status: row.status as BoardTask["status"],
+    attempt: row.attempt,
+  } as BoardTask;
+}
+
+type AttachedStatus =
+  | "backlog"
+  | "blocked"
+  | "running"
+  | "review"
+  | "awaiting_spec"
+  | "done"
+  | "cancelled";
+
+/** A stack-flow task with an attached run, moved to the requested status. */
+function createAttachedStackTask(
+  dir: string,
+  status: AttachedStatus,
+  stackRun = "run-clistack",
+): { taskId: string; token: string; stackRun: string } {
+  const board = openBoard(dir);
+  const teamId = mainTeamId(board);
+  const task = board.createTask({
+    teamId,
+    title: `stack ${status}`,
+    goal: "g",
+    actor: "lead",
+    flow: "stack",
+  });
+  const taskId = task.boardTaskId;
+  const claim = board.claim(taskId, "lead");
+  assert.ok(claim, "claim should succeed");
+  board.start(taskId, claim.claimToken, `${stackRun}/${taskId}`);
+  board.attachStackRun(taskId, stackRun, claim.claimToken);
+  switch (status) {
+    case "blocked":
+      board.block(taskId, "lead", "boom", claim.claimToken);
+      break;
+    case "review":
+      board.submit(taskId, claim.claimToken, { status: "passed" }, { summary: "ok" });
+      break;
+    case "awaiting_spec":
+      board.awaitSpec(taskId, "lead", { stackRun, claimToken: claim.claimToken });
+      break;
+    case "backlog":
+      board.block(taskId, "lead", "boom", claim.claimToken);
+      board.retry(taskId, "lead");
+      break;
+    case "running":
+      break;
+    case "done":
+      board.submit(taskId, claim.claimToken, { status: "passed" }, { summary: "ok" });
+      board.accept(taskId, "lead");
+      break;
+    case "cancelled":
+      board.awaitSpec(taskId, "lead", { stackRun, claimToken: claim.claimToken });
+      board.cancel(taskId, "lead");
+      break;
+  }
+  board.close();
+  return { taskId, token: claim.claimToken, stackRun };
+}
+
+const DRAFT_SPEC = "# SPEC\n\n> Status: draft\n\nBody stays.\n";
+
+function sha256(text: string): string {
+  return crypto.createHash("sha256").update(text).digest("hex");
+}
+
+/** A stack card parked in `status` with an initial checkpoint and optional SPEC. */
+function seedStackSpec(
+  dir: string,
+  status: AttachedStatus = "awaiting_spec",
+  spec: string | null = DRAFT_SPEC,
+): { taskId: string; stackRun: string; cardDir: string } {
+  const { taskId, stackRun } = createAttachedStackTask(dir, status);
+  initCard(dir, { taskId, stackRun, flow: "stack", attempt: 1 });
+  const cardDir = cardDirFor(dir, stackRun, taskId);
+  if (spec !== null) fs.writeFileSync(path.join(cardDir, "SPEC.md"), spec, "utf-8");
+  return { taskId, stackRun, cardDir };
+}
+
+function specReadyCli(dir: string, taskId: string) {
+  return cli([
+    "--board-task",
+    "spec-ready",
+    "--board-id",
+    taskId,
+    "--board-actor",
+    "human",
+    "--cwd",
+    dir,
+  ]);
+}
+
+function lastEventPayload(dir: string, taskId: string): Record<string, unknown> {
+  const db = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
+  const row = db
+    .prepare(
+      `SELECT event_type, payload_json FROM board_events WHERE board_task_id = ? ORDER BY id DESC LIMIT 1`,
+    )
+    .get(taskId) as { event_type: string; payload_json: string };
+  db.close();
+  return { eventType: row.event_type, ...(JSON.parse(row.payload_json) as object) };
 }
 
 void describe("board CLI", () => {
@@ -1306,19 +1454,356 @@ void describe("board CLI", () => {
     assert.match(noTask.stderr, /error: not_found: task not found: bt-ghost/);
   });
 
-  void it("lists the phase 1 board actions in the help and no deferred flags", () => {
+  void it("creates a session card with --board-flow session and defaults without it", () => {
+    const withFlag = tempDir();
+    const added = cli([
+      "--board-task",
+      "add",
+      "--board-title",
+      "flow task",
+      "--board-goal",
+      "g",
+      "--board-flow",
+      "session",
+      "--cwd",
+      withFlag,
+    ]);
+    assert.equal(added.code, 0, added.stderr);
+    const flagged = id(added.stdout, "task");
+    assert.equal(taskRow(withFlag, flagged).flow, "session");
+
+    const defaultDir = tempDir();
+    const defaulted = cli([
+      "--board-task",
+      "add",
+      "--board-title",
+      "default flow",
+      "--board-goal",
+      "g",
+      "--cwd",
+      defaultDir,
+    ]);
+    assert.equal(defaulted.code, 0, defaulted.stderr);
+    const plain = id(defaulted.stdout, "task");
+    assert.equal(taskRow(defaultDir, plain).flow, "session");
+  });
+
+  void it("rejects bogus and live stack flows before creating a task", () => {
+    for (const flow of ["bogus", "stack", "stack_strict"]) {
+      const dir = tempDir();
+      const result = cli([
+        "--board-task",
+        "add",
+        "--board-title",
+        "bad flow",
+        "--board-goal",
+        "g",
+        "--board-flow",
+        flow,
+        "--cwd",
+        dir,
+      ]);
+      assert.equal(result.code, 1, result.stderr);
+      assert.match(result.stderr, /error: invalid_input: --board-flow/);
+      assert.ok(!fs.existsSync(path.join(dir, ".deus")), ".deus must not be created");
+    }
+  });
+
+  void it("rejects --board-flow outside add and set-flow", () => {
+    const dir = tempDir();
+    const result = cli([
+      "--board-task",
+      "retry",
+      "--board-id",
+      "bt-ghost",
+      "--board-flow",
+      "session",
+      "--cwd",
+      dir,
+    ]);
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /error: invalid_input: --board-flow is only valid/);
+    assert.ok(!fs.existsSync(path.join(dir, ".deus")), ".deus must not be created");
+  });
+
+  void it("set-flow moves a backlog stack card back to session", () => {
+    const dir = tempDir();
+    const board = openBoard(dir);
+    const teamId = mainTeamId(board);
+    const taskId = board.createTask({
+      teamId,
+      title: "stack to session",
+      goal: "g",
+      actor: "lead",
+      flow: "stack",
+    }).boardTaskId;
+    board.close();
+
+    const result = cli([
+      "--board-task",
+      "set-flow",
+      "--board-id",
+      taskId,
+      "--board-flow",
+      "session",
+      "--cwd",
+      dir,
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, new RegExp(`task: ${taskId} flow: session`));
+    assert.equal(taskRow(dir, taskId).flow, "session");
+    assert.ok(taskEventTypes(dir, taskId).includes("task/flow-changed"));
+  });
+
+  void it("set-flow rejects a running stack card with exit 1", () => {
+    const dir = tempDir();
+    const { taskId } = createAttachedStackTask(dir, "running");
+
+    const result = cli([
+      "--board-task",
+      "set-flow",
+      "--board-id",
+      taskId,
+      "--board-flow",
+      "session",
+      "--cwd",
+      dir,
+    ]);
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /error: invalid_transition/);
+    const row = taskRow(dir, taskId);
+    assert.equal(row.status, "running");
+    assert.equal(row.flow, "stack");
+  });
+
+  void it("set-flow refuses to change flow while a card.json exists", () => {
+    const dir = tempDir();
+    const { taskId, stackRun } = createAttachedStackTask(dir, "running");
+    initCard(dir, { stackRun, taskId, flow: "stack", attempt: 1 });
+    const before = readCard(dir, stackRun, taskId);
+    assert.ok(before);
+
+    const result = cli([
+      "--board-task",
+      "set-flow",
+      "--board-id",
+      taskId,
+      "--board-flow",
+      "session",
+      "--cwd",
+      dir,
+    ]);
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /error: invalid_transition: card\.json exists/);
+    assert.equal(taskRow(dir, taskId).flow, "stack");
+    const after = readCard(dir, stackRun, taskId);
+    assert.ok(after);
+    assert.equal(after.card.phase, before.card.phase);
+    assert.equal(after.card.status, before.card.status);
+  });
+
+  void it("reset-stack clears the pointer from backlog and blocked and keeps the old directory", () => {
+    for (const status of ["backlog", "blocked"] as const) {
+      const dir = tempDir();
+      const { taskId, stackRun } = createAttachedStackTask(dir, status);
+      initCard(dir, { stackRun, taskId, flow: "stack", attempt: 1 });
+
+      const result = cli(["--board-task", "reset-stack", "--board-id", taskId, "--cwd", dir]);
+      assert.equal(result.code, 0, result.stderr);
+      assert.match(result.stdout, /status: backlog/);
+      assert.match(result.stdout, /stack_run: cleared/);
+      assert.ok(
+        result.stdout.includes(cardDirFor(dir, stackRun, taskId)),
+        "the old card directory is printed as audit",
+      );
+      const row = taskRow(dir, taskId);
+      assert.equal(row.status, "backlog");
+      assert.equal(row.stackRun, undefined);
+      assert.ok(taskEventTypes(dir, taskId).includes("task/stack-reset"));
+      assert.ok(fs.existsSync(cardFile(dir, stackRun, taskId)), "old directory is not deleted");
+      assert.equal(readCard(dir, stackRun, taskId)?.card.status, "running");
+    }
+  });
+
+  void it("reset-stack rejects running and awaiting_spec cards", () => {
+    for (const status of ["running", "awaiting_spec"] as const) {
+      const dir = tempDir();
+      const { taskId, stackRun } = createAttachedStackTask(dir, status);
+      const result = cli(["--board-task", "reset-stack", "--board-id", taskId, "--cwd", dir]);
+      assert.equal(result.code, 1, result.stderr);
+      assert.match(result.stderr, /error: invalid_transition/);
+      const row = taskRow(dir, taskId);
+      assert.equal(row.status, status);
+      assert.equal(row.stackRun, stackRun);
+    }
+  });
+
+  void it("set-flow and reset-stack are not_found without creating .deus", () => {
+    for (const args of [
+      ["--board-task", "set-flow", "--board-id", "bt-ghost", "--board-flow", "session"],
+      ["--board-task", "reset-stack", "--board-id", "bt-ghost"],
+    ]) {
+      const dir = tempDir();
+      const result = cli([...args, "--cwd", dir]);
+      assert.equal(result.code, 1, result.stderr);
+      assert.match(result.stderr, /error: not_found: board is not created yet/);
+      assert.ok(!fs.existsSync(path.join(dir, ".deus")), ".deus must not be created");
+    }
+  });
+
+  void it("cancel writes the card cancelled from backlog, blocked and awaiting_spec", () => {
+    for (const status of ["backlog", "blocked", "awaiting_spec"] as const) {
+      const dir = tempDir();
+      const { taskId, stackRun } = createAttachedStackTask(dir, status);
+      initCard(dir, { stackRun, taskId, flow: "stack", attempt: 1 });
+      const before = readCard(dir, stackRun, taskId);
+      assert.ok(before);
+
+      const result = cli(["--board-task", "cancel", "--board-id", taskId, "--cwd", dir]);
+      assert.equal(result.code, 0, result.stderr);
+      assert.match(result.stdout, /status: cancelled/);
+      const row = taskRow(dir, taskId);
+      assert.equal(row.status, "cancelled");
+      assert.equal(row.stackRun, stackRun);
+
+      const after = readCard(dir, stackRun, taskId);
+      assert.ok(after);
+      assert.equal(after.card.status, "cancelled");
+      assert.equal(after.card.phase, before.card.phase);
+      assert.equal(after.card.usage.length, 0);
+      assert.ok(taskEventTypes(dir, taskId).includes("task/cancelled"));
+    }
+  });
+
+  void it("cancel succeeds with a warning when the card is missing or broken", () => {
+    const missingDir = tempDir();
+    const missing = createAttachedStackTask(missingDir, "backlog");
+    const missingCancel = cli([
+      "--board-task",
+      "cancel",
+      "--board-id",
+      missing.taskId,
+      "--cwd",
+      missingDir,
+    ]);
+    assert.equal(missingCancel.code, 0, missingCancel.stderr);
+    assert.match(missingCancel.stderr, /warning: card: card\.json is missing/);
+    assert.equal(taskRow(missingDir, missing.taskId).status, "cancelled");
+
+    const brokenDir = tempDir();
+    const broken = createAttachedStackTask(brokenDir, "blocked");
+    const dirPath = cardDirFor(brokenDir, broken.stackRun ?? "run-clistack", broken.taskId);
+    fs.mkdirSync(dirPath, { recursive: true });
+    const brokenFile = cardFile(brokenDir, broken.stackRun ?? "run-clistack", broken.taskId);
+    fs.writeFileSync(brokenFile, "{not json", "utf-8");
+
+    const brokenCancel = cli([
+      "--board-task",
+      "cancel",
+      "--board-id",
+      broken.taskId,
+      "--cwd",
+      brokenDir,
+    ]);
+    assert.equal(brokenCancel.code, 0, brokenCancel.stderr);
+    assert.match(brokenCancel.stderr, /warning: card: /);
+    assert.equal(taskRow(brokenDir, broken.taskId).status, "cancelled");
+    assert.equal(fs.readFileSync(brokenFile, "utf-8"), "{not json");
+  });
+
+  void it("a repeated cancel fails without resurrecting the cancelled card", () => {
+    const dir = tempDir();
+    const { taskId, stackRun } = createAttachedStackTask(dir, "backlog");
+    initCard(dir, { stackRun, taskId, flow: "stack", attempt: 1 });
+    assert.equal(cli(["--board-task", "cancel", "--board-id", taskId, "--cwd", dir]).code, 0);
+
+    const again = cli(["--board-task", "cancel", "--board-id", taskId, "--cwd", dir]);
+    assert.equal(again.code, 1, again.stderr);
+    assert.match(again.stderr, /error: invalid_transition/);
+    assert.equal(taskRow(dir, taskId).status, "cancelled");
+    assert.equal(readCard(dir, stackRun, taskId)?.card.status, "cancelled");
+  });
+
+  void it("cancel rejects running, claimed and review stack cards before writing", () => {
+    const runningDir = tempDir();
+    const running = createAttachedStackTask(runningDir, "running");
+    initCard(runningDir, {
+      stackRun: running.stackRun ?? "run-clistack",
+      taskId: running.taskId,
+      flow: "stack",
+      attempt: 1,
+    });
+    const runningCancel = cli([
+      "--board-task",
+      "cancel",
+      "--board-id",
+      running.taskId,
+      "--cwd",
+      runningDir,
+    ]);
+    assert.equal(runningCancel.code, 1, runningCancel.stderr);
+    assert.match(
+      runningCancel.stderr,
+      /error: invalid_transition: cannot cancel a stack card in status running/,
+    );
+    assert.equal(taskRow(runningDir, running.taskId).status, "running");
+    assert.equal(
+      readCard(runningDir, running.stackRun ?? "run-clistack", running.taskId)?.card.status,
+      "running",
+    );
+
+    const claimedDir = tempDir();
+    const claimedBoard = openBoard(claimedDir);
+    const teamId = mainTeamId(claimedBoard);
+    const claimedId = claimedBoard.createTask({
+      teamId,
+      title: "claimed stack",
+      goal: "g",
+      actor: "lead",
+      flow: "stack",
+    }).boardTaskId;
+    claimedBoard.claim(claimedId, "lead");
+    claimedBoard.close();
+    const claimedCancel = cli([
+      "--board-task",
+      "cancel",
+      "--board-id",
+      claimedId,
+      "--cwd",
+      claimedDir,
+    ]);
+    assert.equal(claimedCancel.code, 1, claimedCancel.stderr);
+    assert.match(claimedCancel.stderr, /status claimed/);
+    assert.equal(taskRow(claimedDir, claimedId).status, "claimed");
+
+    const reviewDir = tempDir();
+    const review = createAttachedStackTask(reviewDir, "review");
+    const reviewCancel = cli([
+      "--board-task",
+      "cancel",
+      "--board-id",
+      review.taskId,
+      "--cwd",
+      reviewDir,
+    ]);
+    assert.equal(reviewCancel.code, 1, reviewCancel.stderr);
+    assert.match(reviewCancel.stderr, /status review/);
+    assert.equal(taskRow(reviewDir, review.taskId).status, "review");
+  });
+
+  void it("lists the board actions and phase 2a flags in the help", () => {
     const result = cli(["--help"]);
     assert.equal(result.code, 0);
     assert.match(
       result.stdout,
-      /--board-task <act>   Board mutation: add\|claim\|start\|submit\|accept\|rework\|retry\|block\|cancel\|await-spec\|spec-ready/,
+      /--board-task <act>   Board mutation: add\|set-flow\|claim\|start\|submit\|accept\|rework\|retry\|block\|cancel\|await-spec\|spec-ready\|reset-stack/,
     );
+    assert.match(result.stdout, /--board-flow <flow>/);
     assert.match(result.stdout, /--board-graph/);
     assert.match(result.stdout, /--board-status/);
     assert.match(result.stdout, /--board-team/);
     assert.match(result.stdout, /--board-message/);
     assert.match(result.stdout, /--json/);
-    assert.doesNotMatch(result.stdout, /--board-flow/);
     assert.doesNotMatch(result.stdout, /stack_run/);
   });
 
@@ -1477,5 +1962,414 @@ void describe("board CLI", () => {
       assert.equal(node.ready, expected.includes(node.id));
     }
     assert.equal(team.nodes.find((node) => node.id === awaiting)?.ready, false);
+  });
+
+  void it("shows flow, stack phase, run, SPEC and one approve for a stack card", () => {
+    const dir = tempDir();
+    const { taskId, stackRun } = seedStackSpec(dir);
+    const before = readCard(dir, stackRun, taskId);
+    assert.ok(before);
+
+    const result = cli(["--board", "--cwd", dir]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.ok(
+      result.stdout.includes(`flow=stack stack=discover stack_run=${stackRun}`),
+      result.stdout,
+    );
+    assert.ok(
+      result.stdout.includes(`spec: .deus/runs/${stackRun}/${taskId}/SPEC.md`),
+      result.stdout,
+    );
+    assert.equal((result.stdout.match(/approve:/g) ?? []).length, 1);
+
+    const after = readCard(dir, stackRun, taskId);
+    assert.deepEqual(after, before, "--board must not touch the card");
+  });
+
+  void it("keeps the phase-1 block for a session card outside awaiting_spec", () => {
+    const dir = tempDir();
+    const board = openBoard(dir);
+    const taskId = board.createTask({
+      teamId: mainTeamId(board),
+      title: "plain session",
+      goal: "g",
+      actor: "lead",
+    }).boardTaskId;
+    board.close();
+
+    const result = cli(["--board", "--cwd", dir]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, new RegExp(`\\[backlog\\].*${taskId} plain session`));
+    assert.doesNotMatch(result.stdout, /flow=|stack=|stack_run=|spec:|approve:/);
+  });
+
+  void it("keeps the session awaiting_spec block and approve without stack fields", () => {
+    const dir = tempDir();
+    const board = openBoard(dir);
+    const taskId = board.createTask({
+      teamId: mainTeamId(board),
+      title: "session pause",
+      goal: "g",
+      actor: "lead",
+    }).boardTaskId;
+    const claim = board.claim(taskId, "lead");
+    assert.ok(claim);
+    board.start(taskId, claim.claimToken, "run/1");
+    board.submit(taskId, claim.claimToken, { status: "passed" }, { summary: "ok" });
+    board.rework(taskId, "lead", "check the spec");
+    board.awaitSpec(taskId, "human");
+    board.close();
+
+    const result = cli(["--board", "--cwd", dir]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /awaiting spec:/);
+    assert.ok(
+      result.stdout.includes(
+        `approve: deus --board-task spec-ready --board-id ${taskId}`,
+      ),
+    );
+    assert.doesNotMatch(result.stdout, /flow=\S|stack=\S|stack_run=\S|^\s+spec:/m);
+  });
+
+  void it("warns stack: missing when stack_run is set without a card", () => {
+    const dir = tempDir();
+    const { taskId } = createAttachedStackTask(dir, "awaiting_spec");
+
+    const result = cli(["--board", "--cwd", dir]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /stack: missing/);
+    assert.match(result.stderr, /warning: stack: missing card\.json/);
+    assert.ok(result.stdout.includes(`approve: deus --board-task spec-ready --board-id ${taskId}`));
+  });
+
+  void it("warns stack: invalid without failing on a broken card", () => {
+    const dir = tempDir();
+    const { taskId, stackRun } = createAttachedStackTask(dir, "awaiting_spec");
+    initCard(dir, { taskId, stackRun, flow: "stack", attempt: 1 });
+    const file = cardFile(dir, stackRun, taskId);
+    fs.writeFileSync(file, "{not json", "utf-8");
+
+    const result = cli(["--board", "--cwd", dir]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /stack: invalid/);
+    assert.match(result.stderr, /warning: stack: invalid card\.json/);
+    assert.equal(fs.readFileSync(file, "utf-8"), "{not json");
+  });
+
+  void it("--board is read-only: no migration, no events, no .deus", () => {
+    const emptyDir = tempDir();
+    const empty = cli(["--board", "--cwd", emptyDir]);
+    assert.equal(empty.code, 0, empty.stderr);
+    assert.equal(empty.stdout, "board: not created yet\n");
+    assert.ok(!fs.existsSync(path.join(emptyDir, ".deus")), ".deus must not be created");
+
+    const dir = tempDir();
+    const { taskId, stackRun } = seedStackSpec(dir);
+    const versionBefore = schemaVersion(dir);
+    const eventsBefore = countEvents(dir);
+    const cardBefore = fs.readFileSync(cardFile(dir, stackRun, taskId));
+
+    const result = cli(["--board", "--cwd", dir]);
+    assert.equal(result.code, 0, result.stderr);
+
+    assert.equal(schemaVersion(dir), versionBefore);
+    assert.equal(countEvents(dir), eventsBefore);
+    assert.deepEqual(fs.readFileSync(cardFile(dir, stackRun, taskId)), cardBefore);
+  });
+
+  void it("--board reads a v6 board without migrating or showing stack fields", () => {
+    const dir = tempDir();
+    const board = openBoard(dir);
+    board.createTask({
+      teamId: mainTeamId(board),
+      title: "legacy v6",
+      goal: "g",
+      actor: "lead",
+    });
+    board.close();
+    downgradeToV6(dir);
+
+    const result = cli(["--board", "--cwd", dir]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.ok(result.stdout.includes(`legacy v6`), result.stdout);
+    assert.doesNotMatch(result.stdout, /flow=\S|stack=\S|stack_run=\S|^\s+spec:/m);
+    assert.equal(schemaVersion(dir), 6);
+  });
+
+  void it("builds the graph for a stack card on v7 without flow or stack_run", () => {
+    const dir = tempDir();
+    const { taskId, stackRun } = seedStackSpec(dir);
+
+    const text = cli(["--board-graph", "--cwd", dir]);
+    assert.equal(text.code, 0, text.stderr);
+    assert.match(text.stdout, new RegExp(`${taskId} .*stack awaiting_spec`));
+
+    const json = cli(["--board-graph", "--json", "--cwd", dir]);
+    assert.equal(json.code, 0, json.stderr);
+    const parsed = JSON.parse(json.stdout) as BoardGraph;
+    assert.ok(!("flow" in parsed));
+    assert.ok(!("stack_run" in parsed));
+    assert.equal(parsed.teams[0].nodes.find((node) => node.id === taskId)?.status, "awaiting_spec");
+    assert.equal(taskRow(dir, taskId).stackRun, stackRun);
+  });
+});
+
+void describe("stack spec-ready", () => {
+  void it("confirms the SPEC, records human approval and moves the board to backlog", () => {
+    const dir = tempDir();
+    const { taskId, stackRun, cardDir } = seedStackSpec(dir);
+    const before = readCard(dir, stackRun, taskId);
+    assert.ok(before);
+    assert.strictEqual(before.card.phase, "discover");
+    const attemptBefore = taskRow(dir, taskId).attempt;
+
+    const result = specReadyCli(dir, taskId);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, new RegExp(`task: ${taskId} status: backlog`));
+
+    const row = taskRow(dir, taskId);
+    assert.equal(row.status, "backlog");
+    assert.equal(row.attempt, attemptBefore, "attempt must not change");
+
+    const specText = fs.readFileSync(path.join(cardDir, "SPEC.md"), "utf-8");
+    assert.match(specText, /Status: confirmed/);
+    assert.ok(specText.endsWith("Body stays.\n"));
+
+    const after = readCard(dir, stackRun, taskId);
+    assert.ok(after);
+    assert.equal(after.card.phase, "planning");
+    assert.equal(after.card.status, "running");
+    assert.equal(after.card.approval?.mode, "human");
+    assert.equal(after.card.approval?.hash, sha256(specText));
+    assert.equal(after.card.spec?.hash, after.card.approval?.hash);
+    assert.equal(after.card.usage.length, 0, "no session or spend may appear");
+
+    const event = lastEventPayload(dir, taskId);
+    assert.equal(event.eventType, "task/spec-ready");
+    assert.equal(event.specHash, after.card.approval?.hash);
+    assert.equal(event.approvalMode, "human");
+  });
+
+  void it("is idempotent when an approval already exists but the board is still awaiting_spec", () => {
+    const dir = tempDir();
+    const { taskId, stackRun, cardDir } = seedStackSpec(dir);
+    const snapshot = readCard(dir, stackRun, taskId);
+    assert.ok(snapshot);
+    const approved = approveSpec(snapshot, cardDir, "human");
+    const cardBytes = fs.readFileSync(cardFile(dir, stackRun, taskId));
+
+    const result = specReadyCli(dir, taskId);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(taskRow(dir, taskId).status, "backlog");
+
+    const after = readCard(dir, stackRun, taskId);
+    assert.ok(after);
+    assert.deepEqual(after.card.approval, approved.card.approval, "approval is not duplicated");
+    assert.deepEqual(
+      fs.readFileSync(cardFile(dir, stackRun, taskId)),
+      cardBytes,
+      "an existing approval is a pure hash check, not a rewrite",
+    );
+    assert.equal(
+      taskEventTypes(dir, taskId).filter((type) => type === "task/spec-ready").length,
+      1,
+    );
+  });
+
+  void it("is a true no-op when the board is already backlog and the checkpoint matches", () => {
+    const dir = tempDir();
+    const { taskId, stackRun } = seedStackSpec(dir);
+    assert.equal(specReadyCli(dir, taskId).code, 0);
+    const cardBytes = fs.readFileSync(cardFile(dir, stackRun, taskId));
+    const eventsBefore = countEvents(dir);
+
+    const again = specReadyCli(dir, taskId);
+    assert.equal(again.code, 0, again.stderr);
+    assert.match(again.stdout, new RegExp(`task: ${taskId} status: backlog`));
+    assert.equal(taskRow(dir, taskId).status, "backlog");
+    assert.deepEqual(fs.readFileSync(cardFile(dir, stackRun, taskId)), cardBytes);
+    assert.equal(countEvents(dir), eventsBefore, "no card, board or event write");
+  });
+
+  void it("rejects forbidden board statuses before writing the card", () => {
+    for (const status of ["blocked", "running", "review", "done", "cancelled"] as const) {
+      const dir = tempDir();
+      const { taskId, stackRun } = seedStackSpec(dir, status);
+      const cardBytes = fs.readFileSync(cardFile(dir, stackRun, taskId));
+
+      const result = specReadyCli(dir, taskId);
+      assert.equal(result.code, 1, result.stderr);
+      assert.match(result.stderr, /error: invalid_transition/);
+      assert.equal(taskRow(dir, taskId).status, status);
+      assert.deepEqual(fs.readFileSync(cardFile(dir, stackRun, taskId)), cardBytes);
+    }
+  });
+
+  void it("rejects a cancelled card before writing", () => {
+    const dir = tempDir();
+    const { taskId, stackRun, cardDir } = seedStackSpec(dir);
+    const snapshot = readCard(dir, stackRun, taskId);
+    assert.ok(snapshot);
+    writeCard(
+      dir,
+      { ...snapshot.card, status: "cancelled" },
+      { expectFileHash: snapshot.fileHash },
+    );
+    const cardBytes = fs.readFileSync(cardFile(dir, stackRun, taskId));
+
+    assert.ok(fs.existsSync(path.join(cardDir, "SPEC.md")), "SPEC still exists");
+    const result = specReadyCli(dir, taskId);
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /cancelled card cannot approve a SPEC/);
+    assert.equal(taskRow(dir, taskId).status, "awaiting_spec");
+    assert.deepEqual(fs.readFileSync(cardFile(dir, stackRun, taskId)), cardBytes);
+  });
+
+  void it("requires a valid approved planning checkpoint in the backlog no-op branch", () => {
+    const dir = tempDir();
+    const { taskId, stackRun, cardDir } = seedStackSpec(dir, "backlog");
+    const cardBytes = fs.readFileSync(cardFile(dir, stackRun, taskId));
+
+    const result = specReadyCli(dir, taskId);
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /error: invalid_transition/);
+    assert.equal(taskRow(dir, taskId).status, "backlog");
+    assert.deepEqual(fs.readFileSync(cardFile(dir, stackRun, taskId)), cardBytes);
+
+    // An approved planning card whose SPEC bytes changed is also rejected.
+    const snapshot = readCard(dir, stackRun, taskId);
+    assert.ok(snapshot);
+    const approved = approveSpec(snapshot, cardDir, "human");
+    assert.ok(approved.card.approval);
+    fs.appendFileSync(path.join(cardDir, "SPEC.md"), "\nlate edit\n");
+    const approvedBytes = fs.readFileSync(cardFile(dir, stackRun, taskId));
+
+    const mismatch = specReadyCli(dir, taskId);
+    assert.equal(mismatch.code, 1, mismatch.stderr);
+    assert.match(mismatch.stderr, /changed after approval/);
+    assert.equal(taskRow(dir, taskId).status, "backlog");
+    assert.deepEqual(fs.readFileSync(cardFile(dir, stackRun, taskId)), approvedBytes);
+    assert.ok(readCard(dir, stackRun, taskId)?.card.approval, "approval is preserved");
+  });
+
+  void it("rejects SPEC bytes changed after approval but keeps the approval", () => {
+    const dir = tempDir();
+    const { taskId, stackRun, cardDir } = seedStackSpec(dir);
+    const snapshot = readCard(dir, stackRun, taskId);
+    assert.ok(snapshot);
+    const approved = approveSpec(snapshot, cardDir, "human");
+    fs.appendFileSync(path.join(cardDir, "SPEC.md"), "\nlate edit\n");
+    const cardBytes = fs.readFileSync(cardFile(dir, stackRun, taskId));
+
+    const result = specReadyCli(dir, taskId);
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /changed after approval/);
+    assert.equal(taskRow(dir, taskId).status, "awaiting_spec");
+    assert.deepEqual(fs.readFileSync(cardFile(dir, stackRun, taskId)), cardBytes);
+    assert.deepEqual(readCard(dir, stackRun, taskId)?.card.approval, approved.card.approval);
+  });
+
+  void it("rejects a missing or empty SPEC without touching the board", () => {
+    const missingDir = tempDir();
+    const missing = seedStackSpec(missingDir, "awaiting_spec", null);
+    const missingBytes = fs.readFileSync(cardFile(missingDir, missing.stackRun, missing.taskId));
+    const missingResult = specReadyCli(missingDir, missing.taskId);
+    assert.equal(missingResult.code, 1, missingResult.stderr);
+    assert.match(missingResult.stderr, /cannot read/);
+    assert.equal(taskRow(missingDir, missing.taskId).status, "awaiting_spec");
+    assert.deepEqual(
+      fs.readFileSync(cardFile(missingDir, missing.stackRun, missing.taskId)),
+      missingBytes,
+    );
+
+    const emptyDir = tempDir();
+    const empty = seedStackSpec(emptyDir, "awaiting_spec", "   \n\n");
+    const emptyResult = specReadyCli(emptyDir, empty.taskId);
+    assert.equal(emptyResult.code, 1, emptyResult.stderr);
+    assert.match(emptyResult.stderr, /SPEC\.md is empty/);
+    assert.equal(taskRow(emptyDir, empty.taskId).status, "awaiting_spec");
+  });
+
+  void it("rejects a broken card or a card from another task without losing board state", () => {
+    const brokenDir = tempDir();
+    const broken = seedStackSpec(brokenDir);
+    const brokenFile = cardFile(brokenDir, broken.stackRun, broken.taskId);
+    fs.writeFileSync(brokenFile, "{not json", "utf-8");
+    const brokenResult = specReadyCli(brokenDir, broken.taskId);
+    assert.equal(brokenResult.code, 1, brokenResult.stderr);
+    assert.match(brokenResult.stderr, /not valid JSON/);
+    assert.equal(taskRow(brokenDir, broken.taskId).status, "awaiting_spec");
+    assert.equal(fs.readFileSync(brokenFile, "utf-8"), "{not json");
+
+    const foreignDir = tempDir();
+    const first = seedStackSpec(foreignDir);
+    const second = createAttachedStackTask(foreignDir, "awaiting_spec");
+    initCard(foreignDir, {
+      taskId: second.taskId,
+      stackRun: second.stackRun,
+      flow: "stack",
+      attempt: 1,
+    });
+    fs.copyFileSync(
+      cardFile(foreignDir, second.stackRun, second.taskId),
+      cardFile(foreignDir, first.stackRun, first.taskId),
+    );
+    const foreignResult = specReadyCli(foreignDir, first.taskId);
+    assert.equal(foreignResult.code, 1, foreignResult.stderr);
+    assert.match(foreignResult.stderr, /belongs to task/);
+    assert.equal(taskRow(foreignDir, first.taskId).status, "awaiting_spec");
+  });
+
+  void it("rejects a card whose flow does not match the board", () => {
+    const dir = tempDir();
+    const { taskId, stackRun } = seedStackSpec(dir);
+    const snapshot = readCard(dir, stackRun, taskId);
+    assert.ok(snapshot);
+    writeCard(
+      dir,
+      { ...snapshot.card, flow: "stack_strict" },
+      { expectFileHash: snapshot.fileHash },
+    );
+
+    const result = specReadyCli(dir, taskId);
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /does not match board flow/);
+    assert.equal(taskRow(dir, taskId).status, "awaiting_spec");
+  });
+
+  void it("keeps the phase-1 status-only behavior for a session card", () => {
+    const dir = tempDir();
+    const board = openBoard(dir);
+    const task = board.createTask({
+      teamId: mainTeamId(board),
+      title: "session card",
+      goal: "g",
+      actor: "lead",
+    }).boardTaskId;
+    const claim = board.claim(task, "lead");
+    assert.ok(claim);
+    board.start(task, claim.claimToken, "run/1");
+    board.submit(task, claim.claimToken, { status: "passed" }, { summary: "ok" });
+    board.rework(task, "lead", "check the spec");
+    board.awaitSpec(task, "human");
+    const attemptBefore = board.getTask(task)?.attempt;
+    board.close();
+
+    const result = specReadyCli(dir, task);
+    assert.equal(result.code, 0, result.stderr);
+    const row = taskRow(dir, task);
+    assert.equal(row.status, "backlog");
+    assert.equal(row.stackRun, undefined);
+    assert.equal(row.attempt, attemptBefore);
+    assert.ok(!fs.existsSync(path.join(dir, ".deus", "runs")), "no card is created");
+    assert.deepEqual(taskEventTypes(dir, task), [
+      "task/created",
+      "task/claimed",
+      "task/started",
+      "task/submitted",
+      "task/reworked",
+      "task/awaiting-spec",
+      "task/spec-ready",
+    ]);
   });
 });

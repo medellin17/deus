@@ -290,6 +290,42 @@ void describe("team-run CLI guards", () => {
     );
   });
 
+  void it("refuses a stack card because the live CLI has no stack runtime in 2a", () => {
+    const dir = makeRepo();
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      `${JSON.stringify({ checks: { readme: "test -f readme.md" } })}\n`,
+      "utf-8",
+    );
+    git(dir, "add", "-A");
+    git(dir, "commit", "-qm", "config");
+    assert.equal(cli(["--team-add", "--team-name", "coding", "--team-goal", "g", "--cwd", dir]).code, 0);
+
+    const board = openBoard(dir);
+    const team = board.getTeamByName("coding");
+    assert.ok(team);
+    const task = board.createTask({
+      teamId: team.teamId,
+      title: "stack on cli",
+      goal: "g",
+      actor: "lead",
+      flow: "stack",
+    });
+    board.close();
+
+    const result = cli(["--team-run", "--team-name", "coding", "--cwd", dir]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /error: invalid_input: flow=stack disabled in this build/);
+
+    const after = openBoard(dir);
+    const taskAfter = after.getTask(task.boardTaskId);
+    assert.equal(taskAfter?.status, "backlog");
+    assert.equal(taskAfter?.stackRun, undefined);
+    assert.equal(after.events({ taskId: task.boardTaskId }).length, 1, "only task/created");
+    after.close();
+    assert.equal(fs.existsSync(path.join(dir, ".deus", "runs")), false);
+  });
+
   void it("accepts --max-cost for a team run instead of rejecting it", () => {
     const dir = makeRepo();
     // No team exists, so the run must fail on the team lookup: reaching that

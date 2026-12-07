@@ -131,6 +131,118 @@ function downgradeToV5(dir: string): void {
   db.close();
 }
 
+/** Turns a real v7 database into the v6 shape: same rows, no `flow`/`stack_run`. */
+function downgradeToV6(dir: string): void {
+  const db = new Database(path.join(dir, ".deus", "board.db"));
+  db.exec(`
+    CREATE TABLE board_tasks_v6 (
+        board_task_id   TEXT PRIMARY KEY,
+        team_id         TEXT NOT NULL,
+        title           TEXT NOT NULL,
+        goal            TEXT NOT NULL,
+        done_when       TEXT NOT NULL DEFAULT '',
+        assignee        TEXT,
+        workspace       TEXT,
+        model           TEXT,
+        status          TEXT NOT NULL CHECK(status IN (
+            'backlog', 'claimed', 'running', 'review', 'done', 'blocked', 'cancelled',
+            'awaiting_spec'
+        )),
+        priority        INTEGER NOT NULL DEFAULT 0,
+        depends_on_json TEXT NOT NULL DEFAULT '[]',
+        execution_ref   TEXT,
+        result_summary  TEXT,
+        blocked_reason  TEXT,
+        artifacts_json  TEXT NOT NULL DEFAULT '[]',
+        verification_json TEXT,
+        created_by      TEXT NOT NULL,
+        claim_token     TEXT,
+        lease_until     TEXT,
+        attempt         INTEGER NOT NULL DEFAULT 1,
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL,
+        claimed_at      TEXT,
+        finished_at     TEXT,
+        last_event_id   TEXT
+    );
+    INSERT INTO board_tasks_v6 (${TASK_COLUMNS})
+      SELECT ${TASK_COLUMNS} FROM board_tasks;
+    DROP TABLE board_tasks;
+    ALTER TABLE board_tasks_v6 RENAME TO board_tasks;
+    CREATE INDEX idx_board_tasks_team_status
+        ON board_tasks(team_id, status, priority DESC, created_at);
+    CREATE INDEX idx_board_tasks_assignee
+        ON board_tasks(assignee, status);
+    CREATE UNIQUE INDEX idx_board_tasks_execution
+        ON board_tasks(execution_ref) WHERE execution_ref IS NOT NULL;
+    CREATE INDEX idx_board_tasks_lease
+        ON board_tasks(status, lease_until);
+  `);
+  db.pragma("user_version = 6");
+  db.close();
+}
+
+/** Turns a real v7 database into the v4 shape: no `model`, no `awaiting_spec`, no v7 columns. */
+function downgradeToV4(dir: string): void {
+  const db = new Database(path.join(dir, ".deus", "board.db"));
+  db.exec(`
+    CREATE TABLE board_tasks_v4 (
+        board_task_id   TEXT PRIMARY KEY,
+        team_id         TEXT NOT NULL,
+        title           TEXT NOT NULL,
+        goal            TEXT NOT NULL,
+        done_when       TEXT NOT NULL DEFAULT '',
+        assignee        TEXT,
+        workspace       TEXT,
+        status          TEXT NOT NULL CHECK(status IN (
+            'backlog', 'claimed', 'running', 'review', 'done', 'blocked', 'cancelled'
+        )),
+        priority        INTEGER NOT NULL DEFAULT 0,
+        depends_on_json TEXT NOT NULL DEFAULT '[]',
+        execution_ref   TEXT,
+        result_summary  TEXT,
+        blocked_reason  TEXT,
+        artifacts_json  TEXT NOT NULL DEFAULT '[]',
+        verification_json TEXT,
+        created_by      TEXT NOT NULL,
+        claim_token     TEXT,
+        lease_until     TEXT,
+        attempt         INTEGER NOT NULL DEFAULT 1,
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL,
+        claimed_at      TEXT,
+        finished_at     TEXT,
+        last_event_id   TEXT
+    );
+    INSERT INTO board_tasks_v4 (
+        board_task_id, team_id, title, goal, done_when, assignee, workspace,
+        status, priority, depends_on_json, execution_ref, result_summary,
+        blocked_reason, artifacts_json, verification_json, created_by, claim_token,
+        lease_until, attempt, created_at, updated_at, claimed_at, finished_at,
+        last_event_id
+    )
+    SELECT
+        board_task_id, team_id, title, goal, done_when, assignee, workspace,
+        status, priority, depends_on_json, execution_ref, result_summary,
+        blocked_reason, artifacts_json, verification_json, created_by, claim_token,
+        lease_until, attempt, created_at, updated_at, claimed_at, finished_at,
+        last_event_id
+      FROM board_tasks;
+    DROP TABLE board_tasks;
+    ALTER TABLE board_tasks_v4 RENAME TO board_tasks;
+    CREATE INDEX idx_board_tasks_team_status
+        ON board_tasks(team_id, status, priority DESC, created_at);
+    CREATE INDEX idx_board_tasks_assignee
+        ON board_tasks(assignee, status);
+    CREATE UNIQUE INDEX idx_board_tasks_execution
+        ON board_tasks(execution_ref) WHERE execution_ref IS NOT NULL;
+    CREATE INDEX idx_board_tasks_lease
+        ON board_tasks(status, lease_until);
+  `);
+  db.pragma("user_version = 4");
+  db.close();
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -180,19 +292,18 @@ void describe("board", () => {
     assert.equal(board.list().length, before);
   });
 
-  void it("migrates a v4 board with a nullable model column", () => {
+  void it("migrates a v4 board through v6 to v7 with a nullable model column", () => {
     const dir = tempDir();
     const first = newBoard(dir);
     const old = newTask(first);
     first.close();
 
-    const raw = new Database(path.join(dir, ".deus", "board.db"));
-    raw.exec(`ALTER TABLE board_tasks DROP COLUMN model`);
-    raw.pragma("user_version = 4");
-    raw.close();
+    downgradeToV4(dir);
 
     const migrated = newBoard(dir);
     assert.equal(migrated.getTask(old.boardTaskId)?.model, undefined);
+    assert.equal(migrated.getTask(old.boardTaskId)?.flow, "session");
+    assert.equal(migrated.getTask(old.boardTaskId)?.stackRun, undefined);
     const fresh = newTask(migrated, { model: "opencode-go/deepseek-v4.1-flash#low" });
     assert.equal(
       migrated.getTask(fresh.boardTaskId)?.model,
@@ -204,9 +315,14 @@ void describe("board", () => {
     const migratedModel = check
       .prepare(`SELECT model FROM board_tasks WHERE board_task_id = ?`)
       .get(old.boardTaskId) as { model: string | null };
+    const columns = (check.prepare(`PRAGMA table_info(board_tasks)`).all() as Array<{ name: string }>)
+      .map((column) => column.name);
     check.close();
     assert.equal(version, SCHEMA_VERSION);
+    assert.equal(version, 7);
     assert.equal(migratedModel.model, null);
+    assert.ok(columns.includes("flow"));
+    assert.ok(columns.includes("stack_run"));
   });
 
   void it("claims through CAS: only the first claim wins", () => {
@@ -944,7 +1060,7 @@ void describe("board", () => {
     assert.equal(readonly.getTask(task.boardTaskId)?.title, task.title);
   });
 
-  void it("migrates a v5 board to v6 preserving rows, indexes and events", () => {
+  void it("migrates a v5 board to v7 preserving rows, indexes and events", () => {
     const dir = tempDir();
     const board = newBoard(dir);
     const dependency = newTask(board, { title: "dependency" });
@@ -968,16 +1084,16 @@ void describe("board", () => {
     v5.close();
 
     const migrated = newBoard(dir);
-    assert.equal(SCHEMA_VERSION, 6);
+    assert.equal(SCHEMA_VERSION, 7);
 
     const check = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
-    assert.equal(check.pragma("user_version", { simple: true }), 6);
+    assert.equal(check.pragma("user_version", { simple: true }), 7);
 
     const columns = (check.prepare(`PRAGMA table_info(board_tasks)`).all() as Array<{ name: string }>)
       .map((column) => column.name);
     assert.ok(columns.includes("model"));
-    assert.ok(!columns.includes("flow"));
-    assert.ok(!columns.includes("stack_run"));
+    assert.ok(columns.includes("flow"));
+    assert.ok(columns.includes("stack_run"));
 
     const indexes = (check.prepare(`PRAGMA index_list(board_tasks)`).all() as Array<{ name: string }>)
       .map((index) => index.name);
@@ -985,14 +1101,17 @@ void describe("board", () => {
     assert.ok(indexes.includes("idx_board_tasks_assignee"));
     assert.ok(indexes.includes("idx_board_tasks_execution"));
     assert.ok(indexes.includes("idx_board_tasks_lease"));
+    assert.ok(indexes.includes("idx_board_tasks_stack_run"));
 
     const rows = check
-      .prepare(`SELECT board_task_id, status, model, execution_ref FROM board_tasks`)
+      .prepare(`SELECT board_task_id, status, model, execution_ref, flow, stack_run FROM board_tasks`)
       .all() as Array<{
       board_task_id: string;
       status: string;
       model: string | null;
       execution_ref: string | null;
+      flow: string;
+      stack_run: string | null;
     }>;
     assert.equal(rows.length, 3);
     const byId = new Map(rows.map((row) => [row.board_task_id, row]));
@@ -1001,6 +1120,10 @@ void describe("board", () => {
     assert.equal(byId.get(modelled.boardTaskId)?.model, "opencode-go/deepseek-v4.1-flash#low");
     assert.equal(byId.get(running.boardTaskId)?.status, "running");
     assert.equal(byId.get(running.boardTaskId)?.execution_ref, `run-test/${running.boardTaskId}`);
+    for (const row of rows) {
+      assert.equal(row.flow, "session");
+      assert.equal(row.stack_run, null);
+    }
 
     const eventsAfter = (
       check.prepare(`SELECT COUNT(*) AS count FROM board_events`).get() as { count: number }
@@ -1013,9 +1136,160 @@ void describe("board", () => {
       migrated.getTask(modelled.boardTaskId)?.model,
       "opencode-go/deepseek-v4.1-flash#low",
     );
+    assert.equal(migrated.getTask(modelled.boardTaskId)?.flow, "session");
   });
 
-  void it("reopening a v6 board keeps the version and data unchanged", () => {
+  void it("migrates a v6 board to v7 preserving rows, model, attempt, refs, events and indexes", () => {
+    const dir = tempDir();
+    const board = newBoard(dir);
+    const dependency = newTask(board, { title: "dependency" });
+    complete(board, dependency.boardTaskId);
+    const modelled = newTask(board, {
+      title: "modelled",
+      model: "opencode-go/deepseek-v4.1-flash#low",
+      dependsOn: [dependency.boardTaskId],
+    });
+    const running = newTask(board, { title: "running" });
+    const claim = board.claim(running.boardTaskId, "main");
+    assert.ok(claim);
+    board.start(running.boardTaskId, claim.claimToken, `run-test/${running.boardTaskId}`);
+    const eventsBefore = board.events().length;
+    const attemptsBefore = board.list().map((task) => [task.boardTaskId, task.attempt]);
+    board.close();
+
+    downgradeToV6(dir);
+    const v6 = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
+    assert.equal(v6.pragma("user_version", { simple: true }), 6);
+    v6.close();
+
+    const migrated = newBoard(dir);
+    assert.equal(SCHEMA_VERSION, 7);
+
+    const check = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
+    assert.equal(check.pragma("user_version", { simple: true }), 7);
+
+    const columns = (check.prepare(`PRAGMA table_info(board_tasks)`).all() as Array<{ name: string }>)
+      .map((column) => column.name);
+    assert.ok(columns.includes("flow"));
+    assert.ok(columns.includes("stack_run"));
+    assert.ok(!columns.includes("spec_hash"));
+    assert.ok(!columns.includes("phase"));
+    assert.ok(!columns.includes("stack_status"));
+
+    const indexes = (check.prepare(`PRAGMA index_list(board_tasks)`).all() as Array<{ name: string }>)
+      .map((index) => index.name);
+    for (const name of [
+      "idx_board_tasks_team_status",
+      "idx_board_tasks_assignee",
+      "idx_board_tasks_execution",
+      "idx_board_tasks_lease",
+      "idx_board_tasks_stack_run",
+    ]) {
+      assert.ok(indexes.includes(name), `missing index ${name}`);
+    }
+
+    const rows = check
+      .prepare(
+        `SELECT board_task_id, status, model, attempt, execution_ref, flow, stack_run
+           FROM board_tasks`,
+      )
+      .all() as Array<{
+      board_task_id: string;
+      status: string;
+      model: string | null;
+      attempt: number;
+      execution_ref: string | null;
+      flow: string;
+      stack_run: string | null;
+    }>;
+    assert.equal(rows.length, 3);
+    const byId = new Map(rows.map((row) => [row.board_task_id, row]));
+    assert.equal(byId.get(dependency.boardTaskId)?.status, "done");
+    assert.equal(byId.get(modelled.boardTaskId)?.status, "backlog");
+    assert.equal(byId.get(modelled.boardTaskId)?.model, "opencode-go/deepseek-v4.1-flash#low");
+    assert.equal(byId.get(running.boardTaskId)?.status, "running");
+    assert.equal(byId.get(running.boardTaskId)?.execution_ref, `run-test/${running.boardTaskId}`);
+    for (const row of rows) {
+      assert.equal(row.flow, "session");
+      assert.equal(row.stack_run, null);
+      const expectedAttempt = attemptsBefore.find(([id]) => id === row.board_task_id)?.[1];
+      assert.equal(row.attempt, expectedAttempt);
+    }
+
+    const eventsAfter = (
+      check.prepare(`SELECT COUNT(*) AS count FROM board_events`).get() as { count: number }
+    ).count;
+    assert.equal(eventsAfter, eventsBefore);
+    check.close();
+
+    const writable = new Database(path.join(dir, ".deus", "board.db"));
+    const now = new Date().toISOString();
+    const teamId = mainTeamId(migrated);
+    assert.throws(
+      () =>
+        writable
+          .prepare(
+            `INSERT INTO board_tasks
+               (board_task_id, team_id, title, goal, status, flow, created_by, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run("task-bogus-flow", teamId, "bogus", "x", "backlog", "bogus", "main", now, now),
+      /CHECK constraint failed/,
+    );
+    writable
+      .prepare(
+        `INSERT INTO board_tasks
+           (board_task_id, team_id, title, goal, status, flow, stack_run, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run("task-null-stack", teamId, "nullable", "x", "backlog", "stack_strict", null, "main", now, now);
+    writable.close();
+
+    assert.equal(migrated.getTask(modelled.boardTaskId)?.model, "opencode-go/deepseek-v4.1-flash#low");
+    assert.equal(migrated.getTask(modelled.boardTaskId)?.flow, "session");
+    assert.equal(migrated.getTask(modelled.boardTaskId)?.stackRun, undefined);
+  });
+
+  void it("does not rebuild a fresh v7 table during migration", () => {
+    const dir = tempDir();
+    const board = newBoard(dir);
+    const teamId = mainTeamId(board);
+    board.close();
+
+    // Recreate the in-migration state of a fresh database: version still 0
+    // while `SCHEMA` already created v7 columns. A rebuild here would reset the
+    // sentinel row to session/NULL.
+    const raw = new Database(path.join(dir, ".deus", "board.db"));
+    const now = new Date().toISOString();
+    raw
+      .prepare(
+        `INSERT INTO board_tasks
+           (board_task_id, team_id, title, goal, status, flow, stack_run, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run("task-sentinel", teamId, "sentinel", "x", "backlog", "stack", "run-sentinel", "main", now, now);
+    raw.pragma("user_version = 0");
+    raw.close();
+
+    const reopened = newBoard(dir);
+    const check = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
+    const row = check
+      .prepare(`SELECT flow, stack_run FROM board_tasks WHERE board_task_id = 'task-sentinel'`)
+      .get() as { flow: string; stack_run: string | null };
+    const columns = (check.prepare(`PRAGMA table_info(board_tasks)`).all() as Array<{ name: string }>)
+      .map((column) => column.name);
+    const version = check.pragma("user_version", { simple: true });
+    check.close();
+    assert.equal(version, 7);
+    assert.ok(columns.includes("flow"));
+    assert.ok(columns.includes("stack_run"));
+    assert.equal(row.flow, "stack");
+    assert.equal(row.stack_run, "run-sentinel");
+    assert.equal(reopened.getTask("task-sentinel")?.flow, "stack");
+    assert.equal(reopened.getTask("task-sentinel")?.stackRun, "run-sentinel");
+  });
+
+  void it("reopening a v7 board keeps the version and data unchanged", () => {
     const dir = tempDir();
     const first = newBoard(dir);
     const task = newTask(first, { model: "opencode-go/deepseek-v4.1-flash#low" });
@@ -1031,9 +1305,10 @@ void describe("board", () => {
       snapshot,
     );
     assert.equal(third.getTask(task.boardTaskId)?.model, "opencode-go/deepseek-v4.1-flash#low");
+    assert.equal(third.getTask(task.boardTaskId)?.flow, "session");
 
     const check = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
-    assert.equal(check.pragma("user_version", { simple: true }), 6);
+    assert.equal(check.pragma("user_version", { simple: true }), 7);
     check.close();
   });
 
@@ -1088,5 +1363,550 @@ void describe("board", () => {
     ).count;
     assert.equal(eventsAfter, eventsBefore);
     after.close();
+  });
+
+  void it("opens a v6 board readonly without migrating and reads flow as session", () => {
+    const dir = tempDir();
+    const board = newBoard(dir);
+    const task = newTask(board, { model: "opencode-go/deepseek-v4.1-flash#low" });
+    board.close();
+
+    downgradeToV6(dir);
+    const before = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
+    const eventsBefore = (
+      before.prepare(`SELECT COUNT(*) AS count FROM board_events`).get() as { count: number }
+    ).count;
+    before.close();
+
+    const readonly = openBoard(dir, { readonly: true });
+    const read = readonly.getTask(task.boardTaskId);
+    assert.equal(read?.title, task.title);
+    assert.equal(read?.flow, "session");
+    assert.equal(read?.stackRun, undefined);
+    readonly.close();
+
+    const after = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
+    assert.equal(after.pragma("user_version", { simple: true }), 6);
+    const columns = (after.prepare(`PRAGMA table_info(board_tasks)`).all() as Array<{ name: string }>)
+      .map((column) => column.name);
+    assert.ok(!columns.includes("flow"));
+    assert.ok(!columns.includes("stack_run"));
+    const eventsAfter = (
+      after.prepare(`SELECT COUNT(*) AS count FROM board_events`).get() as { count: number }
+    ).count;
+    assert.equal(eventsAfter, eventsBefore);
+    after.close();
+  });
+
+  void it("rejects a newer schema version without migrating", () => {
+    const dir = tempDir();
+    const board = newBoard(dir);
+    const task = newTask(board);
+    board.close();
+
+    const raw = new Database(path.join(dir, ".deus", "board.db"));
+    raw.pragma("user_version = 8");
+    raw.close();
+
+    assert.throws(() => openBoard(dir), /newer than this build/);
+
+    const after = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
+    assert.equal(after.pragma("user_version", { simple: true }), 8);
+    const row = after
+      .prepare(`SELECT title FROM board_tasks WHERE board_task_id = ?`)
+      .get(task.boardTaskId) as { title: string };
+    assert.equal(row.title, task.title);
+    after.close();
+  });
+
+  void it("defaults flow to session, accepts stack flows and rejects an invalid one", () => {
+    const board = newBoard();
+    const plain = newTask(board);
+    const stack = newTask(board, { flow: "stack" });
+    const strict = newTask(board, { flow: "stack_strict" });
+
+    assert.equal(plain.flow, "session");
+    assert.equal(plain.stackRun, undefined);
+    assert.equal(stack.flow, "stack");
+    assert.equal(strict.flow, "stack_strict");
+    assert.equal(board.getTask(stack.boardTaskId)?.flow, "stack");
+    assert.equal(board.getTask(strict.boardTaskId)?.flow, "stack_strict");
+
+    assert.throws(
+      () => newTask(board, { flow: "bogus" as never }),
+      isBoardError("invalid_input"),
+    );
+  });
+
+  void it("attaches a stack run only to a running stack-flow task and stays idempotent", () => {
+    const board = newBoard();
+    const backlog = newTask(board, { flow: "stack" });
+    assert.throws(
+      () => board.attachStackRun(backlog.boardTaskId, "run-backlog1"),
+      isBoardError("invalid_transition"),
+    );
+
+    const session = newTask(board);
+    const sessionClaim = board.claim(session.boardTaskId, "main");
+    assert.ok(sessionClaim);
+    board.start(session.boardTaskId, sessionClaim.claimToken, `run-exec/${session.boardTaskId}`);
+    assert.throws(
+      () => board.attachStackRun(session.boardTaskId, "run-session1"),
+      isBoardError("invalid_transition"),
+    );
+
+    const task = newTask(board, { flow: "stack" });
+    const claim = board.claim(task.boardTaskId, "main");
+    assert.ok(claim);
+    board.start(task.boardTaskId, claim.claimToken, `run-exec/${task.boardTaskId}`);
+
+    assert.throws(
+      () => board.attachStackRun(task.boardTaskId, "not-a-run"),
+      isBoardError("invalid_input"),
+    );
+
+    board.attachStackRun(task.boardTaskId, "run-alpha1", claim.claimToken);
+    const attached = board.getTask(task.boardTaskId);
+    assert.equal(attached?.status, "running");
+    assert.equal(attached?.stackRun, "run-alpha1");
+
+    const countAttached = () =>
+      board
+        .events({ taskId: task.boardTaskId, limit: 1000 })
+        .filter((event) => event.type === "task/stack-attached").length;
+    assert.equal(countAttached(), 1);
+
+    board.attachStackRun(task.boardTaskId, "run-alpha1", claim.claimToken);
+    assert.equal(board.getTask(task.boardTaskId)?.stackRun, "run-alpha1");
+    assert.equal(countAttached(), 1, "same stack run must not add a second event");
+
+    assert.throws(
+      () => board.attachStackRun(task.boardTaskId, "run-beta2", claim.claimToken),
+      isBoardError("invalid_transition"),
+    );
+    assert.equal(board.getTask(task.boardTaskId)?.stackRun, "run-alpha1");
+  });
+
+  void it("detaches a stack run on backlog/blocked only and keeps the flow", () => {
+    const board = newBoard();
+    const task = newTask(board, { flow: "stack" });
+    const claim = board.claim(task.boardTaskId, "main");
+    assert.ok(claim);
+    board.start(task.boardTaskId, claim.claimToken, `run-exec/${task.boardTaskId}`);
+    board.attachStackRun(task.boardTaskId, "run-detach1", claim.claimToken);
+
+    assert.throws(
+      () => board.detachStackRun(task.boardTaskId, "main", "too early"),
+      isBoardError("invalid_transition"),
+    );
+
+    board.block(task.boardTaskId, "main", "stuck");
+    board.detachStackRun(task.boardTaskId, "main", "old run is evidence");
+
+    const detached = board.getTask(task.boardTaskId);
+    assert.equal(detached?.status, "blocked");
+    assert.equal(detached?.flow, "stack");
+    assert.equal(detached?.stackRun, undefined);
+    const events = board.events({ taskId: task.boardTaskId });
+    assert.equal(events[events.length - 1].type, "task/stack-detached");
+  });
+
+  void it("changes flow only on a pristine backlog task", () => {
+    const board = newBoard();
+    const task = newTask(board);
+    const countChanged = () =>
+      board
+        .events({ taskId: task.boardTaskId, limit: 1000 })
+        .filter((event) => event.type === "task/flow-changed").length;
+
+    board.setFlow(task.boardTaskId, "stack");
+    assert.equal(board.getTask(task.boardTaskId)?.flow, "stack");
+    assert.equal(countChanged(), 1);
+    const changed = board.events({ taskId: task.boardTaskId, limit: 1000 }).find(
+      (event) => event.type === "task/flow-changed",
+    );
+    assert.deepEqual(changed?.payload, { previousFlow: "session", flow: "stack" });
+
+    board.setFlow(task.boardTaskId, "stack");
+    assert.equal(countChanged(), 1, "same flow is a no-op without a second event");
+
+    assert.throws(
+      () => board.setFlow(task.boardTaskId, "bogus" as never),
+      isBoardError("invalid_input"),
+    );
+
+    const running = newTask(board, { flow: "stack" });
+    const claim = board.claim(running.boardTaskId, "main");
+    assert.ok(claim);
+    board.start(running.boardTaskId, claim.claimToken, `run-exec/${running.boardTaskId}`);
+    assert.throws(
+      () => board.setFlow(running.boardTaskId, "session"),
+      isBoardError("invalid_transition"),
+    );
+
+    // Blocked with an attached run is rejected; after retry+detach the task is
+    // back in backlog with stack_run=NULL, so changing flow is allowed again.
+    board.attachStackRun(running.boardTaskId, "run-flow1", claim.claimToken);
+    board.block(running.boardTaskId, "main", "stuck");
+    assert.throws(
+      () => board.setFlow(running.boardTaskId, "session"),
+      isBoardError("invalid_transition"),
+    );
+    board.retry(running.boardTaskId, "main");
+    assert.throws(
+      () => board.setFlow(running.boardTaskId, "session"),
+      isBoardError("invalid_transition"),
+      "a backlog task with stack_run is still not pristine",
+    );
+    board.detachStackRun(running.boardTaskId, "main", "detach before flow change");
+    board.setFlow(running.boardTaskId, "session");
+    assert.equal(board.getTask(running.boardTaskId)?.flow, "session");
+  });
+
+  void it("parks a running stack-flow task in awaiting_spec only for its owner and run", () => {
+    const dir = tempDir();
+    const board = newBoard(dir);
+    const task = newTask(board, { flow: "stack" });
+    const claim = board.claim(task.boardTaskId, "main");
+    assert.ok(claim);
+    board.start(task.boardTaskId, claim.claimToken, `run-exec/${task.boardTaskId}`);
+    board.attachStackRun(task.boardTaskId, "run-await1", claim.claimToken);
+
+    assert.throws(
+      () => board.awaitSpec(task.boardTaskId, "worker", { stackRun: "run-await1" }),
+      isBoardError("not_owner"),
+    );
+    assert.throws(
+      () => board.awaitSpec(task.boardTaskId, "main", { stackRun: "run-other1" }),
+      isBoardError("invalid_transition"),
+    );
+    assert.equal(board.getTask(task.boardTaskId)?.status, "running");
+
+    board.awaitSpec(task.boardTaskId, "main", {
+      reason: "questions",
+      claimToken: claim.claimToken,
+      stackRun: "run-await1",
+    });
+
+    const parked = board.getTask(task.boardTaskId);
+    assert.equal(parked?.status, "awaiting_spec");
+    assert.equal(parked?.attempt, task.attempt);
+    assert.equal(parked?.leaseUntil, undefined);
+    assert.equal(parked?.executionRef, undefined);
+    const check = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
+    const raw = check
+      .prepare(`SELECT claim_token FROM board_tasks WHERE board_task_id = ?`)
+      .get(task.boardTaskId) as { claim_token: string | null };
+    check.close();
+    assert.equal(raw.claim_token, null);
+    const events = board.events({ taskId: task.boardTaskId, limit: 1000 });
+    const waiting = events.filter((event) => event.type === "task/awaiting-spec");
+    assert.equal(waiting.length, 1);
+    assert.equal((waiting[0].payload as { previousStatus?: string }).previousStatus, "running");
+  });
+
+  void it("rejects await-spec while claimed and for a running session-flow task", () => {
+    const board = newBoard();
+    const claimed = newTask(board, { flow: "stack" });
+    assert.ok(board.claim(claimed.boardTaskId, "main"));
+    assert.throws(
+      () => board.awaitSpec(claimed.boardTaskId, "main", { stackRun: "run-claimed1" }),
+      isBoardError("invalid_transition"),
+    );
+
+    const session = newTask(board);
+    const sessionClaim = board.claim(session.boardTaskId, "main");
+    assert.ok(sessionClaim);
+    board.start(session.boardTaskId, sessionClaim.claimToken, `run-exec/${session.boardTaskId}`);
+    assert.throws(
+      () => board.awaitSpec(session.boardTaskId, "main"),
+      isBoardError("invalid_transition"),
+    );
+  });
+
+  void it("marks spec ready only with the matching stack run and audits hash/mode", () => {
+    const board = newBoard();
+    const task = newTask(board, { flow: "stack_strict" });
+    const claim = board.claim(task.boardTaskId, "main");
+    assert.ok(claim);
+    board.start(task.boardTaskId, claim.claimToken, `run-exec/${task.boardTaskId}`);
+    board.attachStackRun(task.boardTaskId, "run-spec1", claim.claimToken);
+    board.awaitSpec(task.boardTaskId, "main", {
+      claimToken: claim.claimToken,
+      stackRun: "run-spec1",
+    });
+
+    assert.throws(
+      () => board.markSpecReady(task.boardTaskId, "human", { stackRun: "run-other1" }),
+      isBoardError("invalid_transition"),
+    );
+    assert.equal(board.getTask(task.boardTaskId)?.status, "awaiting_spec");
+
+    board.markSpecReady(task.boardTaskId, "human", {
+      stackRun: "run-spec1",
+      specHash: "abc123",
+      approvalMode: "human",
+    });
+
+    const ready = board.getTask(task.boardTaskId);
+    assert.equal(ready?.status, "backlog");
+    assert.equal(ready?.attempt, task.attempt);
+    assert.equal(ready?.stackRun, "run-spec1");
+    const events = board.events({ taskId: task.boardTaskId, limit: 1000 });
+    const specReady = events.filter((event) => event.type === "task/spec-ready");
+    assert.equal(specReady.length, 1);
+    assert.deepEqual(specReady[0].payload, {
+      previousStatus: "awaiting_spec",
+      specHash: "abc123",
+      approvalMode: "human",
+    });
+  });
+
+  void it("resets a stack run from blocked/backlog without bumping the attempt", () => {
+    const dir = tempDir();
+    const board = newBoard(dir);
+    const task = newTask(board, { flow: "stack" });
+    const claim = board.claim(task.boardTaskId, "main");
+    assert.ok(claim);
+    board.start(task.boardTaskId, claim.claimToken, `run-exec/${task.boardTaskId}`);
+    board.attachStackRun(task.boardTaskId, "run-reset1", claim.claimToken);
+    board.block(task.boardTaskId, "main", "stuck");
+
+    const db = new Database(path.join(dir, ".deus", "board.db"));
+    db.prepare(
+      `UPDATE board_tasks
+          SET verification_json = '{"status":"failed"}', result_summary = 'leftover',
+              execution_ref = 'run/stale-reset', blocked_reason = 'stuck'
+        WHERE board_task_id = ?`,
+    ).run(task.boardTaskId);
+    db.close();
+
+    const before = board.getTask(task.boardTaskId);
+    assert.equal(before?.attempt, task.attempt);
+
+    board.resetStack(task.boardTaskId, "human", "restart the run");
+
+    const reset = board.getTask(task.boardTaskId);
+    assert.equal(reset?.status, "backlog");
+    assert.equal(reset?.stackRun, undefined);
+    assert.equal(reset?.flow, "stack");
+    assert.equal(reset?.attempt, task.attempt);
+    assert.equal(reset?.blockedReason, undefined);
+    assert.equal(reset?.verification, undefined);
+    assert.equal(reset?.resultSummary, undefined);
+    assert.equal(reset?.executionRef, undefined);
+    const events = board.events({ taskId: task.boardTaskId, limit: 1000 });
+    assert.equal(events[events.length - 1].type, "task/stack-reset");
+
+    // From backlog with a preserved run: only the pointer is cleared.
+    const second = newTask(board, { flow: "stack_strict" });
+    const secondClaim = board.claim(second.boardTaskId, "main");
+    assert.ok(secondClaim);
+    board.start(second.boardTaskId, secondClaim.claimToken, `run-exec/${second.boardTaskId}`);
+    board.attachStackRun(second.boardTaskId, "run-reset2", secondClaim.claimToken);
+    board.block(second.boardTaskId, "main", "stuck again");
+    board.retry(second.boardTaskId, "main");
+    assert.equal(board.getTask(second.boardTaskId)?.stackRun, "run-reset2");
+
+    board.resetStack(second.boardTaskId, "human", "drop the pointer");
+    assert.equal(board.getTask(second.boardTaskId)?.status, "backlog");
+    assert.equal(board.getTask(second.boardTaskId)?.stackRun, undefined);
+  });
+
+  void it("rejects reset-stack outside backlog/blocked and without a stack run", () => {
+    const board = newBoard();
+    const session = newTask(board);
+    assert.throws(
+      () => board.resetStack(session.boardTaskId, "human", "no run"),
+      isBoardError("invalid_transition"),
+    );
+
+    const task = newTask(board, { flow: "stack" });
+    const claim = board.claim(task.boardTaskId, "main");
+    assert.ok(claim);
+    board.start(task.boardTaskId, claim.claimToken, `run-exec/${task.boardTaskId}`);
+    board.attachStackRun(task.boardTaskId, "run-live1", claim.claimToken);
+    assert.throws(
+      () => board.resetStack(task.boardTaskId, "human", "still running"),
+      isBoardError("invalid_transition"),
+    );
+
+    board.awaitSpec(task.boardTaskId, "main", {
+      claimToken: claim.claimToken,
+      stackRun: "run-live1",
+    });
+    assert.throws(
+      () => board.resetStack(task.boardTaskId, "human", "waiting for spec"),
+      isBoardError("invalid_transition"),
+    );
+  });
+
+  void it("recovers a running stack run in place without bumping the attempt", () => {
+    const dir = tempDir();
+    const board = newBoard(dir);
+    const task = newTask(board, { flow: "stack" });
+    const claim = board.claim(task.boardTaskId, "main");
+    assert.ok(claim);
+    board.start(task.boardTaskId, claim.claimToken, `run-exec/${task.boardTaskId}`);
+    board.attachStackRun(task.boardTaskId, "run-recover1", claim.claimToken);
+
+    const db = new Database(path.join(dir, ".deus", "board.db"));
+    db.prepare(
+      `UPDATE board_tasks
+          SET claim_token = 'stale:token', lease_until = ?,
+              execution_ref = 'run/stale-recover',
+              result_summary = 'leftover', blocked_reason = 'stale',
+              artifacts_json = '["old.log"]'
+        WHERE board_task_id = ?`,
+    ).run(new Date(Date.now() + 60_000).toISOString(), task.boardTaskId);
+    db.close();
+
+    board.recoverStack(task.boardTaskId, "main", "missing card");
+
+    const recovered = board.getTask(task.boardTaskId);
+    assert.equal(recovered?.status, "backlog");
+    assert.equal(recovered?.stackRun, "run-recover1");
+    assert.equal(recovered?.attempt, task.attempt);
+    assert.deepEqual(recovered?.artifacts, []);
+    assert.equal(recovered?.leaseUntil, undefined);
+    assert.equal(recovered?.executionRef, undefined);
+    assert.equal(recovered?.blockedReason, undefined);
+    assert.equal(recovered?.resultSummary, undefined);
+    const check = new Database(path.join(dir, ".deus", "board.db"), { readonly: true });
+    const raw = check
+      .prepare(`SELECT claim_token FROM board_tasks WHERE board_task_id = ?`)
+      .get(task.boardTaskId) as { claim_token: string | null };
+    check.close();
+    assert.equal(raw.claim_token, null);
+    const events = board.events({ taskId: task.boardTaskId, limit: 1000 });
+    const recoveredEvents = events.filter((event) => event.type === "task/stack-recovered");
+    assert.equal(recoveredEvents.length, 1);
+    assert.equal(
+      (recoveredEvents[0].payload as { stackRun?: string }).stackRun,
+      "run-recover1",
+    );
+
+    board.recoverStack(task.boardTaskId, "main", "again");
+    assert.equal(
+      board
+        .events({ taskId: task.boardTaskId, limit: 1000 })
+        .filter((event) => event.type === "task/stack-recovered").length,
+      1,
+      "recovering a backlog task with the same run is a silent no-op",
+    );
+  });
+
+  void it("recovers a blocked stack run keeping the same run and attempt", () => {
+    const board = newBoard();
+    const task = newTask(board, { flow: "stack_strict" });
+    const claim = board.claim(task.boardTaskId, "main");
+    assert.ok(claim);
+    board.start(task.boardTaskId, claim.claimToken, `run-exec/${task.boardTaskId}`);
+    board.attachStackRun(task.boardTaskId, "run-blocked1", claim.claimToken);
+    board.block(task.boardTaskId, "main", "missing card");
+    const blocked = board.getTask(task.boardTaskId);
+    assert.equal(blocked?.status, "blocked");
+
+    board.recoverStack(task.boardTaskId, "main", "missing card");
+
+    const recovered = board.getTask(task.boardTaskId);
+    assert.equal(recovered?.status, "backlog");
+    assert.equal(recovered?.flow, "stack_strict");
+    assert.equal(recovered?.stackRun, "run-blocked1");
+    assert.equal(recovered?.attempt, blocked?.attempt);
+    assert.equal(recovered?.blockedReason, undefined);
+    const events = board.events({ taskId: task.boardTaskId, limit: 1000 });
+    assert.equal(events[events.length - 1].type, "task/stack-recovered");
+  });
+
+  void it("rejects recover-stack outside running/blocked and for session flow", () => {
+    const board = newBoard();
+    const session = newTask(board);
+    assert.throws(
+      () => board.recoverStack(session.boardTaskId, "main", "wrong flow"),
+      isBoardError("invalid_transition"),
+    );
+
+    const awaiting = newTask(board, { flow: "stack" });
+    const awaitingClaim = board.claim(awaiting.boardTaskId, "main");
+    assert.ok(awaitingClaim);
+    board.start(awaiting.boardTaskId, awaitingClaim.claimToken, `run-exec/${awaiting.boardTaskId}`);
+    board.attachStackRun(awaiting.boardTaskId, "run-awaiting2", awaitingClaim.claimToken);
+    board.awaitSpec(awaiting.boardTaskId, "main", {
+      claimToken: awaitingClaim.claimToken,
+      stackRun: "run-awaiting2",
+    });
+    assert.throws(
+      () => board.recoverStack(awaiting.boardTaskId, "main", "not this phase"),
+      isBoardError("invalid_transition"),
+    );
+
+    const review = newTask(board, { flow: "stack" });
+    const reviewClaim = board.claim(review.boardTaskId, "main");
+    assert.ok(reviewClaim);
+    board.start(review.boardTaskId, reviewClaim.claimToken, `run-exec/${review.boardTaskId}`);
+    board.attachStackRun(review.boardTaskId, "run-review1", reviewClaim.claimToken);
+    board.submit(review.boardTaskId, reviewClaim.claimToken, { status: "passed" }, { summary: "ok" });
+    assert.throws(
+      () => board.recoverStack(review.boardTaskId, "main", "in review"),
+      isBoardError("invalid_transition"),
+    );
+
+    const cancelled = newTask(board, { flow: "stack" });
+    const cancelledClaim = board.claim(cancelled.boardTaskId, "main");
+    assert.ok(cancelledClaim);
+    board.start(cancelled.boardTaskId, cancelledClaim.claimToken, `run-exec/${cancelled.boardTaskId}`);
+    board.attachStackRun(cancelled.boardTaskId, "run-cancel1", cancelledClaim.claimToken);
+    board.cancel(cancelled.boardTaskId, "main");
+    assert.throws(
+      () => board.recoverStack(cancelled.boardTaskId, "main", "cancelled"),
+      isBoardError("invalid_transition"),
+    );
+
+    const done = newTask(board, { flow: "stack" });
+    const doneClaim = board.claim(done.boardTaskId, "main");
+    assert.ok(doneClaim);
+    board.start(done.boardTaskId, doneClaim.claimToken, `run-exec/${done.boardTaskId}`);
+    board.attachStackRun(done.boardTaskId, "run-done1", doneClaim.claimToken);
+    board.submit(done.boardTaskId, doneClaim.claimToken, { status: "passed" }, { summary: "ok" });
+    board.accept(done.boardTaskId, "main");
+    assert.throws(
+      () => board.recoverStack(done.boardTaskId, "main", "done"),
+      isBoardError("invalid_transition"),
+    );
+  });
+
+  void it("keeps flow and stack_run through retry, cancel and done", () => {
+    const board = newBoard();
+
+    const retried = newTask(board, { flow: "stack" });
+    const retriedClaim = board.claim(retried.boardTaskId, "main");
+    assert.ok(retriedClaim);
+    board.start(retried.boardTaskId, retriedClaim.claimToken, `run-exec/${retried.boardTaskId}`);
+    board.attachStackRun(retried.boardTaskId, "run-retry1", retriedClaim.claimToken);
+    board.block(retried.boardTaskId, "main", "stuck");
+    board.retry(retried.boardTaskId, "main");
+    assert.equal(board.getTask(retried.boardTaskId)?.flow, "stack");
+    assert.equal(board.getTask(retried.boardTaskId)?.stackRun, "run-retry1");
+
+    const cancelled = newTask(board, { flow: "stack_strict" });
+    const cancelledClaim = board.claim(cancelled.boardTaskId, "main");
+    assert.ok(cancelledClaim);
+    board.start(cancelled.boardTaskId, cancelledClaim.claimToken, `run-exec/${cancelled.boardTaskId}`);
+    board.attachStackRun(cancelled.boardTaskId, "run-cancel2", cancelledClaim.claimToken);
+    board.cancel(cancelled.boardTaskId, "main");
+    assert.equal(board.getTask(cancelled.boardTaskId)?.flow, "stack_strict");
+    assert.equal(board.getTask(cancelled.boardTaskId)?.stackRun, "run-cancel2");
+
+    const done = newTask(board, { flow: "stack" });
+    const doneClaim = board.claim(done.boardTaskId, "main");
+    assert.ok(doneClaim);
+    board.start(done.boardTaskId, doneClaim.claimToken, `run-exec/${done.boardTaskId}`);
+    board.attachStackRun(done.boardTaskId, "run-done2", doneClaim.claimToken);
+    board.submit(done.boardTaskId, doneClaim.claimToken, { status: "passed" }, { summary: "ok" });
+    board.accept(done.boardTaskId, "main");
+    assert.equal(board.getTask(done.boardTaskId)?.status, "done");
+    assert.equal(board.getTask(done.boardTaskId)?.flow, "stack");
+    assert.equal(board.getTask(done.boardTaskId)?.stackRun, "run-done2");
   });
 });

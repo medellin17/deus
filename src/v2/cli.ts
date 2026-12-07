@@ -7,7 +7,22 @@ import path from "node:path";
 
 import { listAgentRefs, loadAgents } from "./agents.ts";
 import { applyRun } from "./apply.ts";
-import { BoardError, openBoard, type Board } from "./board.ts";
+import {
+  BoardError,
+  openBoard,
+  type Board,
+  type BoardTask,
+  type TaskFlow,
+} from "./board.ts";
+import {
+  approveSpec,
+  CardCheckpointError,
+  CardConflictError,
+  cardDirFor,
+  readCard,
+  writeCard,
+  type CardSnapshot,
+} from "./card-checkpoint.ts";
 import {
   buildTeamGraph,
   projectGraph,
@@ -104,6 +119,7 @@ export interface CliOptions {
   wakeMaxWallMs?: number;
   wakeCoalesceMs?: number;
   boardTask?: string;
+  boardFlow?: string;
   boardId?: string;
   boardTitle?: string;
   boardGoal?: string;
@@ -151,6 +167,7 @@ Usage:
   node --import tsx src/v2/cli.ts [options] "task"
   node --import tsx src/v2/cli.ts --smoke
   node --import tsx src/v2/cli.ts --board --cwd <project>
+  node --import tsx src/v2/cli.ts --board-task set-flow --board-id bt-… --board-flow session --cwd <project>
   node --import tsx src/v2/cli.ts --wake --cwd <project>
   node --import tsx src/v2/cli.ts --wake-status --cwd <project>
   node --import tsx src/v2/cli.ts --plan-only "task"
@@ -189,7 +206,8 @@ Options:
   --swarm-max-iterations <n> Nodes before the swarm stops (default: 8)
   --swarm-execution-timeout <s> Whole-swarm deadline (default: 900)
   --swarm-node-timeout <s> Per-agent deadline (default: 120)
-  --board-task <act>   Board mutation: add|claim|start|submit|accept|rework|retry|block|cancel|await-spec|spec-ready
+  --board-task <act>   Board mutation: add|set-flow|claim|start|submit|accept|rework|retry|block|cancel|await-spec|spec-ready|reset-stack
+  --board-flow <flow>  Task flow for add|set-flow: session (stack/stack_strict: phase 2c)
   --board-id <id>      Task id for --board-task
   --board-actor <name> Who performs the mutation (default: main)
   --board-assignee <name> Optional assignee for "add" (default: unassigned)
@@ -370,6 +388,9 @@ function parseArgs(argv: string[]): CliOptions {
         break;
       case "--board-task":
         options.boardTask = next();
+        break;
+      case "--board-flow":
+        options.boardFlow = next();
         break;
       case "--board-id":
         options.boardId = next();
@@ -622,6 +643,19 @@ function parseArgs(argv: string[]): CliOptions {
     ];
     for (const [present, flag] of together) {
       if (present) throw new CliInputError(`--board-task cannot be combined with ${flag}`);
+    }
+  }
+  if (options.boardFlow !== undefined) {
+    if (options.boardTask !== "add" && options.boardTask !== "set-flow") {
+      throw new CliInputError("--board-flow is only valid with --board-task add or set-flow");
+    }
+    if (!["session", "stack", "stack_strict"].includes(options.boardFlow)) {
+      throw new CliInputError("--board-flow must be session, stack or stack_strict");
+    }
+    // Live stack runs stay off until the phase 2c cost gate; internal callers
+    // can still create stack tasks through the Board API.
+    if (options.boardFlow !== "session") {
+      throw new CliInputError(`--board-flow ${options.boardFlow} is not enabled until phase 2c`);
     }
   }
   if (options.teamRun) {
@@ -1251,18 +1285,63 @@ function showBoard(projectDir: string): number {
         }
       };
 
+      // A stack card's phase lives in `card.json`; read it read-only so the
+      // board stays a pure view. A missing or broken card is a warning, not a
+      // crash, and never hides the board task itself.
+      const stackSuffix = (task: BoardTask): { suffix: string; specPath?: string } => {
+        const flow = task.flow;
+        if (flow !== "stack" && flow !== "stack_strict") return { suffix: "" };
+        if (task.stackRun === undefined) return { suffix: ` flow=${flow}` };
+        const base = ` flow=${flow}`;
+        const runPart = ` stack_run=${task.stackRun}`;
+        let phase: string;
+        try {
+          const snapshot = readCard(projectDir, task.stackRun, task.boardTaskId);
+          if (snapshot === undefined) {
+            log(
+              `warning: stack: missing card.json for ${task.boardTaskId} (${task.stackRun})`,
+            );
+            return { suffix: `${base} stack: missing${runPart}` };
+          }
+          phase = snapshot.card.phase;
+        } catch (error) {
+          if (error instanceof CardCheckpointError) {
+            log(
+              `warning: stack: invalid card.json for ${task.boardTaskId} (${task.stackRun})`,
+            );
+            return { suffix: `${base} stack: invalid${runPart}` };
+          }
+          throw error;
+        }
+        return {
+          suffix: `${base} stack=${phase}${runPart}`,
+          specPath: path.posix.join(
+            ".deus",
+            "runs",
+            task.stackRun,
+            task.boardTaskId,
+            "SPEC.md",
+          ),
+        };
+      };
+
       // `awaiting_spec` is a human pause, not a run stage: it gets its own
       // block above the ordinary tasks, with the command that unparks it.
-      // The board never prints a SPEC path or a `spec:` marker.
+      // A session card keeps the phase-1 block; a stack card adds its flow,
+      // phase, run and SPEC path, but still prints exactly one `approve:`.
       const awaiting = tasks.filter((task) => task.status === "awaiting_spec");
       const rest = tasks.filter((task) => task.status !== "awaiting_spec");
       if (awaiting.length > 0) {
         console.log("  awaiting spec:");
         for (const task of awaiting) {
           const assignee = task.assignee ? ` @${task.assignee}` : "";
+          const stack = stackSuffix(task);
           console.log(
-            `  ${task.boardTaskId} ${task.title} (attempt ${task.attempt})${assignee}`,
+            `  ${task.boardTaskId} ${task.title} (attempt ${task.attempt})${assignee}${stack.suffix}`,
           );
+          if (stack.specPath !== undefined) {
+            console.log(`    spec: ${stack.specPath}`);
+          }
           console.log(
             `  approve: deus --board-task spec-ready --board-id ${task.boardTaskId}`,
           );
@@ -1274,8 +1353,9 @@ function showBoard(projectDir: string): number {
       for (const task of rest) {
         const assignee = task.assignee ? ` @${task.assignee}` : "";
         const model = task.model ? ` model=${task.model}` : "";
+        const stack = stackSuffix(task);
         console.log(
-          `  [${task.status}] ${task.boardTaskId} ${task.title}${assignee}${model} (attempt ${task.attempt})`,
+          `  [${task.status}] ${task.boardTaskId} ${task.title}${assignee}${model} (attempt ${task.attempt})${stack.suffix}`,
         );
         printNotes(task.boardTaskId);
       }
@@ -1559,7 +1639,131 @@ function reportBoardError(error: unknown): number {
     console.error(`error: ${error.code}: ${error.message}`);
     return 1;
   }
+  if (error instanceof CardCheckpointError) {
+    console.error(`error: ${error.code}: ${error.message}`);
+    return 1;
+  }
   throw error;
+}
+
+/** A failed card write never undoes an already committed board cancellation. */
+function warnCard(message: string): void {
+  log(`warning: card: ${message}; board cancellation succeeded`);
+}
+
+function cancelCardWithCas(
+  projectDir: string,
+  stackRun: string,
+  taskId: string,
+  snapshot: CardSnapshot,
+): void {
+  const write = (current: CardSnapshot): void => {
+    writeCard(
+      projectDir,
+      { ...current.card, status: "cancelled" },
+      { expectFileHash: current.fileHash },
+    );
+  };
+
+  if (snapshot.card.status === "cancelled") return;
+
+  try {
+    write(snapshot);
+    return;
+  } catch (error) {
+    if (!(error instanceof CardConflictError)) {
+      warnCard(error instanceof Error ? error.message : String(error));
+      return;
+    }
+  }
+
+  // One re-read resolves the race; a second conflict is audited, not retried
+  // forever.
+  try {
+    const current = readCard(projectDir, stackRun, taskId);
+    if (!current) {
+      warnCard(`card.json disappeared after a conflict`);
+      return;
+    }
+    if (current.card.status !== "cancelled") write(current);
+  } catch (error) {
+    warnCard(error instanceof Error ? error.message : String(error));
+  }
+}
+
+function probeTask(projectDir: string, id: string): BoardTask {
+  const probe = openBoard(projectDir, { readonly: true });
+  try {
+    const task = probe.getTask(id);
+    if (!task) throw new BoardError("not_found", `task not found: ${id}`);
+    return task;
+  } finally {
+    probe.close();
+  }
+}
+
+interface PreparedSpecReady {
+  specHash: string;
+  approvalMode: string;
+}
+
+/**
+ * Stack-only part of `spec-ready`: confirm/hash/approve the checkpoint before
+ * any board write. Returns `undefined` for the exact `backlog` no-op (card is
+ * already an approved planning checkpoint whose SPEC bytes still match), so the
+ * caller can skip the board write entirely.
+ */
+function prepareStackSpecReady(
+  projectDir: string,
+  task: BoardTask,
+): PreparedSpecReady | undefined {
+  const stackRun = task.stackRun;
+  if (stackRun === undefined) {
+    throw new BoardError("invalid_input", `task ${task.boardTaskId} has no stack run`);
+  }
+  // Status guard runs before any card write; `backlog` is no-op-only.
+  if (task.status !== "awaiting_spec" && task.status !== "backlog") {
+    throw new BoardError(
+      "invalid_transition",
+      `cannot mark spec ready for a task in status ${task.status}`,
+    );
+  }
+
+  const snapshot = readCard(projectDir, stackRun, task.boardTaskId);
+  if (snapshot === undefined) {
+    throw new CardCheckpointError(
+      "invalid_checkpoint",
+      `card.json is missing for stack run ${stackRun}`,
+    );
+  }
+  if (snapshot.card.flow !== task.flow) {
+    throw new CardCheckpointError(
+      "invalid_checkpoint",
+      `card flow ${snapshot.card.flow} does not match board flow ${task.flow}`,
+    );
+  }
+
+  const cardDir = cardDirFor(projectDir, stackRun, task.boardTaskId);
+  if (task.status === "backlog") {
+    const approval = snapshot.card.approval;
+    if (snapshot.card.phase !== "planning" || approval === undefined) {
+      throw new BoardError(
+        "invalid_transition",
+        `task is backlog but its card is not an approved planning checkpoint`,
+      );
+    }
+    // An existing approval turns `approveSpec` into a pure hash check: a
+    // mismatch fails here and nothing is written.
+    approveSpec(snapshot, cardDir, approval.mode);
+    return undefined;
+  }
+
+  const approved = approveSpec(snapshot, cardDir, "human");
+  const approval = approved.card.approval;
+  if (approval === undefined) {
+    throw new CardCheckpointError("invalid_checkpoint", "approval was not recorded");
+  }
+  return { specHash: approval.hash, approvalMode: approval.mode };
 }
 
 function runBoardTask(projectDir: string, options: CliOptions): number {
@@ -1574,16 +1778,37 @@ function runBoardTask(projectDir: string, options: CliOptions): number {
     // creating `.deus` and the main team.
     if (action === "await-spec" || action === "spec-ready") {
       const id = requireOption(options.boardId, "--board-id");
+      let task: BoardTask | undefined;
       const probe = openBoard(projectDir, { readonly: true });
       try {
-        if (!probe.getTask(id)) {
-          throw new BoardError("not_found", `task not found: ${id}`);
-        }
+        task = probe.getTask(id);
+        if (!task) throw new BoardError("not_found", `task not found: ${id}`);
       } catch (error) {
         return reportBoardError(error);
       } finally {
         probe.close();
       }
+
+      // Stack cards confirm the SPEC checkpoint for free; session cards keep the
+      // phase-1 status-only behavior (no files, no `.deus` beyond the board).
+      if (action === "spec-ready" && task !== undefined && task.stackRun !== undefined) {
+        try {
+          const prepared = prepareStackSpecReady(projectDir, task);
+          if (prepared !== undefined) {
+            board = openBoard(projectDir);
+            board.markSpecReady(id, actor, {
+              stackRun: task.stackRun,
+              specHash: prepared.specHash,
+              approvalMode: prepared.approvalMode,
+            });
+          }
+          console.log(`task: ${id} status: backlog`);
+          return 0;
+        } catch (error) {
+          return reportBoardError(error);
+        }
+      }
+
       board = openBoard(projectDir);
       if (action === "await-spec") {
         board.awaitSpec(id, actor, { reason: options.boardReason });
@@ -1592,6 +1817,82 @@ function runBoardTask(projectDir: string, options: CliOptions): number {
         board.markSpecReady(id, actor);
         console.log(`task: ${id} status: backlog`);
       }
+      return 0;
+    }
+
+    if (action === "set-flow") {
+      const id = requireOption(options.boardId, "--board-id");
+      const flow = requireOption(options.boardFlow, "--board-flow") as TaskFlow;
+
+      // Read-only probe first: no `.deus`, no writable open until the task and
+      // any existing checkpoint are known to be safe to change.
+      const task = probeTask(projectDir, id);
+      if (task.stackRun !== undefined) {
+        const snapshot = readCard(projectDir, task.stackRun, id);
+        if (snapshot) {
+          throw new BoardError(
+            "invalid_transition",
+            `card.json exists for stack run ${task.stackRun}; reset the stack before changing flow`,
+          );
+        }
+      }
+
+      board = openBoard(projectDir);
+      board.setFlow(id, flow);
+      console.log(`task: ${id} flow: ${flow}`);
+      return 0;
+    }
+
+    if (action === "reset-stack") {
+      const id = requireOption(options.boardId, "--board-id");
+
+      const task = probeTask(projectDir, id);
+      board = openBoard(projectDir);
+      board.resetStack(id, actor, "reset-stack");
+      console.log("status: backlog");
+      console.log("stack_run: cleared");
+      if (task.stackRun !== undefined) {
+        // The old run directory is evidence; reset only clears the pointer.
+        console.log(`old card: ${cardDirFor(projectDir, task.stackRun, id)}`);
+      }
+      return 0;
+    }
+
+    if (action === "cancel") {
+      const id = requireOption(options.boardId, "--board-id");
+      const task = probeTask(projectDir, id);
+      const isStack = task.flow !== "session" || task.stackRun !== undefined;
+      if (
+        isStack &&
+        task.status !== "backlog" &&
+        task.status !== "blocked" &&
+        task.status !== "awaiting_spec"
+      ) {
+        // Safe-boundary cancellation of a live mini-stack is phase 2b.
+        throw new BoardError(
+          "invalid_transition",
+          `cannot cancel a stack card in status ${task.status}`,
+        );
+      }
+
+      let snapshot: CardSnapshot | undefined;
+      let cardProblem: string | undefined;
+      if (task.stackRun !== undefined) {
+        try {
+          snapshot = readCard(projectDir, task.stackRun, id);
+          if (!snapshot) cardProblem = "card.json is missing";
+        } catch (error) {
+          cardProblem = error instanceof Error ? error.message : String(error);
+        }
+      }
+
+      board = openBoard(projectDir);
+      board.cancel(id, actor, options.boardToken);
+      if (task.stackRun !== undefined) {
+        if (cardProblem !== undefined) warnCard(cardProblem);
+        else if (snapshot) cancelCardWithCas(projectDir, task.stackRun, id, snapshot);
+      }
+      console.log(`task: ${id} status: cancelled`);
       return 0;
     }
 
@@ -1623,6 +1924,7 @@ function runBoardTask(projectDir: string, options: CliOptions): number {
               : requireOption(options.boardModel, "--board-model"),
           priority: options.boardPriority,
           dependsOn,
+          flow: (options.boardFlow ?? "session") as TaskFlow,
           actor,
         });
         console.log(`task: ${task.boardTaskId}`);
@@ -1701,16 +2003,9 @@ function runBoardTask(projectDir: string, options: CliOptions): number {
         return 0;
       }
 
-      case "cancel": {
-        const id = requireOption(options.boardId, "--board-id");
-        board.cancel(id, actor, options.boardToken);
-        console.log(`task: ${id} status: cancelled`);
-        return 0;
-      }
-
       default:
         throw new CliInputError(
-          `unknown --board-task action: ${action} (add|claim|start|submit|accept|rework|retry|block|cancel)`,
+          `unknown --board-task action: ${action} (add|set-flow|claim|start|submit|accept|rework|retry|block|cancel|await-spec|spec-ready|reset-stack)`,
         );
     }
   } catch (error) {

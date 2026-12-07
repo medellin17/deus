@@ -10,7 +10,7 @@ import Database from "better-sqlite3";
  * Both the board and the wake outbox live in this file because a status change
  * and the event it produces must be committed in one transaction.
  */
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS teams (
@@ -40,6 +40,9 @@ CREATE TABLE IF NOT EXISTS board_tasks (
         'backlog', 'claimed', 'running', 'review', 'done', 'blocked', 'cancelled',
         'awaiting_spec'
     )),
+    flow            TEXT NOT NULL DEFAULT 'session'
+                    CHECK(flow IN ('session', 'stack', 'stack_strict')),
+    stack_run       TEXT,
     priority        INTEGER NOT NULL DEFAULT 0,
     depends_on_json TEXT NOT NULL DEFAULT '[]',
     execution_ref   TEXT,
@@ -219,6 +222,76 @@ function migrateBoardTasksV6(db: Database.Database): void {
   `);
 }
 
+/**
+ * v7 adds `flow` and `stack_run`. SQLite cannot change an existing table's CHECK,
+ * so the table is rebuilt like v6. Every existing row becomes `flow='session'`
+ * with `stack_run=NULL`; the column list is explicit so a missing intermediate
+ * column cannot silently shift values.
+ */
+function migrateBoardTasksV7(db: Database.Database): void {
+  db.exec(`
+    CREATE TABLE board_tasks_new (
+        board_task_id   TEXT PRIMARY KEY,
+        team_id         TEXT NOT NULL,
+        title           TEXT NOT NULL,
+        goal            TEXT NOT NULL,
+        done_when       TEXT NOT NULL DEFAULT '',
+        assignee        TEXT,
+        workspace       TEXT,
+        model           TEXT,
+        status          TEXT NOT NULL CHECK(status IN (
+            'backlog', 'claimed', 'running', 'review', 'done', 'blocked', 'cancelled',
+            'awaiting_spec'
+        )),
+        flow            TEXT NOT NULL DEFAULT 'session'
+                        CHECK(flow IN ('session', 'stack', 'stack_strict')),
+        stack_run       TEXT,
+        priority        INTEGER NOT NULL DEFAULT 0,
+        depends_on_json TEXT NOT NULL DEFAULT '[]',
+        execution_ref   TEXT,
+        result_summary  TEXT,
+        blocked_reason  TEXT,
+        artifacts_json  TEXT NOT NULL DEFAULT '[]',
+        verification_json TEXT,
+        created_by      TEXT NOT NULL,
+        claim_token     TEXT,
+        lease_until     TEXT,
+        attempt         INTEGER NOT NULL DEFAULT 1,
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL,
+        claimed_at      TEXT,
+        finished_at     TEXT,
+        last_event_id   TEXT
+    );
+    INSERT INTO board_tasks_new (
+        board_task_id, team_id, title, goal, done_when, assignee, workspace, model,
+        status, flow, stack_run, priority, depends_on_json, execution_ref,
+        result_summary, blocked_reason, artifacts_json, verification_json, created_by,
+        claim_token, lease_until, attempt, created_at, updated_at, claimed_at,
+        finished_at, last_event_id
+    )
+    SELECT
+        board_task_id, team_id, title, goal, done_when, assignee, workspace, model,
+        status, 'session', NULL, priority, depends_on_json, execution_ref,
+        result_summary, blocked_reason, artifacts_json, verification_json, created_by,
+        claim_token, lease_until, attempt, created_at, updated_at, claimed_at,
+        finished_at, last_event_id
+      FROM board_tasks;
+    DROP TABLE board_tasks;
+    ALTER TABLE board_tasks_new RENAME TO board_tasks;
+    CREATE INDEX IF NOT EXISTS idx_board_tasks_team_status
+        ON board_tasks(team_id, status, priority DESC, created_at);
+    CREATE INDEX IF NOT EXISTS idx_board_tasks_assignee
+        ON board_tasks(assignee, status);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_board_tasks_execution
+        ON board_tasks(execution_ref) WHERE execution_ref IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_board_tasks_lease
+        ON board_tasks(status, lease_until);
+    CREATE INDEX IF NOT EXISTS idx_board_tasks_stack_run
+        ON board_tasks(stack_run) WHERE stack_run IS NOT NULL;
+  `);
+}
+
 interface LegacyWakeBatch {
   batch_id: string;
   recipient_json: string;
@@ -303,7 +376,20 @@ function migrate(db: Database.Database): void {
     // outbox predate `batch_id`.
     ensureWakeColumns(db);
     ensureBoardTaskColumns(db);
-    if (version < 6) migrateBoardTasksV6(db);
+    // A fresh database is already v7 because `SCHEMA` contains the new columns;
+    // rebuilding it would be a needless copy. The same check makes a partially
+    // migrated database skip the rebuilds once `flow` is present.
+    const boardColumns = db.prepare(`PRAGMA table_info(board_tasks)`).all() as Array<{
+      name: string;
+    }>;
+    if (!new Set(boardColumns.map((column) => column.name)).has("flow")) {
+      if (version > 0 && version < 6) migrateBoardTasksV6(db);
+      if (version < 7) migrateBoardTasksV7(db);
+    }
+    db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_board_tasks_stack_run
+         ON board_tasks(stack_run) WHERE stack_run IS NOT NULL`,
+    );
     db.exec(`CREATE INDEX IF NOT EXISTS idx_wake_events_batch ON wake_events(batch_id)`);
     backfillWakeBatches(db);
     if (version < 2) {

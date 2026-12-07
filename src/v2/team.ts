@@ -10,6 +10,16 @@ import {
   readyTasks,
   type ReadyCandidate,
 } from "./board-ready.ts";
+import {
+  CardCheckpointError,
+  CardConflictError,
+  cardDirFor,
+  initCard,
+  readCard,
+  writeCard,
+  type CardSnapshot,
+} from "./card-checkpoint.ts";
+import { runCardStack } from "./card-stack.ts";
 import type { OpenCodeClient } from "./client.ts";
 import { SessionExecutor, type SessionExecutorOptions } from "./executor.ts";
 import { applyBaseline, runGate } from "./gate.ts";
@@ -57,7 +67,13 @@ import {
   type TeamRunSummary,
   type TeamTaskRecord,
 } from "./team-state.ts";
-import type { CheckCommand, Executor, GateResult } from "./types.ts";
+import type { StackAgents } from "./roles.ts";
+import type {
+  CheckCommand,
+  Executor,
+  GateResult,
+  PipelineStepDef,
+} from "./types.ts";
 import { prepareWorkdir, removeWorkdir } from "./worktree.ts";
 
 export const DEFAULT_MAX_PARALLEL = 3;
@@ -121,6 +137,16 @@ export interface CodingTeamOptions {
   advisor?: LeadAdvisor;
   /** Test seam: replaces the session executor. */
   executor?: Executor;
+  /**
+   * Phase 2a card-stack wiring. Presence enables `flow=stack|stack_strict`;
+   * the CLI deliberately does not pass it in 2a, so a live stack run is an
+   * `invalid_input` until the phase that can execute it ships.
+   */
+  cardStack?: {
+    agents: StackAgents;
+    executor: Executor;
+    modelFor?: (step: PipelineStepDef) => string;
+  };
   signal?: AbortSignal;
   onProgress?: (message: string) => void;
 }
@@ -285,6 +311,9 @@ function planTeamTasks(
   const settings = new Map<string, TaskSettings>();
 
   for (const task of listTeamTasks(board, options.teamId)) {
+    // Stack cards have no worker assignee/model in 2a: their roles come from
+    // the stack profile and are validated by the stack path, not here.
+    if (task.flow !== "session") continue;
     // Only tasks this run can still pick up: a finished task with an old
     // assignee must not block the whole team, `running` is recovered rather
     // than re-run, and `blocked` needs an explicit human retry first.
@@ -561,8 +590,345 @@ function attachAgentCommit(
   return createBranch(workDir, branch);
 }
 
+/** `false` for a missing directory: nothing was left behind. */
+function cardDirHasFiles(cardDir: string): boolean {
+  try {
+    return fs.readdirSync(cardDir).length > 0;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+/** Keep `board.block` and `card.status` consistent when recovery stops a card. */
+function markCardBlocked(
+  projectDir: string,
+  snapshot: CardSnapshot,
+  onProgress?: (message: string) => void,
+): void {
+  if (snapshot.card.status !== "running") return;
+  try {
+    writeCard(projectDir, { ...snapshot.card, status: "blocked" }, {
+      expectFileHash: snapshot.fileHash,
+    });
+  } catch (error) {
+    // The board block below is still the important write; a lost CAS means
+    // another writer moved the card and its status already reflects reality.
+    onProgress?.(
+      `warn: cannot mark card ${snapshot.card.taskId} blocked: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+}
+
+/**
+ * Close the durable pair when a stack run stops a card: the board is about to
+ * say `blocked`, so a card still `running` must not stay running. One CAS
+ * write, one re-read after a lost race; a persistent conflict is reported so
+ * the caller does not create `board=blocked` + `card=running`.
+ */
+function blockRunningCard(
+  projectDir: string,
+  stackRun: string,
+  taskId: string,
+  onProgress?: (message: string) => void,
+): string | undefined {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    let snapshot: CardSnapshot | undefined;
+    try {
+      snapshot = readCard(projectDir, stackRun, taskId);
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+    if (snapshot === undefined) return "card.json is missing";
+    // failed/interrupted/blocked are already terminal; only `running` would
+    // contradict the board block.
+    if (snapshot.card.status !== "running") return undefined;
+    try {
+      writeCard(projectDir, { ...snapshot.card, status: "blocked" }, {
+        expectFileHash: snapshot.fileHash,
+      });
+      return undefined;
+    } catch (error) {
+      if (!(error instanceof CardConflictError) || attempt === 2) {
+        return error instanceof Error ? error.message : String(error);
+      }
+      onProgress?.(`warn: card ${taskId} changed while being blocked; re-reading`);
+    }
+  }
+  return "card did not settle after a conflict";
+}
+
+/**
+ * Phase 2a stack path: claim, worktree, start, attach, checkpoint, then let
+ * `runCardStack` execute discover/planning. The board is translated only at the
+ * end of the call; card-checkpoint stays the only writer of `card.json`.
+ */
+async function runStackTask(task: BoardTask, deps: Deps): Promise<TaskRunResult> {
+  const { board, options, actor } = deps;
+  const base = {
+    boardTaskId: task.boardTaskId,
+    title: task.title,
+    agent: options.agent ?? "build",
+    model: options.model,
+    cost: 0,
+    // A stack card's ledger is never reconciled into `team.json` in 2a; even a
+    // missing session row would make known $0 a lie, so every stack result is
+    // unknown until 2c reconciles the card ledger.
+    costKnown: false,
+  };
+  const cardStack = options.cardStack;
+  if (cardStack === undefined) {
+    return { ...base, status: "error", reason: "flow=stack disabled in this build" };
+  }
+
+  let claim: ReturnType<Board["claim"]>;
+  try {
+    claim = board.claim(task.boardTaskId, actor);
+  } catch (error) {
+    if (!(error instanceof BoardError)) {
+      const reason = error instanceof Error ? error.message : String(error);
+      return { ...base, status: "error", reason: `cannot claim the task: ${reason}` };
+    }
+    return { ...base, status: "skipped", reason: `the board moved: ${error.message}` };
+  }
+  if (!claim) {
+    return { ...base, status: "skipped", reason: "another runner holds the task" };
+  }
+
+  const worktreeId = `t-${task.boardTaskId}-a${claim.attempt}-${shortRun(options.runId)}`;
+  let started = false;
+  let workDir: string | undefined;
+
+  const fail = (reason: string, status: TaskRunResult["status"]): TaskRunResult => {
+    const current = board.getTask(task.boardTaskId)?.status;
+    if (current === "done" || current === "cancelled") {
+      return {
+        ...base,
+        status: "skipped",
+        boardStatus: current,
+        reason: `closed elsewhere: ${reason}`,
+      };
+    }
+    const note = reason.slice(0, 500);
+    try {
+      if (started && current !== "blocked" && current !== "awaiting_spec") {
+        board.block(task.boardTaskId, actor, note, claim.claimToken);
+      } else if (!started && current === "claimed") {
+        board.release(task.boardTaskId, claim.claimToken);
+      }
+    } catch {
+      try {
+        board.block(task.boardTaskId, actor, note);
+      } catch {
+        options.onProgress?.(
+          `warn: task ${task.boardTaskId} is still ${board.getTask(task.boardTaskId)?.status ?? "unknown"}; ` +
+            `run --board-task block --board-id ${task.boardTaskId} --board-actor ${actor}`,
+        );
+      }
+    }
+    return {
+      ...base,
+      status,
+      boardStatus: board.getTask(task.boardTaskId)?.status,
+      workDir,
+      reason,
+    };
+  };
+
+  try {
+    const prepared = prepareWorkdir(options.projectDir, worktreeId, true);
+    workDir = prepared.workDir;
+    if (!prepared.worktree) {
+      throw new TeamError("not_git", "--team-run needs a git repository with a checked-out branch");
+    }
+
+    board.start(task.boardTaskId, claim.claimToken, `${options.runId}/${task.boardTaskId}`);
+    started = true;
+
+    // Cross-run B continues the run A directory: only a card that never had a
+    // stack run gets a fresh one attached.
+    const stackRun = task.stackRun ?? options.runId;
+    if (task.stackRun === undefined) {
+      board.attachStackRun(task.boardTaskId, stackRun, claim.claimToken);
+    }
+
+    const cardDir = cardDirFor(options.projectDir, stackRun, task.boardTaskId);
+    let snapshot: CardSnapshot | undefined;
+    try {
+      snapshot = readCard(options.projectDir, stackRun, task.boardTaskId);
+    } catch (error) {
+      if (error instanceof CardCheckpointError) {
+        return fail(`invalid_checkpoint: ${error.message}`, "blocked");
+      }
+      throw error;
+    }
+    if (snapshot === undefined) {
+      if (cardDirHasFiles(cardDir)) {
+        return fail(
+          "card.json is missing but the card directory has artifacts; use reset-stack",
+          "blocked",
+        );
+      }
+      // The initial durable checkpoint exists before the first paid session.
+      try {
+        initCard(options.projectDir, {
+          taskId: task.boardTaskId,
+          stackRun,
+          flow: task.flow,
+          attempt: claim.attempt,
+          worktree: workDir,
+        });
+      } catch (error) {
+        const code = error instanceof CardCheckpointError ? error.code : "invalid_checkpoint";
+        return fail(`${code}: ${error instanceof Error ? error.message : String(error)}`, "blocked");
+      }
+    }
+
+    const result = await runCardStack({
+      projectDir: options.projectDir,
+      task: {
+        id: task.boardTaskId,
+        flow: task.flow,
+        attempt: claim.attempt,
+        title: task.title,
+        goal: task.goal,
+      },
+      stackRun,
+      runId: options.runId,
+      workDir: workDir as string,
+      cardDir,
+      agents: cardStack.agents,
+      executor: cardStack.executor,
+      modelFor: cardStack.modelFor,
+      timeoutMs: options.timeoutMs,
+      signal: options.signal,
+      onProgress: (event) => {
+        if (event.type === "phase-change") {
+          options.onProgress?.(`task ${task.boardTaskId}: card phase ${event.phase}`);
+        } else if (event.type === "discover-start") {
+          options.onProgress?.(`task ${task.boardTaskId}: discover attempt ${event.attempt}`);
+        }
+      },
+    });
+
+    switch (result.status) {
+      case "awaiting_spec": {
+        const reason = result.error ?? "the card is parked for a human specification";
+        try {
+          board.awaitSpec(task.boardTaskId, actor, {
+            reason,
+            claimToken: claim.claimToken,
+            stackRun,
+          });
+        } catch (error) {
+          return fail(
+            `cannot park the card: ${error instanceof Error ? error.message : String(error)}`,
+            "blocked",
+          );
+        }
+        return {
+          ...base,
+          status: "skipped",
+          boardStatus: "awaiting_spec",
+          reason,
+        };
+      }
+      case "blocked":
+      case "failed":
+      case "interrupted": {
+        const reason = result.error ?? `card ${result.status}`;
+        // Guard branches in card-stack stop before a session and leave
+        // card.status=running. Close the durable pair before the board moves.
+        const cardError = blockRunningCard(
+          options.projectDir,
+          stackRun,
+          task.boardTaskId,
+          options.onProgress,
+        );
+        if (cardError !== undefined) {
+          return {
+            ...base,
+            status: "error",
+            boardStatus: board.getTask(task.boardTaskId)?.status,
+            reason: `cannot mark the card blocked: ${cardError}`,
+          };
+        }
+        try {
+          board.block(task.boardTaskId, actor, reason.slice(0, 500), claim.claimToken);
+        } catch {
+          // The card already says why; the board write is best effort here.
+        }
+        return {
+          ...base,
+          status: "blocked",
+          boardStatus: board.getTask(task.boardTaskId)?.status,
+          reason,
+        };
+      }
+      case "cancelled":
+        // The CLI owns `board.cancel`; the runner must not write anything.
+        return {
+          ...base,
+          status: "skipped",
+          boardStatus: board.getTask(task.boardTaskId)?.status,
+          reason: "card cancelled",
+        };
+      case "plan_accepted": {
+        // C7 already wrote `phase=implementing, status=blocked`; 2a only parks
+        // the board. 2b replaces this staging stop with the first implementing
+        // session. Do not write the card a second time here.
+        const reason = "plan accepted; implementing is stage 2b";
+        try {
+          board.block(task.boardTaskId, actor, reason, claim.claimToken);
+        } catch (error) {
+          const current = board.getTask(task.boardTaskId)?.status;
+          // A board that already left `running` on its own is not ours to
+          // rewrite; anything else is a real failure and must surface as such.
+          if (current !== "blocked" && current !== "done" && current !== "cancelled") {
+            return {
+              ...base,
+              status: "error",
+              boardStatus: current,
+              reason: `cannot block the accepted plan: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            };
+          }
+        }
+        return {
+          ...base,
+          status: "blocked",
+          boardStatus: board.getTask(task.boardTaskId)?.status,
+          reason,
+        };
+      }
+      default:
+        return {
+          ...base,
+          status: "error",
+          reason: `unexpected card status: ${String((result as { status?: unknown }).status)}`,
+        };
+    }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return fail(reason, "error");
+  } finally {
+    // Phase 2a only writes the card directory: the planning worktree is
+    // disposable, and its branch never reached the project.
+    if (!options.keepWorktrees && workDir !== undefined) {
+      removeWorkdir(options.projectDir, workDir);
+    }
+  }
+}
+
 async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResult }): Promise<TaskRunResult> {
   const { board, options, actor } = deps;
+  // A stack card never runs a worker session: the card-stack owns its phases.
+  // It is routed before assignee/model resolution so an unknown assignee on a
+  // stack task cannot fail the run in 2a.
+  if (task.flow !== "session") return runStackTask(task, deps);
   let settings: TaskSettings;
   try {
     // A task added to the board after the preflight is resolved here, so its
@@ -1074,6 +1440,9 @@ function recoverRunningTasks(
   // Project-wide on purpose: the crash note is project-wide, and holding the
   // lock proves no run is alive, so a stuck task may belong to any team.
   for (const task of board.list({ status: "running", limit: 1_000 })) {
+    // Stack cards have their own recovery: an attached `stack_run` and a card
+    // checkpoint, not a worker session ref.
+    if (task.flow !== "session") continue;
     // An explicit resume owns only its own id: tasks of other crashed runs are
     // left to their own resume (or to the next normal run).
     if (onlyRun !== undefined && task.executionRef?.split("/")[0] !== onlyRun) continue;
@@ -1128,6 +1497,155 @@ function recoverRunningTasks(
         );
       }
     }
+  }
+
+  return recovered;
+}
+
+/**
+ * Stack recovery runs on every locked run, before task selection:
+ *  - `running` with a valid card is parked (awaiting_spec, staging, or a human
+ *    retry) instead of being resumed blindly;
+ *  - a missing card with an empty/absent directory is recovered in place with
+ *    one `Board.recoverStack` call, preserving `stack_run`/`attempt`;
+ *  - a missing card with artifacts, or an unreadable/foreign card, is blocked;
+ *  - a valid `blocked` card is a human retry path and is never touched.
+ */
+function recoverStackTasks(
+  board: Board,
+  fallbackActor: string,
+  projectDir: string,
+  onProgress?: (message: string) => void,
+): TaskRunResult[] {
+  const recovered: TaskRunResult[] = [];
+  const leads = new Map(board.listTeams().map((team) => [team.teamId, team.leadAgent]));
+
+  for (const task of board.list({ limit: 1_000 })) {
+    if (task.flow === "session" || task.stackRun === undefined) continue;
+    if (task.status !== "running" && task.status !== "blocked") continue;
+
+    const actor = leads.get(task.teamId) ?? fallbackActor;
+    const stackRun = task.stackRun;
+    const base = {
+      boardTaskId: task.boardTaskId,
+      title: task.title,
+      // A stack card's spend is never known to `team.json` in 2a, including a
+      // recovery that opens no session.
+      costKnown: false,
+    };
+    const block = (reason: string): void => {
+      const note = reason.slice(0, 500);
+      try {
+        board.block(task.boardTaskId, actor, note);
+        recovered.push({
+          ...base,
+          status: "blocked",
+          boardStatus: board.getTask(task.boardTaskId)?.status ?? "blocked",
+          reason: note,
+        });
+        onProgress?.(`recovered ${task.boardTaskId}: ${note}`);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (board.getTask(task.boardTaskId)?.status === task.status) {
+          recovered.push({
+            ...base,
+            status: "error",
+            boardStatus: task.status,
+            reason: `cannot recover the stack card: ${message}`,
+          });
+          onProgress?.(`error: ${task.boardTaskId} stack recovery failed (${message})`);
+        }
+      }
+    };
+
+    let snapshot: CardSnapshot | undefined;
+    let broken: string | undefined;
+    let cardDir: string | undefined;
+    try {
+      cardDir = cardDirFor(projectDir, stackRun, task.boardTaskId);
+      snapshot = readCard(projectDir, stackRun, task.boardTaskId);
+    } catch (error) {
+      if (error instanceof CardCheckpointError) {
+        broken = error.message;
+      } else {
+        throw error;
+      }
+    }
+
+    if (snapshot === undefined && broken === undefined) {
+      if (cardDir === undefined || !cardDirHasFiles(cardDir)) {
+        // No checkpoint and nothing to preserve: park the same run in the
+        // backlog without a durable blocked detour. `stack_run` and `attempt`
+        // stay, so the next run recreates the checkpoint and starts discover.
+        try {
+          board.recoverStack(
+            task.boardTaskId,
+            actor,
+            "the stack run left no card checkpoint; the next run recreates it",
+          );
+          onProgress?.(`recovered ${task.boardTaskId}: stack returned to the backlog`);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          recovered.push({
+            ...base,
+            status: "error",
+            boardStatus: task.status,
+            reason: `cannot recover the missing card: ${message}`,
+          });
+          onProgress?.(`error: ${task.boardTaskId} stack recovery failed (${message})`);
+        }
+        continue;
+      }
+      broken = "card.json is missing but the card directory has artifacts";
+    }
+
+    if (broken !== undefined) {
+      // A `blocked` task with a broken/missing card is already stopped; only a
+      // running task needs the board transition.
+      if (task.status === "running") block(`invalid_checkpoint: ${broken}`);
+      continue;
+    }
+    if (snapshot === undefined) continue;
+
+    const card = snapshot.card;
+    if (card.phase === "awaiting_spec" && card.approval === undefined) {
+      // Idempotent parking: the card says waiting, the run crashed before the
+      // board followed. No session is opened in recovery.
+      try {
+        board.awaitSpec(task.boardTaskId, actor, {
+          reason: "the interrupted run left the card awaiting a spec",
+          stackRun,
+        });
+        onProgress?.(`recovered ${task.boardTaskId}: parked in awaiting_spec`);
+      } catch (error) {
+        block(
+          `cannot park the awaiting-spec card: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+      continue;
+    }
+
+    // A valid blocked card is the human retry path; nothing to recover. This
+    // must come before the implementing branch: `board.block` from `blocked`
+    // is an invalid transition and would fail every run that sees the pair.
+    if (task.status === "blocked") continue;
+
+    if (card.phase === "implementing") {
+      markCardBlocked(projectDir, snapshot, onProgress);
+      block("plan accepted; implementing is stage 2b");
+      continue;
+    }
+
+    // Any other running phase with no live session needs a human retry rather
+    // than a silent re-run (a paid session may already have happened).
+    if (card.phase !== "awaiting_spec") markCardBlocked(projectDir, snapshot, onProgress);
+    const run = task.executionRef?.split("/")[0];
+    block(
+      `the previous run${run ? ` ${run}` : ""} did not finish the stack card ` +
+        `(phase=${card.phase}, attempt ${task.attempt}); retry the task to resume it`,
+    );
   }
 
   return recovered;
@@ -1192,6 +1710,22 @@ export async function runCodingTeam(
       "a coding team cannot mark work done without checks; add \"checks\" to deus.json",
     );
   }
+  // Deterministic guard order, all before taskSettings/budget/claim:
+  // flow-gate first, then the cost capability. A disabled stack flow or an
+  // uncosted cap must not mutate the board or open a session.
+  const activeStackTasks = listTeamTasks(board, options.teamId).filter(
+    (task) => task.flow !== "session" && task.status !== "done" && task.status !== "cancelled",
+  );
+  if (activeStackTasks.length > 0 && options.cardStack === undefined) {
+    throw new TeamError("invalid_input", "flow=stack disabled in this build");
+  }
+  if (activeStackTasks.length > 0 && options.maxCost !== undefined) {
+    throw new TeamError(
+      "cost_not_ready",
+      "flow=stack cannot enforce --max-cost safely until cost reconciliation ships",
+    );
+  }
+
   let settings: Map<string, TaskSettings>;
   try {
     // Every model and assignee is validated before the run claims a task or
@@ -1307,12 +1841,22 @@ export async function runCodingTeam(
       // Someone may have deleted a stale lock by hand. We cannot be sure a run
       // died, so we only point at what looks like runner debris.
       for (const task of board.list({ teamId: options.teamId, status: "running", limit: 1_000 })) {
+        if (task.flow !== "session") continue;
         if (!RUNNER_REF.test(task.executionRef ?? "")) continue;
         options.onProgress?.(
           `warn: ${task.boardTaskId} is still running from ${task.executionRef}; ` +
             `run --board-task block --board-id ${task.boardTaskId} --board-actor ${recoveryActor}`,
         );
       }
+    }
+
+    // Stack recovery is idempotent and session-free; it closes the
+    // attach↔card and blocked+missing-card windows on every locked run.
+    if (options.cardStack !== undefined) {
+      recovered = [
+        ...recovered,
+        ...recoverStackTasks(board, recoveryActor, projectDir, options.onProgress),
+      ];
     }
 
     // The note is project-wide, so it may describe a crash in another team. It
