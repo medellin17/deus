@@ -950,6 +950,7 @@ Status: [x] done — 2026-12-06 (README: статусы/таблица пере�
 
 Type: mechanical
 Files: `.context/code-verification-report-board-phase1.md` (только отчёт)
+Status: [x] done — 2026-12-07 (полная верификация phase 1: 825/825 tests, 122 suites, typecheck 0, diff-check 0, read-only smoke; live smoke not required; отчёт `.context/code-verification-report-board-phase1.md`)
 
 ### Зачем?
 
