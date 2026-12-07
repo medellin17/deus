@@ -41,8 +41,9 @@
 
 | Документ | Назначение / Содержание | Когда читать агенту (Триггер) |
 |---|---|---|
-| `SPEC.md`, `PLAN.md` в корне | Активной задачи нет: phase 1 закрыта и архивирована; phase 2 — discovery | Перед новой задачей |
+| `SPEC.md`, `PLAN.md` в корне | Активной задачи нет: 2a закрыта и архивирована; следующий этап — 2b planning | Перед новой задачей |
 | [tasks/2026-12-07-board-phase1/](tasks/2026-12-07-board-phase1/) | Закрытая phase 1 board core: граф, заметки, awaiting_spec, schema v6, C9 evidence | История решений по доске |
+| [tasks/2026-12-07-board-phase2a/](tasks/2026-12-07-board-phase2a/) | Закрытый этап 2a: schema v7, card.json, planning, staging; evidence C1–C12 | История решений по mini-stack |
 | [tasks/2026-12-03-reliability/](tasks/2026-12-03-reliability/) | Закрытая задача reliability: team cost on resume + SPEC approval; SPEC/PLAN, review, verification, live matrix | История решений по надёжности |
 | [tasks/2026-12-06-doc-cleanup/](tasks/2026-12-06-doc-cleanup/) | Чистка доков: V1 frozen, drift, архивная гигиена; отчёт верификации | История doc-cleanup |
 | [tasks/](tasks/) | Архив задач: `STATUS.md`, SPEC/PLAN и отчёты | Ищешь причину прошлого решения или «не делать» |
