@@ -20,7 +20,7 @@ import {
   CardConflictError,
   cardDirFor,
   readCard,
-  writeCard,
+  updateCard,
   type CardSnapshot,
 } from "./card-checkpoint.ts";
 import {
@@ -207,6 +207,7 @@ Options:
   --swarm-execution-timeout <s> Whole-swarm deadline (default: 900)
   --swarm-node-timeout <s> Per-agent deadline (default: 120)
   --board-task <act>   Board mutation: add|set-flow|claim|start|submit|accept|rework|retry|block|cancel|await-spec|spec-ready|reset-stack
+  --board-task cancel  Stack card in claimed/running/review; running needs owner claim or lead and stops at the next safe boundary
   --board-flow <flow>  Task flow for add|set-flow: session (stack/stack_strict: phase 2c)
   --board-id <id>      Task id for --board-task
   --board-actor <name> Who performs the mutation (default: main)
@@ -1657,18 +1658,20 @@ function cancelCardWithCas(
   taskId: string,
   snapshot: CardSnapshot,
 ): void {
-  const write = (current: CardSnapshot): void => {
-    writeCard(
+  const cancel = (expectedFileHash: string): void => {
+    updateCard(
       projectDir,
-      { ...current.card, status: "cancelled" },
-      { expectFileHash: current.fileHash },
+      stackRun,
+      taskId,
+      (card) => (card.status === "cancelled" ? undefined : { ...card, status: "cancelled" }),
+      { expectedFileHash },
     );
   };
 
   if (snapshot.card.status === "cancelled") return;
 
   try {
-    write(snapshot);
+    cancel(snapshot.fileHash);
     return;
   } catch (error) {
     if (!(error instanceof CardConflictError)) {
@@ -1685,7 +1688,7 @@ function cancelCardWithCas(
       warnCard(`card.json disappeared after a conflict`);
       return;
     }
-    if (current.card.status !== "cancelled") write(current);
+    if (current.card.status !== "cancelled") cancel(current.fileHash);
   } catch (error) {
     warnCard(error instanceof Error ? error.message : String(error));
   }
@@ -1861,20 +1864,11 @@ function runBoardTask(projectDir: string, options: CliOptions): number {
     if (action === "cancel") {
       const id = requireOption(options.boardId, "--board-id");
       const task = probeTask(projectDir, id);
-      const isStack = task.flow !== "session" || task.stackRun !== undefined;
-      if (
-        isStack &&
-        task.status !== "backlog" &&
-        task.status !== "blocked" &&
-        task.status !== "awaiting_spec"
-      ) {
-        // Safe-boundary cancellation of a live mini-stack is phase 2b.
-        throw new BoardError(
-          "invalid_transition",
-          `cannot cancel a stack card in status ${task.status}`,
-        );
-      }
 
+      // Safe-boundary cancel (SPEC §3.5.6): claimed/running/review are allowed.
+      // `board.cancel` owns the owner/claimToken check, so a non-owner cannot
+      // stop a live run. The checkpoint is only tombstoned when it exists:
+      // a claimed card without `stack_run`/card has no state to write.
       let snapshot: CardSnapshot | undefined;
       let cardProblem: string | undefined;
       if (task.stackRun !== undefined) {

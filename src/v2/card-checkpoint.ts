@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import type { TaskFlow } from "./board.ts";
+import { acquireFileLock, type LockOwner } from "./lock.ts";
 import { confirmSpecStatus } from "./stack.ts";
 
 /**
@@ -58,6 +59,8 @@ const CARD_FLOWS: readonly TaskFlow[] = ["stack", "stack_strict"];
 
 const MAX_QUESTIONS = 20;
 const MAX_QUESTION_LENGTH = 2000;
+/** `currentCard` is a zero-based index into a PLAN of at most 8 cards. */
+const MAX_CURRENT_CARD = 7;
 
 export type CardCheckpointErrorCode = "invalid_checkpoint" | "invalid_input";
 
@@ -77,6 +80,24 @@ export class CardConflictError extends CardCheckpointError {
     super("invalid_checkpoint", message);
     this.name = "CardConflictError";
   }
+}
+
+/** The per-card lock is held (or cannot be attributed) and is not ours to steal. */
+export class CardBusyError extends CardCheckpointError {
+  constructor(message: string) {
+    super("invalid_checkpoint", message);
+    this.name = "CardBusyError";
+  }
+}
+
+/** Payload of `.deus/runs/<stackRun>/<taskId>/card.lock`. */
+export interface CardLockOwner extends LockOwner {
+  pid: number;
+  runId: string;
+  kind: "card";
+  taskId: string;
+  stackRun: string;
+  acquiredAt: string;
 }
 
 export interface CardSpecRef {
@@ -130,6 +151,17 @@ export interface CardCheckpoint {
   cardRework: number;
   cardPlanRework: number;
   gateAttempt: number;
+  /** 2b progress fields; optional so a 2a card reads and resumes unchanged. */
+  cardEscalated?: boolean;
+  escalationFeedback?: string;
+  verifiedPlanHash?: string;
+  preCardFingerprint?: string;
+  reworkFeedback?: string;
+  gateFeedback?: string;
+  /** Durable worktree identity, needed by the finalizer after a cross-run retry. */
+  worktreeBranch?: string;
+  worktreeBaseCommit?: string;
+  worktreeBaseBranch?: string;
   usage: CardUsage[];
   createdAt: string;
   updatedAt: string;
@@ -190,6 +222,11 @@ export function cardDirFor(projectDir: string, stackRun: string, taskId: string)
 
 export function cardFile(projectDir: string, stackRun: string, taskId: string): string {
   return path.join(cardDirFor(projectDir, stackRun, taskId), "card.json");
+}
+
+/** Per-card advisory lock, next to `card.json` and never in a worktree. */
+export function cardLockPath(projectDir: string, stackRun: string, taskId: string): string {
+  return path.join(cardDirFor(projectDir, stackRun, taskId), "card.lock");
 }
 
 function cardFileInDir(cardDir: string): string {
@@ -303,14 +340,35 @@ export function validateCard(value: unknown): asserts value is CardCheckpoint {
   if (value.worktree !== undefined && !isNonEmptyString(value.worktree)) {
     invalid("card.worktree must be a non-empty string when present");
   }
+  if (!isCount(value.planRework)) invalid("card.planRework must be a non-negative integer");
+  if (!isCount(value.currentCard) || value.currentCard > MAX_CURRENT_CARD) {
+    invalid(`card.currentCard must be an integer between 0 and ${MAX_CURRENT_CARD}`);
+  }
+  if (!isCount(value.cardRework) || value.cardRework > 1) {
+    invalid("card.cardRework must be 0 or 1");
+  }
+  if (!isCount(value.cardPlanRework) || value.cardPlanRework > 1) {
+    invalid("card.cardPlanRework must be 0 or 1");
+  }
+  if (!isCount(value.gateAttempt)) {
+    invalid("card.gateAttempt must be a non-negative integer");
+  }
+  if (value.cardEscalated !== undefined && typeof value.cardEscalated !== "boolean") {
+    invalid("card.cardEscalated must be boolean when present");
+  }
   for (const field of [
-    "planRework",
-    "currentCard",
-    "cardRework",
-    "cardPlanRework",
-    "gateAttempt",
+    "escalationFeedback",
+    "verifiedPlanHash",
+    "preCardFingerprint",
+    "reworkFeedback",
+    "gateFeedback",
+    "worktreeBranch",
+    "worktreeBaseCommit",
+    "worktreeBaseBranch",
   ] as const) {
-    if (!isCount(value[field])) invalid(`card.${field} must be a non-negative integer`);
+    if (value[field] !== undefined && !isNonEmptyString(value[field])) {
+      invalid(`card.${field} must be a non-empty string when present`);
+    }
   }
   if (typeof value.planLimitRework !== "boolean") {
     invalid("card.planLimitRework must be boolean");
@@ -424,6 +482,125 @@ export function readCard(
   return { card, fileHash: hashBytes(bytes) };
 }
 
+const CARD_LOCK_WAIT_MS = 5_000;
+const CARD_LOCK_POLL_MS = 25;
+const CARD_LOCK_GRACE_MS = 60_000;
+
+export interface WithCardLockOptions {
+  /**
+   * Hash of the snapshot the caller read **before** the lock. A string must
+   * equal the file on disk now; `undefined` (including an omitted option)
+   * means no file may exist yet. A mismatch is a `CardConflictError`.
+   */
+  expectedFileHash?: string;
+  /** Bounded wait for a live owner; tests lower it. Default 5 s. */
+  waitMs?: number;
+  pollMs?: number;
+}
+
+function classifyCardOwner(
+  raw: Record<string, unknown>,
+  stackRun: string,
+  taskId: string,
+): CardLockOwner | "ambiguous" {
+  // A lock that names a different card or carries an unusable owner is not
+  // ours to steal: fail closed rather than overwrite someone else's section.
+  if (raw.kind !== "card" || raw.taskId !== taskId || raw.stackRun !== stackRun) {
+    return "ambiguous";
+  }
+  if (typeof raw.pid !== "number" || !Number.isInteger(raw.pid) || raw.pid <= 0) {
+    return "ambiguous";
+  }
+  if (typeof raw.runId !== "string" || typeof raw.acquiredAt !== "string") {
+    return "ambiguous";
+  }
+  return {
+    ...raw,
+    pid: raw.pid,
+    runId: raw.runId,
+    kind: "card",
+    taskId,
+    stackRun,
+    acquiredAt: raw.acquiredAt,
+  };
+}
+
+function sameCardOwner(disk: CardLockOwner, mine: CardLockOwner): boolean {
+  return (
+    disk.pid === mine.pid &&
+    disk.runId === mine.runId &&
+    disk.kind === mine.kind &&
+    disk.taskId === mine.taskId &&
+    disk.stackRun === mine.stackRun
+  );
+}
+
+function cardBusyError(owner: CardLockOwner | undefined, file: string): CardBusyError {
+  if (owner === undefined) {
+    return new CardBusyError(
+      `card lock ${file} has an owner this process cannot attribute; ` +
+        "refusing to overwrite it",
+    );
+  }
+  return new CardBusyError(
+    `card ${owner.taskId} in ${owner.stackRun} is locked by pid ${owner.pid}; ` +
+      "retry after that process finishes or dies",
+  );
+}
+
+/**
+ * Runs a short read-modify-write of one card under its advisory lock.
+ *
+ * The lock is taken before the snapshot is read, so `expectedFileHash` is
+ * checked against the state the writer actually sees. `fn` holds the lock for
+ * its whole body; the release is in `finally`. Nested calls are rejected as
+ * busy: the lock is not reentrant. `fn` must not run an executor, a gate or
+ * git: those are long operations and must happen outside the lock.
+ */
+export function withCardLock<T>(
+  projectDir: string,
+  stackRun: string,
+  taskId: string,
+  fn: (snapshot: CardSnapshot | undefined) => T,
+  options?: WithCardLockOptions,
+): T {
+  const file = cardLockPath(projectDir, stackRun, taskId);
+  const owner: CardLockOwner = {
+    pid: process.pid,
+    runId: stackRun,
+    kind: "card",
+    taskId,
+    stackRun,
+    acquiredAt: new Date().toISOString(),
+  };
+  const lock = acquireFileLock<CardLockOwner>(file, owner, {
+    waitMs: options?.waitMs ?? CARD_LOCK_WAIT_MS,
+    pollMs: options?.pollMs ?? CARD_LOCK_POLL_MS,
+    unreadableGraceMs: CARD_LOCK_GRACE_MS,
+    createBusyError: (held, lockFile) => cardBusyError(held, lockFile),
+    classify: (raw) => classifyCardOwner(raw, stackRun, taskId),
+    sameOwner: sameCardOwner,
+    rejectImmediately: (held) => held.pid === process.pid,
+  });
+
+  try {
+    const snapshot = readCard(projectDir, stackRun, taskId);
+    const expected = options?.expectedFileHash;
+    if (expected === undefined) {
+      if (snapshot !== undefined) {
+        throw new CardConflictError(`${file} exists but no file was expected`);
+      }
+    } else if (snapshot === undefined) {
+      throw new CardConflictError(`${file} disappeared before the lock was taken`);
+    } else if (snapshot.fileHash !== expected) {
+      throw new CardConflictError(`${file} changed since it was validated`);
+    }
+    return fn(snapshot);
+  } finally {
+    lock.release();
+  }
+}
+
 const KNOWN_KEYS = new Set<string>([
   "version",
   "taskId",
@@ -443,6 +620,15 @@ const KNOWN_KEYS = new Set<string>([
   "cardRework",
   "cardPlanRework",
   "gateAttempt",
+  "cardEscalated",
+  "escalationFeedback",
+  "verifiedPlanHash",
+  "preCardFingerprint",
+  "reworkFeedback",
+  "gateFeedback",
+  "worktreeBranch",
+  "worktreeBaseCommit",
+  "worktreeBaseBranch",
   "usage",
   "createdAt",
   "updatedAt",
@@ -499,6 +685,8 @@ function writeCardFile(
 /**
  * Compare-and-swap write. `expectFileHash` comes from `readCard`/`initCard`; a
  * mismatch means another writer won and this caller must re-read, not overwrite.
+ * Prefer `updateCard` for a read-modify-write: it takes the card lock and keeps
+ * the caller hash and the write in one section.
  */
 export function writeCard(
   projectDir: string,
@@ -509,7 +697,47 @@ export function writeCard(
   return writeCardFile(file, card, options.expectFileHash);
 }
 
-/** First writer of the card: a second init must go through CAS and will conflict. */
+export interface UpdateCardOptions extends WithCardLockOptions {}
+
+/**
+ * Read-modify-write of an existing card under its lock.
+ *
+ * `mutate` receives the snapshot read **inside** the lock; `expectedFileHash`
+ * is the hash the caller read **before** the lock and is checked first. A
+ * mismatch is a `CardConflictError`: the caller re-reads and retries instead of
+ * overwriting. `mutate` returning `undefined` skips the write. The write uses
+ * the current snapshot's hash as its CAS token, so a stale caller hash can
+ * never produce a second update.
+ */
+export function updateCard(
+  projectDir: string,
+  stackRun: string,
+  taskId: string,
+  mutate: (card: CardCheckpoint) => CardCheckpoint | undefined,
+  options?: UpdateCardOptions,
+): CardSnapshot | undefined {
+  return withCardLock(
+    projectDir,
+    stackRun,
+    taskId,
+    (current) => {
+      if (current === undefined) {
+        throw new CardConflictError(
+          `${cardFile(projectDir, stackRun, taskId)} is missing; cannot update it`,
+        );
+      }
+      const next = mutate(current.card);
+      if (next === undefined) return undefined;
+      return writeCard(projectDir, next, { expectFileHash: current.fileHash });
+    },
+    options,
+  );
+}
+
+/**
+ * First writer of the card, under the card lock. A second init sees the file
+ * already exists and conflicts, so the checkpoint is never overwritten.
+ */
 export function initCard(projectDir: string, input: InitCardInput): CardSnapshot {
   assertIdentifier(input.stackRun, RUN_ID, "stackRun");
   assertIdentifier(input.taskId, TASK_ID, "taskId");
@@ -534,7 +762,13 @@ export function initCard(projectDir: string, input: InitCardInput): CardSnapshot
     createdAt: now,
     updatedAt: now,
   };
-  return writeCard(projectDir, card, { expectFileHash: undefined });
+  return withCardLock(
+    projectDir,
+    input.stackRun,
+    input.taskId,
+    () => writeCard(projectDir, card, { expectFileHash: undefined }),
+    { expectedFileHash: undefined },
+  );
 }
 
 /** Append-only ledger; the key position is derived, never caller-supplied. */
@@ -596,8 +830,18 @@ function readSpecBytes(cardDir: string): Buffer {
 }
 
 /**
+ * `cardDir` is `<projectDir>/.deus/runs/<stackRun>/<taskId>`; the lock lives
+ * beside the card, so the project root is four levels up.
+ */
+function projectDirFromCardDir(cardDir: string): string {
+  return path.resolve(cardDir, "..", "..", "..", "..");
+}
+
+/**
  * Confirm SPEC status, hash the exact approved bytes and record approval.
- * With an approval already present the call is a pure hash check: a resume in
+ * Runs as one `withCardLock` section with the caller's pre-lock hash; it must
+ * not be called inside `updateCard` (the lock is not reentrant). With an
+ * approval already present the call is a pure hash check: a resume in
  * `implementing` must not reset phase/status or rewrite the card.
  */
 export function approveSpec(
@@ -606,43 +850,60 @@ export function approveSpec(
   mode: CardApprovalMode,
 ): CardSnapshot {
   validateCard(snapshot.card);
-  const card = snapshot.card;
-  if (card.status === "cancelled") {
-    throw new CardCheckpointError("invalid_checkpoint", "cancelled card cannot approve a SPEC");
-  }
-  if (card.status === "succeeded") {
-    throw new CardCheckpointError("invalid_checkpoint", "closed card cannot approve a SPEC");
-  }
+  const projectDir = projectDirFromCardDir(cardDir);
+  const { stackRun, taskId } = snapshot.card;
 
-  if (card.approval !== undefined) {
-    const hash = hashBytes(readSpecBytes(cardDir));
-    if (hash !== card.approval.hash) {
-      throw new CardCheckpointError(
-        "invalid_checkpoint",
-        "SPEC.md changed after approval; restore it or reset the stack",
-      );
-    }
-    return snapshot;
-  }
+  return withCardLock(
+    projectDir,
+    stackRun,
+    taskId,
+    (current) => {
+      if (current === undefined) {
+        throw new CardConflictError(
+          `${cardFileInDir(cardDir)} disappeared before approval`,
+        );
+      }
+      const card = current.card;
+      if (card.status === "cancelled") {
+        throw new CardCheckpointError("invalid_checkpoint", "cancelled card cannot approve a SPEC");
+      }
+      if (card.status === "succeeded") {
+        throw new CardCheckpointError("invalid_checkpoint", "closed card cannot approve a SPEC");
+      }
 
-  const original = readSpecBytes(cardDir);
-  const originalText = original.toString("utf-8");
-  if (originalText.trim().length === 0) {
-    throw new CardCheckpointError("invalid_checkpoint", "SPEC.md is empty");
-  }
-  const confirmed = confirmSpecStatus(originalText);
-  if (confirmed !== originalText) {
-    writeAtomic(path.join(cardDir, "SPEC.md"), confirmed);
-  }
-  const bytes = fs.readFileSync(path.join(cardDir, "SPEC.md"));
-  const hash = hashBytes(bytes);
+      if (card.approval !== undefined) {
+        const hash = hashBytes(readSpecBytes(cardDir));
+        if (hash !== card.approval.hash) {
+          throw new CardCheckpointError(
+            "invalid_checkpoint",
+            "SPEC.md changed after approval; restore it or reset the stack",
+          );
+        }
+        // No write: the caller's snapshot is byte-identical to the file.
+        return snapshot;
+      }
 
-  const next: CardCheckpoint = {
-    ...card,
-    spec: { path: "SPEC.md", hash },
-    approval: { hash, approvedAt: new Date().toISOString(), mode },
-    phase: "planning",
-    status: "running",
-  };
-  return writeCardFile(cardFileInDir(cardDir), next, snapshot.fileHash);
+      const original = readSpecBytes(cardDir);
+      const originalText = original.toString("utf-8");
+      if (originalText.trim().length === 0) {
+        throw new CardCheckpointError("invalid_checkpoint", "SPEC.md is empty");
+      }
+      const confirmed = confirmSpecStatus(originalText);
+      if (confirmed !== originalText) {
+        writeAtomic(path.join(cardDir, "SPEC.md"), confirmed);
+      }
+      const bytes = fs.readFileSync(path.join(cardDir, "SPEC.md"));
+      const hash = hashBytes(bytes);
+
+      const next: CardCheckpoint = {
+        ...card,
+        spec: { path: "SPEC.md", hash },
+        approval: { hash, approvedAt: new Date().toISOString(), mode },
+        phase: "planning",
+        status: "running",
+      };
+      return writeCardFile(cardFileInDir(cardDir), next, current.fileHash);
+    },
+    { expectedFileHash: snapshot.fileHash },
+  );
 }

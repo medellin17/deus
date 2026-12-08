@@ -15,6 +15,7 @@ import {
   approveSpec,
   cardDirFor,
   cardFile,
+  cardLockPath,
   initCard,
   readCard,
   writeCard,
@@ -1724,71 +1725,179 @@ void describe("board CLI", () => {
     assert.equal(readCard(dir, stackRun, taskId)?.card.status, "cancelled");
   });
 
-  void it("cancel rejects running, claimed and review stack cards before writing", () => {
-    const runningDir = tempDir();
-    const running = createAttachedStackTask(runningDir, "running");
-    initCard(runningDir, {
-      stackRun: running.stackRun ?? "run-clistack",
-      taskId: running.taskId,
+  void it("cancel running as the lead or with the claim token tombstones the card", () => {
+    const leadDir = tempDir();
+    const leadTask = createAttachedStackTask(leadDir, "running");
+    initCard(leadDir, {
+      taskId: leadTask.taskId,
+      stackRun: leadTask.stackRun,
       flow: "stack",
       attempt: 1,
     });
-    const runningCancel = cli([
+    const leadCancel = cli([
       "--board-task",
       "cancel",
       "--board-id",
-      running.taskId,
+      leadTask.taskId,
       "--cwd",
-      runningDir,
+      leadDir,
     ]);
-    assert.equal(runningCancel.code, 1, runningCancel.stderr);
-    assert.match(
-      runningCancel.stderr,
-      /error: invalid_transition: cannot cancel a stack card in status running/,
-    );
-    assert.equal(taskRow(runningDir, running.taskId).status, "running");
+    assert.equal(leadCancel.code, 0, leadCancel.stderr);
+    assert.equal(taskRow(leadDir, leadTask.taskId).status, "cancelled");
+    assert.equal(taskRow(leadDir, leadTask.taskId).stackRun, leadTask.stackRun);
     assert.equal(
-      readCard(runningDir, running.stackRun ?? "run-clistack", running.taskId)?.card.status,
-      "running",
+      readCard(leadDir, leadTask.stackRun, leadTask.taskId)?.card.status,
+      "cancelled",
     );
 
-    const claimedDir = tempDir();
-    const claimedBoard = openBoard(claimedDir);
-    const teamId = mainTeamId(claimedBoard);
-    const claimedId = claimedBoard.createTask({
-      teamId,
-      title: "claimed stack",
+    const ownerDir = tempDir();
+    const ownerTask = createAttachedStackTask(ownerDir, "running");
+    initCard(ownerDir, {
+      taskId: ownerTask.taskId,
+      stackRun: ownerTask.stackRun,
+      flow: "stack",
+      attempt: 1,
+    });
+    const ownerCancel = cli([
+      "--board-task",
+      "cancel",
+      "--board-id",
+      ownerTask.taskId,
+      "--board-actor",
+      "worker",
+      "--board-token",
+      ownerTask.token,
+      "--cwd",
+      ownerDir,
+    ]);
+    assert.equal(ownerCancel.code, 0, ownerCancel.stderr);
+    assert.equal(taskRow(ownerDir, ownerTask.taskId).status, "cancelled");
+    assert.equal(
+      readCard(ownerDir, ownerTask.stackRun, ownerTask.taskId)?.card.status,
+      "cancelled",
+    );
+  });
+
+  void it("cancel running rejects a non-owner without the claim token", () => {
+    const dir = tempDir();
+    const { taskId, stackRun } = createAttachedStackTask(dir, "running");
+    initCard(dir, { taskId, stackRun, flow: "stack", attempt: 1 });
+
+    const result = cli([
+      "--board-task",
+      "cancel",
+      "--board-id",
+      taskId,
+      "--board-actor",
+      "stranger",
+      "--cwd",
+      dir,
+    ]);
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /error: not_owner/);
+    assert.equal(taskRow(dir, taskId).status, "running");
+    assert.equal(readCard(dir, stackRun, taskId)?.card.status, "running");
+  });
+
+  void it("cancel claimed without a stack run or card only cancels the board", () => {
+    const noRunDir = tempDir();
+    const noRunBoard = openBoard(noRunDir);
+    const noRunTeam = mainTeamId(noRunBoard);
+    const noRunId = noRunBoard.createTask({
+      teamId: noRunTeam,
+      title: "claimed stack without run",
       goal: "g",
       actor: "lead",
       flow: "stack",
     }).boardTaskId;
-    claimedBoard.claim(claimedId, "lead");
-    claimedBoard.close();
-    const claimedCancel = cli([
-      "--board-task",
-      "cancel",
-      "--board-id",
-      claimedId,
-      "--cwd",
-      claimedDir,
-    ]);
-    assert.equal(claimedCancel.code, 1, claimedCancel.stderr);
-    assert.match(claimedCancel.stderr, /status claimed/);
-    assert.equal(taskRow(claimedDir, claimedId).status, "claimed");
+    noRunBoard.claim(noRunId, "lead");
+    noRunBoard.close();
 
-    const reviewDir = tempDir();
-    const review = createAttachedStackTask(reviewDir, "review");
-    const reviewCancel = cli([
+    const noRunCancel = cli([
       "--board-task",
       "cancel",
       "--board-id",
-      review.taskId,
+      noRunId,
       "--cwd",
-      reviewDir,
+      noRunDir,
     ]);
-    assert.equal(reviewCancel.code, 1, reviewCancel.stderr);
-    assert.match(reviewCancel.stderr, /status review/);
-    assert.equal(taskRow(reviewDir, review.taskId).status, "review");
+    assert.equal(noRunCancel.code, 0, noRunCancel.stderr);
+    assert.equal(taskRow(noRunDir, noRunId).status, "cancelled");
+    assert.equal(taskRow(noRunDir, noRunId).stackRun, undefined);
+    assert.equal(fs.existsSync(cardFile(noRunDir, "run-clistack", noRunId)), false);
+
+    const noCardDir = tempDir();
+    const { taskId, stackRun } = createAttachedStackTask(noCardDir, "blocked");
+    const noCardBoard = openBoard(noCardDir);
+    noCardBoard.retry(taskId, "lead");
+    noCardBoard.claim(taskId, "lead");
+    noCardBoard.close();
+    assert.equal(taskRow(noCardDir, taskId).status, "claimed");
+    assert.equal(taskRow(noCardDir, taskId).stackRun, stackRun);
+
+    const noCardCancel = cli([
+      "--board-task",
+      "cancel",
+      "--board-id",
+      taskId,
+      "--cwd",
+      noCardDir,
+    ]);
+    assert.equal(noCardCancel.code, 0, noCardCancel.stderr);
+    assert.equal(taskRow(noCardDir, taskId).status, "cancelled");
+    assert.equal(taskRow(noCardDir, taskId).stackRun, stackRun);
+    assert.equal(fs.existsSync(cardFile(noCardDir, stackRun, taskId)), false);
+  });
+
+  void it("cancel claimed with a checkpoint writes the tombstone", () => {
+    const dir = tempDir();
+    const { taskId, stackRun } = createAttachedStackTask(dir, "blocked");
+    const board = openBoard(dir);
+    board.retry(taskId, "lead");
+    board.claim(taskId, "lead");
+    board.close();
+    assert.equal(taskRow(dir, taskId).status, "claimed");
+    initCard(dir, { taskId, stackRun, flow: "stack", attempt: 1 });
+
+    const result = cli(["--board-task", "cancel", "--board-id", taskId, "--cwd", dir]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(taskRow(dir, taskId).status, "cancelled");
+    assert.equal(taskRow(dir, taskId).stackRun, stackRun);
+    assert.equal(readCard(dir, stackRun, taskId)?.card.status, "cancelled");
+  });
+
+  void it("cancel review turns succeeded into cancelled and keeps close-report bytes", () => {
+    const dir = tempDir();
+    const { taskId, stackRun } = createAttachedStackTask(dir, "review");
+    const created = initCard(dir, { taskId, stackRun, flow: "stack", attempt: 1 });
+    writeCard(
+      dir,
+      {
+        ...created.card,
+        phase: "closing",
+        status: "succeeded",
+        spec: { path: "SPEC.md", hash: "hash-1" },
+        approval: {
+          hash: "hash-1",
+          approvedAt: new Date(0).toISOString(),
+          mode: "human",
+        },
+        plan: { path: "PLAN.md", planJsonPath: "plan.json", hash: "hash-1" },
+      },
+      { expectFileHash: created.fileHash },
+    );
+    const report = path.join(cardDirFor(dir, stackRun, taskId), "close-report.md");
+    fs.writeFileSync(report, "# close\n\nverified evidence\n", "utf-8");
+    const before = fs.readFileSync(report);
+
+    const result = cli(["--board-task", "cancel", "--board-id", taskId, "--cwd", dir]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(taskRow(dir, taskId).status, "cancelled");
+    assert.equal(taskRow(dir, taskId).stackRun, stackRun);
+    const after = readCard(dir, stackRun, taskId);
+    assert.ok(after);
+    assert.equal(after.card.status, "cancelled");
+    assert.deepEqual(fs.readFileSync(report), before, "close-report.md stays byte-identical");
   });
 
   void it("lists the board actions and phase 2a flags in the help", () => {
@@ -2075,6 +2184,10 @@ void describe("board CLI", () => {
     assert.equal(schemaVersion(dir), versionBefore);
     assert.equal(countEvents(dir), eventsBefore);
     assert.deepEqual(fs.readFileSync(cardFile(dir, stackRun, taskId)), cardBefore);
+    assert.ok(
+      !fs.existsSync(cardLockPath(dir, stackRun, taskId)),
+      "--board must not create card.lock",
+    );
   });
 
   void it("--board reads a v6 board without migrating or showing stack fields", () => {

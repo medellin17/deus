@@ -13,7 +13,13 @@ import {
   writeCard,
   type CardCheckpoint,
 } from "../../v2/card-checkpoint.ts";
-import { runCardStack, type CardStackOptions, type CardStackResult } from "../../v2/card-stack.ts";
+import {
+  MAX_PHASE_TRANSITIONS,
+  phaseTransitionBudget,
+  runCardStack,
+  type CardStackOptions,
+  type CardStackResult,
+} from "../../v2/card-stack.ts";
 import { renderStackPlanMarkdown, validateStackPlan } from "../../v2/stack-plan.ts";
 import type { StackAgents } from "../../v2/roles.ts";
 import type { Executor, ExecutorInput, StepExecution } from "../../v2/types.ts";
@@ -27,6 +33,8 @@ const agents: StackAgents = {
   reviewer: "reviewer",
   implementer: "implementer",
   verifier: "verifier",
+  implementerLocal: "implementer-local",
+  implementerLocalModel: "test/local-model",
 };
 
 const tempDirs: string[] = [];
@@ -124,7 +132,10 @@ function draft(spec = "# SPEC: example\n\nBuild the example safely.", questions:
   return JSON.stringify({ spec_markdown: spec, questions });
 }
 
-function planText(cards = 1): string {
+function planText(
+  cards = 1,
+  kind: "mechanical" | "exploratory" = "mechanical",
+): string {
   return JSON.stringify({
     goal: "Ship the example safely",
     cards: Array.from({ length: cards }, (_, index) => ({
@@ -137,7 +148,7 @@ function planText(cards = 1): string {
       degradation: "Blocked without a safe change",
       checks: ["node --test"],
       rollback: "Revert the commit",
-      kind: "mechanical",
+      kind,
     })),
   });
 }
@@ -163,10 +174,13 @@ function verdictText(
   });
 }
 
-/** Phase-aware default: discover draft, planner plan, reviewer verdict. */
+/** Phase-aware default: discover draft, planner plan, reviewer verdict, close. */
 function defaultText(input: ExecutorInput): string {
   if (input.step.id === "plan") return planText();
   if (input.step.id === "plan-review") return verdictText();
+  if (input.step.id.startsWith("implement-")) return "Implemented the card.";
+  if (input.step.id.startsWith("verify-")) return verdictText();
+  if (input.step.id === "close") return "Closed the stack card.";
   return draft();
 }
 
@@ -240,17 +254,25 @@ function planningCard(dir: string): void {
   setCard(dir, { phase: "planning", status: "running" });
 }
 
-function writePlan(dir: string, cards = 1): { plan: unknown; markdown: string; hash: string } {
-  const plan = validateStackPlan(JSON.parse(planText(cards)));
+function writePlan(
+  dir: string,
+  cards = 1,
+  kind: "mechanical" | "exploratory" = "mechanical",
+): { plan: unknown; markdown: string; hash: string } {
+  const plan = validateStackPlan(JSON.parse(planText(cards, kind)));
   const markdown = renderStackPlanMarkdown(plan);
   writeFile(path.join(cardDir(dir), "PLAN.md"), markdown);
   writeFile(path.join(cardDir(dir), "plan.json"), `${JSON.stringify(plan, null, 2)}\n`);
   return { plan, markdown, hash: sha(markdown) };
 }
 
-function reviewCard(dir: string, cards = 1): { markdown: string; hash: string } {
+function reviewCard(
+  dir: string,
+  cards = 1,
+  kind: "mechanical" | "exploratory" = "mechanical",
+): { markdown: string; hash: string } {
   approvedAwaiting(dir);
-  const files = writePlan(dir, cards);
+  const files = writePlan(dir, cards, kind);
   setCard(dir, {
     phase: "plan_review",
     status: "running",
@@ -351,13 +373,14 @@ void describe("runCardStack discover", () => {
 
     const result = await runCardStack(options(dir, executor));
 
-    assert.strictEqual(executor.calls.length, 3);
+    assert.deepStrictEqual(executor.calls.slice(0, 3), ["discover", "plan", "plan-review"]);
+    assert.ok(executor.calls.includes("implement-card-1"));
     assert.deepStrictEqual(seen?.phase, "discover");
     assert.deepStrictEqual(seen?.status, "running");
     assert.match(executor.inputs[0].prompt, /Build the feature/);
     assert.match(executor.inputs[0].prompt, /Ship the smallest safe change/);
     assert.match(executor.inputs[0].prompt, /# SPEC/);
-    assert.strictEqual(result.status, "plan_accepted");
+    assert.strictEqual(result.status, "succeeded");
   });
 
   void it("auto-approves flow=stack with no questions and records usage", async () => {
@@ -373,10 +396,10 @@ void describe("runCardStack discover", () => {
     const result = await runCardStack(options(dir, executor));
     const card = readSnapshot(dir);
 
-    assert.strictEqual(result.status, "plan_accepted");
-    // Auto-approval continues into planning/review in the same run (SPEC S2).
-    assert.strictEqual(card.phase, "implementing");
-    assert.strictEqual(card.status, "blocked");
+    assert.strictEqual(result.status, "succeeded");
+    // Auto-approval continues into planning/review and then the card cycle.
+    assert.strictEqual(card.phase, "closing");
+    assert.strictEqual(card.status, "succeeded");
     assert.strictEqual(card.approval?.mode, "auto");
     assert.strictEqual(card.spec?.hash, card.approval?.hash);
     assert.deepStrictEqual(card.questions, []);
@@ -386,6 +409,9 @@ void describe("runCardStack discover", () => {
         ["architect", "discover", `${STACK_RUN}/${TASK_ID}/1`],
         ["planner", "planning", `${STACK_RUN}/${TASK_ID}/2`],
         ["reviewer", "plan_review", `${STACK_RUN}/${TASK_ID}/3`],
+        ["implementer", "implementing", `${STACK_RUN}/${TASK_ID}/4`],
+        ["verifier", "verifying", `${STACK_RUN}/${TASK_ID}/5`],
+        ["implementer", "closing", `${STACK_RUN}/${TASK_ID}/6`],
       ],
     );
     for (const entry of card.usage) {
@@ -395,6 +421,32 @@ void describe("runCardStack discover", () => {
     }
     assert.ok(fs.existsSync(path.join(cardDir(dir), "discover-attempt-1.md")));
     assert.ok(fs.existsSync(path.join(cardDir(dir), "SPEC.md")));
+    assert.ok(fs.existsSync(path.join(cardDir(dir), "card-01-card-1-diff.md")));
+    assert.ok(fs.existsSync(path.join(cardDir(dir), "card-01-card-1-verification.md")));
+    assert.ok(fs.existsSync(path.join(cardDir(dir), "close-report.md")));
+  });
+
+  void it("keeps cancelled and appends usage when the card is cancelled mid-session", async () => {
+    const dir = project();
+    init(dir);
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "discover") {
+        const current = readCard(dir, STACK_RUN, TASK_ID);
+        assert.ok(current);
+        writeCard(dir, { ...current.card, status: "cancelled" }, {
+          expectFileHash: current.fileHash,
+        });
+      }
+      return ok(input, defaultText(input));
+    });
+
+    await runCardStack(options(dir, executor));
+    const card = readSnapshot(dir);
+
+    // The usage append re-reads under the lock and must not resurrect `running`.
+    assert.strictEqual(card.status, "cancelled");
+    assert.strictEqual(card.usage.length, 1);
+    assert.strictEqual(card.usage[0]?.role, "architect");
   });
 
   void it("parks flow=stack with questions in awaiting_spec", async () => {
@@ -514,10 +566,10 @@ void describe("runCardStack adoption", () => {
     const result = await runCardStack(options(dir, executor));
     const card = readSnapshot(dir);
 
-    assert.strictEqual(result.status, "plan_accepted");
-    assert.deepStrictEqual(executor.calls, ["plan", "plan-review"]);
-    assert.strictEqual(card.phase, "implementing");
-    assert.strictEqual(card.status, "blocked");
+    assert.strictEqual(result.status, "succeeded");
+    assert.deepStrictEqual(executor.calls.slice(0, 2), ["plan", "plan-review"]);
+    assert.strictEqual(card.phase, "closing");
+    assert.strictEqual(card.status, "succeeded");
     assert.strictEqual(card.approval?.mode, "auto");
     assert.strictEqual(
       fs.readFileSync(path.join(cardDir(dir), "SPEC.md"), "utf-8"),
@@ -535,9 +587,9 @@ void describe("runCardStack adoption", () => {
 
     const result = await runCardStack(options(dir, executor));
 
-    assert.strictEqual(result.status, "plan_accepted");
-    assert.deepStrictEqual(executor.calls, ["plan", "plan-review"]);
-    assert.strictEqual(readSnapshot(dir).phase, "implementing");
+    assert.strictEqual(result.status, "succeeded");
+    assert.deepStrictEqual(executor.calls.slice(0, 2), ["plan", "plan-review"]);
+    assert.strictEqual(readSnapshot(dir).phase, "closing");
   });
 
   void it("adopts questions into awaiting_spec without a session", async () => {
@@ -619,8 +671,8 @@ void describe("runCardStack resume and later phases", () => {
     const result = await runCardStack(options(dir, executor));
 
     assert.strictEqual(seen?.status, "running");
-    assert.strictEqual(result.status, "plan_accepted");
-    assert.deepStrictEqual(executor.calls, ["discover", "plan", "plan-review"]);
+    assert.strictEqual(result.status, "succeeded");
+    assert.deepStrictEqual(executor.calls.slice(0, 3), ["discover", "plan", "plan-review"]);
   });
 
   void it("normalizes an interrupted planning card and resumes planning", async () => {
@@ -632,10 +684,10 @@ void describe("runCardStack resume and later phases", () => {
     const result = await runCardStack(options(dir, executor));
     const card = readSnapshot(dir);
 
-    assert.strictEqual(result.status, "plan_accepted");
-    assert.strictEqual(card.phase, "implementing");
-    assert.strictEqual(card.status, "blocked");
-    assert.deepStrictEqual(executor.calls, ["plan", "plan-review"]);
+    assert.strictEqual(result.status, "succeeded");
+    assert.strictEqual(card.phase, "closing");
+    assert.strictEqual(card.status, "succeeded");
+    assert.deepStrictEqual(executor.calls.slice(0, 2), ["plan", "plan-review"]);
   });
 
   void it("normalizes approval in awaiting_spec into planning and review", async () => {
@@ -646,10 +698,10 @@ void describe("runCardStack resume and later phases", () => {
     const result = await runCardStack(options(dir, executor));
     const card = readSnapshot(dir);
 
-    assert.strictEqual(result.status, "plan_accepted");
-    assert.strictEqual(card.phase, "implementing");
-    assert.strictEqual(card.status, "blocked");
-    assert.deepStrictEqual(executor.calls, ["plan", "plan-review"]);
+    assert.strictEqual(result.status, "succeeded");
+    assert.strictEqual(card.phase, "closing");
+    assert.strictEqual(card.status, "succeeded");
+    assert.deepStrictEqual(executor.calls.slice(0, 2), ["plan", "plan-review"]);
   });
 
   void it("blocks an approval whose SPEC bytes changed", async () => {
@@ -665,28 +717,26 @@ void describe("runCardStack resume and later phases", () => {
     assert.strictEqual(executor.calls.length, 0);
   });
 
-  void it("returns plan_accepted for implementing/running and marks it blocked", async () => {
+  void it("resumes implementing/running and runs the accepted plan to succeeded", async () => {
     const dir = project();
-    const spec = "# SPEC: implementing\n";
-    const specHash = sha(spec);
-    writeFile(path.join(cardDir(dir), "SPEC.md"), spec);
-    writeRawCard(
-      dir,
-      baseCard({
-        phase: "implementing",
-        status: "running",
-        spec: { path: "SPEC.md", hash: specHash },
-        approval: { hash: specHash, approvedAt: new Date(0).toISOString(), mode: "auto" },
-        plan: { path: "PLAN.md", planJsonPath: "plan.json", hash: sha("plan") },
-      }),
-    );
+    approvedAwaiting(dir);
+    const files = writePlan(dir, 1);
+    setCard(dir, {
+      phase: "implementing",
+      status: "running",
+      plan: { path: "PLAN.md", planJsonPath: "plan.json", hash: files.hash },
+    });
     const executor = new FakeExecutor();
 
     const result = await runCardStack(options(dir, executor));
 
-    assert.strictEqual(result.status, "plan_accepted");
-    assert.strictEqual(readSnapshot(dir).status, "blocked");
-    assert.strictEqual(executor.calls.length, 0);
+    assert.strictEqual(result.status, "succeeded");
+    assert.strictEqual(readSnapshot(dir).phase, "closing");
+    assert.deepStrictEqual(executor.calls.slice(0, 3), [
+      "implement-card-1",
+      "verify-card-1",
+      "close",
+    ]);
   });
 
   void it("blocks implementing without approval or plan", async () => {
@@ -701,6 +751,117 @@ void describe("runCardStack resume and later phases", () => {
   });
 });
 
+void describe("runCardStack C6 hash guard", () => {
+  function implementingCard(dir: string): { markdown: string; hash: string } {
+    const files = reviewCard(dir);
+    setCard(dir, {
+      phase: "implementing",
+      status: "running",
+      plan: { path: "PLAN.md", planJsonPath: "plan.json", hash: files.hash },
+    });
+    return files;
+  }
+
+  void it("blocks the implementer when SPEC.md changed after approval", async () => {
+    const dir = project();
+    implementingCard(dir);
+    writeFile(path.join(cardDir(dir), "SPEC.md"), "# SPEC: edited after approval\n");
+    const executor = new FakeExecutor();
+
+    const result = await runCardStack(options(dir, executor));
+
+    assert.strictEqual(result.status, "blocked");
+    assert.match(result.error ?? "", /SPEC\.md changed after approval/);
+    assert.strictEqual(executor.calls.length, 0, "no implementer session starts");
+    assert.strictEqual(readSnapshot(dir).status, "blocked");
+  });
+
+  void it("blocks the verifier when PLAN.md changed during implementation", async () => {
+    const dir = project();
+    reviewCard(dir);
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") {
+        writeFile(path.join(cardDir(dir), "PLAN.md"), "# PLAN: tampered\n");
+      }
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(options(dir, executor));
+
+    assert.strictEqual(result.status, "blocked");
+    assert.match(result.error ?? "", /PLAN\.md/);
+    assert.deepStrictEqual(executor.calls, ["plan-review", "implement-card-1"]);
+    assert.strictEqual(readSnapshot(dir).status, "blocked");
+  });
+
+  void it("blocks the verifier when plan.json no longer matches PLAN.md", async () => {
+    const dir = project();
+    reviewCard(dir);
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") {
+        const other = validateStackPlan(JSON.parse(planText(2)));
+        writeFile(
+          path.join(cardDir(dir), "plan.json"),
+          `${JSON.stringify(other, null, 2)}\n`,
+        );
+      }
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(options(dir, executor));
+
+    assert.strictEqual(result.status, "blocked");
+    assert.match(result.error ?? "", /does not match/);
+    assert.deepStrictEqual(executor.calls, ["plan-review", "implement-card-1"]);
+    assert.strictEqual(readSnapshot(dir).status, "blocked");
+  });
+
+  void it("blocks the closing session when SPEC.md changed before close", async () => {
+    const dir = project();
+    const files = reviewCard(dir);
+    setCard(dir, {
+      phase: "closing",
+      status: "running",
+      plan: { path: "PLAN.md", planJsonPath: "plan.json", hash: files.hash },
+    });
+    writeFile(path.join(cardDir(dir), "SPEC.md"), "# SPEC: edited before close\n");
+    const executor = new FakeExecutor();
+
+    const result = await runCardStack(options(dir, executor));
+
+    assert.strictEqual(result.status, "blocked");
+    assert.match(result.error ?? "", /SPEC\.md changed after approval/);
+    assert.strictEqual(executor.calls.length, 0, "no closing session starts");
+    assert.strictEqual(readSnapshot(dir).status, "blocked");
+  });
+
+  void it("retries after the approved SPEC bytes are restored", async () => {
+    const dir = project();
+    implementingCard(dir);
+    const specFile = path.join(cardDir(dir), "SPEC.md");
+    const approved = fs.readFileSync(specFile, "utf-8");
+    writeFile(specFile, "# SPEC: edited\n");
+
+    const firstExecutor = new FakeExecutor();
+    const first = await runCardStack(options(dir, firstExecutor));
+    assert.strictEqual(first.status, "blocked");
+    assert.strictEqual(readSnapshot(dir).status, "blocked");
+    assert.strictEqual(firstExecutor.calls.length, 0);
+
+    writeFile(specFile, approved);
+    const secondExecutor = new FakeExecutor();
+    const second = await runCardStack(options(dir, secondExecutor));
+
+    assert.strictEqual(second.status, "succeeded");
+    assert.deepStrictEqual(secondExecutor.calls, [
+      "implement-card-1",
+      "verify-card-1",
+      "close",
+    ]);
+    assert.strictEqual(readSnapshot(dir).status, "succeeded");
+  });
+});
+
 void describe("runCardStack planning", () => {
   void it("accepts a 1..8 card plan and writes deterministic PLAN files", async () => {
     const dir = project();
@@ -712,16 +873,16 @@ void describe("runCardStack planning", () => {
     const markdown = fs.readFileSync(path.join(cardDir(dir), "PLAN.md"), "utf-8");
     const json = fs.readFileSync(path.join(cardDir(dir), "plan.json"), "utf-8");
 
-    assert.strictEqual(result.status, "plan_accepted");
-    assert.strictEqual(card.phase, "implementing");
-    assert.strictEqual(card.status, "blocked");
+    assert.strictEqual(result.status, "succeeded");
+    assert.strictEqual(card.phase, "closing");
+    assert.strictEqual(card.status, "succeeded");
     assert.strictEqual(card.planRework, 0);
     assert.strictEqual(card.planLimitRework, false);
     assert.strictEqual(card.plan?.hash, sha(markdown));
     assert.strictEqual(markdown, renderStackPlanMarkdown(validateStackPlan(JSON.parse(json))));
-    assert.deepStrictEqual(executor.calls, ["plan", "plan-review"]);
+    assert.deepStrictEqual(executor.calls.slice(0, 2), ["plan", "plan-review"]);
     assert.deepStrictEqual(
-      card.usage.map((entry) => [entry.role, entry.phase, entry.attempt]),
+      card.usage.slice(0, 2).map((entry) => [entry.role, entry.phase, entry.attempt]),
       [
         ["planner", "planning", 1],
         ["reviewer", "plan_review", 1],
@@ -741,8 +902,8 @@ void describe("runCardStack planning", () => {
     const result = await runCardStack(options(dir, executor));
     const card = readSnapshot(dir);
 
-    assert.strictEqual(result.status, "plan_accepted");
-    assert.strictEqual(card.phase, "implementing");
+    assert.strictEqual(result.status, "succeeded");
+    assert.strictEqual(card.phase, "closing");
     assert.strictEqual(card.planLimitRework, false);
     assert.strictEqual(JSON.parse(fs.readFileSync(path.join(cardDir(dir), "plan.json"), "utf-8")).cards.length, 8);
   });
@@ -794,10 +955,10 @@ void describe("runCardStack planning", () => {
     const result = await runCardStack(options(dir, executor));
     const card = readSnapshot(dir);
 
-    assert.strictEqual(result.status, "plan_accepted");
-    assert.deepStrictEqual(executor.calls, ["plan-review"]);
+    assert.strictEqual(result.status, "succeeded");
+    assert.deepStrictEqual(executor.calls.slice(0, 1), ["plan-review"]);
     assert.strictEqual(card.plan?.hash, files.hash);
-    assert.strictEqual(card.phase, "implementing");
+    assert.strictEqual(card.phase, "closing");
   });
 
   void it("blocks when only one of PLAN.md/plan.json exists in planning", async () => {
@@ -829,8 +990,8 @@ void describe("runCardStack planning", () => {
     const executor = new FakeExecutor();
     const second = await runCardStack(options(dir, executor));
 
-    assert.strictEqual(second.status, "plan_accepted");
-    assert.deepStrictEqual(executor.calls, ["plan", "plan-review"]);
+    assert.strictEqual(second.status, "succeeded");
+    assert.deepStrictEqual(executor.calls.slice(0, 2), ["plan", "plan-review"]);
   });
 });
 
@@ -850,13 +1011,18 @@ void describe("runCardStack plan_review", () => {
     const result = await runCardStack(options(dir, executor));
     const card = readSnapshot(dir);
 
-    assert.strictEqual(result.status, "plan_accepted");
-    assert.strictEqual(card.phase, "implementing");
-    assert.strictEqual(card.status, "blocked");
+    assert.strictEqual(result.status, "succeeded");
+    assert.strictEqual(card.phase, "closing");
+    assert.strictEqual(card.status, "succeeded");
     assert.strictEqual(card.planRework, 1);
     assert.strictEqual(card.planLimitRework, false);
     assert.strictEqual(card.planFeedback, undefined);
-    assert.deepStrictEqual(executor.calls, ["plan", "plan-review", "plan", "plan-review"]);
+    assert.deepStrictEqual(executor.calls.slice(0, 4), [
+      "plan",
+      "plan-review",
+      "plan",
+      "plan-review",
+    ]);
     assert.ok(fs.existsSync(path.join(cardDir(dir), "plan-review-attempt-2.md")));
   });
 
@@ -957,7 +1123,7 @@ void describe("runCardStack plan_review", () => {
     assert.strictEqual(readSnapshot(dir).phase, "plan_review");
   });
 
-  void it("accepts one card write to implementing/blocked and stays terminal on rerun", async () => {
+  void it("runs the accepted plan to succeeded and stays terminal on rerun", async () => {
     const dir = project();
     reviewCard(dir);
     const executor = new FakeExecutor();
@@ -965,20 +1131,15 @@ void describe("runCardStack plan_review", () => {
     const first = await runCardStack(options(dir, executor));
     const card = readSnapshot(dir);
 
-    assert.strictEqual(first.status, "plan_accepted");
-    assert.strictEqual(card.phase, "implementing");
-    assert.strictEqual(card.status, "blocked");
+    assert.strictEqual(first.status, "succeeded");
+    assert.strictEqual(card.phase, "closing");
+    assert.strictEqual(card.status, "succeeded");
+    const calls = executor.calls.length;
 
     const second = await runCardStack(options(dir, executor));
-    assert.strictEqual(second.status, "plan_accepted");
-    assert.strictEqual(executor.calls.length, 1);
-    assert.strictEqual(readSnapshot(dir).phase, "implementing");
-
-    setCard(dir, { status: "running" });
-    const third = await runCardStack(options(dir, executor));
-    assert.strictEqual(third.status, "plan_accepted");
-    assert.strictEqual(readSnapshot(dir).status, "blocked");
-    assert.strictEqual(executor.calls.length, 1);
+    assert.strictEqual(second.status, "succeeded");
+    assert.strictEqual(executor.calls.length, calls, "a finished card opens no session");
+    assert.strictEqual(readSnapshot(dir).phase, "closing");
   });
 });
 
@@ -988,8 +1149,391 @@ void describe("CardStackResult shape", () => {
     init(dir);
     const executor = new FakeExecutor();
     const result: CardStackResult = await runCardStack(options(dir, executor));
-    assert.strictEqual(result.status, "plan_accepted");
-    assert.strictEqual(result.card?.phase, "implementing");
-    assert.strictEqual(result.card?.status, "blocked");
+    assert.strictEqual(result.status, "succeeded");
+    assert.strictEqual(result.card?.phase, "closing");
+    assert.strictEqual(result.card?.status, "succeeded");
+    assert.strictEqual(result.closing?.gate.status, "skipped");
+  });
+});
+
+function blockText(defect: "plan" | "needs-exploration" | "impossible" | "spec"): string {
+  return JSON.stringify({
+    status: "blocked",
+    defect,
+    card: "card-1",
+    evidence: ["file.ts:1 — fact"],
+    conflict: "card is not executable",
+    minimal_fix: "revise the card",
+  });
+}
+
+function revisedPlanText(what = "Revised the card body"): string {
+  const plan = JSON.parse(planText(1)) as { goal: string; cards: Array<Record<string, unknown>> };
+  plan.cards[0].what = what;
+  return JSON.stringify(plan);
+}
+
+void describe("runCardStack transition budget and full cycle", () => {
+  void it("computes floor 16 for one card and 72 for eight, capped at 128", () => {
+    assert.strictEqual(phaseTransitionBudget(1), 16);
+    assert.strictEqual(phaseTransitionBudget(8), 72);
+    assert.strictEqual(phaseTransitionBudget(100), MAX_PHASE_TRANSITIONS);
+    assert.strictEqual(MAX_PHASE_TRANSITIONS, 128);
+  });
+
+  void it("runs 2 cards sequentially to succeeded", async () => {
+    const dir = project();
+    reviewCard(dir, 2);
+    const executor = new FakeExecutor();
+
+    const result = await runCardStack(options(dir, executor));
+
+    assert.strictEqual(result.status, "succeeded");
+    assert.deepStrictEqual(
+      executor.calls.filter((id) => id !== "plan" && id !== "plan-review"),
+      ["implement-card-1", "verify-card-1", "implement-card-2", "verify-card-2", "close"],
+      "cards are strictly sequential",
+    );
+    assert.strictEqual(readSnapshot(dir).phase, "closing");
+    assert.strictEqual(readSnapshot(dir).status, "succeeded");
+  });
+
+  void it("runs 8 cards to succeeded without the transition limit", async () => {
+    const dir = project();
+    reviewCard(dir, 8);
+    const executor = new FakeExecutor();
+
+    const result = await runCardStack(options(dir, executor));
+
+    assert.strictEqual(result.status, "succeeded");
+    assert.ok(!/phase transition limit/.test(result.error ?? ""));
+    assert.strictEqual(readSnapshot(dir).currentCard, 7);
+    assert.strictEqual(readSnapshot(dir).phase, "closing");
+  });
+
+  void it("still trips the emergency cap with an injected budget of 3", async () => {
+    const dir = project();
+    reviewCard(dir, 1);
+    const executor = new FakeExecutor();
+
+    const result = await runCardStack(
+      options(dir, executor, { maxPhaseTransitions: 3 }),
+    );
+
+    assert.strictEqual(result.status, "blocked");
+    assert.match(result.error ?? "", /phase transition limit exceeded/);
+    assert.strictEqual(executor.calls.length, 3);
+  });
+});
+
+void describe("runCardStack card gates and rework", () => {
+  void it("retries the gate and records gateAttempt", async () => {
+    const dir = project();
+    reviewCard(dir, 1);
+    let implementations = 0;
+    let attemptAtVerify: number | undefined;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id.startsWith("implement-")) {
+        implementations += 1;
+        if (implementations >= 2) {
+          writeFile(path.join(dir, "ok.txt"), "ok");
+        }
+        return ok(input, "Implemented.");
+      }
+      if (input.step.id.startsWith("verify-")) {
+        attemptAtVerify = readSnapshot(dir).gateAttempt;
+      }
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(
+      options(dir, executor, {
+        checks: [{ name: "ok", command: "test -f ok.txt" }],
+        baseline: false,
+      }),
+    );
+
+    assert.strictEqual(result.status, "succeeded");
+    assert.strictEqual(implementations, 2);
+    assert.strictEqual(attemptAtVerify, 2);
+  });
+
+  void it("allows exactly one card rework after changes_requested", async () => {
+    const dir = project();
+    reviewCard(dir, 1);
+    let verifications = 0;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id.startsWith("verify-")) {
+        verifications += 1;
+        return ok(
+          input,
+          JSON.stringify({
+            verdict: "changes_requested",
+            defect: "code",
+            findings: [
+              {
+                severity: "major",
+                file: "src/x.ts",
+                problem: "regression",
+                required_change: "fix it",
+              },
+            ],
+            evidence: ["diff"],
+          }),
+        );
+      }
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(options(dir, executor));
+
+    assert.strictEqual(result.status, "blocked");
+    assert.match(result.error ?? "", /card rework limit reached/);
+    assert.strictEqual(verifications, 2);
+    assert.strictEqual(executor.calls.filter((id) => id.startsWith("implement-")).length, 2);
+    assert.strictEqual(readSnapshot(dir).cardRework, 1);
+  });
+
+  for (const defect of ["plan", "needs-exploration", "impossible"] as const) {
+    void it(`replans one card after a ${defect} block`, async () => {
+      const dir = project();
+      reviewCard(dir, 1);
+      let implementations = 0;
+      let planReworkAtSecondImplement: number | undefined;
+      const executor = new FakeExecutor((input) => {
+        if (input.step.id.startsWith("implement-")) {
+          implementations += 1;
+          if (implementations === 2) {
+            planReworkAtSecondImplement = readSnapshot(dir).cardPlanRework;
+          }
+          return implementations === 1
+            ? ok(input, blockText(defect))
+            : ok(input, "Implemented.");
+        }
+        if (input.step.id === "card-plan-card-1") return ok(input, revisedPlanText());
+        if (input.step.id === "card-plan-review-card-1") return ok(input, verdictText("pass"));
+        return ok(input, defaultText(input));
+      });
+
+      const result = await runCardStack(
+        options(dir, executor, {
+          task: { ...options(dir, executor).task, model: "test/model#high" },
+        }),
+      );
+
+      assert.strictEqual(result.status, "succeeded");
+      assert.strictEqual(implementations, 2);
+      assert.strictEqual(planReworkAtSecondImplement, 1);
+    });
+  }
+
+  void it("blocks immediately on a spec defect", async () => {
+    const dir = project();
+    reviewCard(dir, 1);
+    const executor = new FakeExecutor((input) =>
+      input.step.id.startsWith("implement-") ? ok(input, blockText("spec")) : ok(input, defaultText(input)),
+    );
+
+    const result = await runCardStack(
+      options(dir, executor, {
+        task: { ...options(dir, executor).task, model: "test/model#high" },
+      }),
+    );
+
+    assert.strictEqual(result.status, "blocked");
+    assert.strictEqual(readSnapshot(dir).cardPlanRework, 0);
+    assert.strictEqual(executor.calls.filter((id) => id.startsWith("implement-")).length, 1);
+  });
+
+  void it("escalates a local block to the paid implementer", async () => {
+    const dir = project();
+    reviewCard(dir, 1);
+    let implementations = 0;
+    const agentsSeen: string[] = [];
+    let escalatedAtPaid: boolean | undefined;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id.startsWith("implement-")) {
+        implementations += 1;
+        agentsSeen.push(input.step.agent);
+        if (implementations === 2) escalatedAtPaid = readSnapshot(dir).cardEscalated;
+        return implementations === 1
+          ? ok(input, blockText("needs-exploration"))
+          : ok(input, "Implemented.");
+      }
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(options(dir, executor));
+
+    assert.strictEqual(result.status, "succeeded");
+    assert.deepStrictEqual(agentsSeen, ["implementer-local", "implementer"]);
+    assert.strictEqual(escalatedAtPaid, true);
+  });
+
+  void it("Q5: board assignee/model affect only the implementer", async () => {
+    const dir = project();
+    reviewCard(dir, 1);
+    const seen: Array<{ id: string; agent: string; model?: string }> = [];
+    const executor = new FakeExecutor((input) => {
+      seen.push({ id: input.step.id, agent: input.step.agent, model: input.step.model });
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(
+      options(dir, executor, {
+        task: {
+          ...options(dir, executor).task,
+          assignee: "custom-agent",
+          model: "custom/model#high",
+        },
+      }),
+    );
+
+    assert.strictEqual(result.status, "succeeded");
+    const implement = seen.find((step) => step.id === "implement-card-1");
+    const verify = seen.find((step) => step.id === "verify-card-1");
+    assert.strictEqual(implement?.agent, "custom-agent");
+    assert.strictEqual(implement?.model, "custom/model#high");
+    assert.strictEqual(verify?.agent, "verifier");
+    assert.notStrictEqual(verify?.model, "custom/model#high");
+  });
+
+  void it("keeps cancelled and appends usage when cancelled mid-implement", async () => {
+    const dir = project();
+    reviewCard(dir, 1);
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id.startsWith("implement-")) {
+        const current = readCard(dir, STACK_RUN, TASK_ID);
+        assert.ok(current);
+        writeCard(dir, { ...current.card, status: "cancelled" }, {
+          expectFileHash: current.fileHash,
+        });
+      }
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(options(dir, executor));
+    const card = readSnapshot(dir);
+
+    assert.strictEqual(result.status, "cancelled");
+    assert.strictEqual(card.status, "cancelled");
+    assert.ok(card.usage.some((entry) => entry.role === "implementer"));
+    assert.strictEqual(card.phase, "implementing");
+  });
+});
+
+void describe("runCardStack implementer model routing (N4)", () => {
+  interface SeenStep {
+    id: string;
+    agent: string;
+    model?: string;
+  }
+
+  function recordingExecutor(seen: SeenStep[]): FakeExecutor {
+    return new FakeExecutor((input) => {
+      seen.push({ id: input.step.id, agent: input.step.agent, model: input.step.model });
+      return ok(input, defaultText(input));
+    });
+  }
+
+  void it("paid implementer and closing use the stack agent model", async () => {
+    const dir = project();
+    reviewCard(dir, 1, "exploratory");
+    const seen: SeenStep[] = [];
+    const executor = recordingExecutor(seen);
+
+    const result = await runCardStack(
+      options(dir, executor, {
+        runModel: "run/model#high",
+        agentModels: {
+          implementer: "impl/model#high",
+          verifier: "verify/model#high",
+        },
+      }),
+    );
+
+    assert.strictEqual(result.status, "succeeded");
+    const implement = seen.find((step) => step.id === "implement-card-1");
+    const close = seen.find((step) => step.id === "close");
+    assert.strictEqual(implement?.agent, "implementer");
+    assert.strictEqual(implement?.model, "impl/model#high");
+    assert.strictEqual(close?.agent, "implementer");
+    assert.strictEqual(close?.model, "impl/model#high");
+  });
+
+  void it("card model overrides the agent model and forces the paid implementer", async () => {
+    const dir = project();
+    reviewCard(dir, 1, "mechanical");
+    const seen: SeenStep[] = [];
+    const executor = recordingExecutor(seen);
+
+    const result = await runCardStack(
+      options(dir, executor, {
+        runModel: "run/model#high",
+        agentModels: { implementer: "impl/model#high" },
+        task: {
+          ...options(dir, executor).task,
+          model: "card/model#high",
+        },
+      }),
+    );
+
+    assert.strictEqual(result.status, "succeeded");
+    const implement = seen.find((step) => step.id === "implement-card-1");
+    assert.strictEqual(implement?.agent, "implementer");
+    assert.strictEqual(implement?.model, "card/model#high");
+    // Closing is not the card implementer: it keeps the stack agent model.
+    assert.strictEqual(seen.find((step) => step.id === "close")?.model, "impl/model#high");
+  });
+
+  void it("--model overrides card and agent models", async () => {
+    const dir = project();
+    reviewCard(dir, 1, "exploratory");
+    const seen: SeenStep[] = [];
+    const executor = recordingExecutor(seen);
+
+    const result = await runCardStack(
+      options(dir, executor, {
+        runModel: "run/model#high",
+        modelExplicit: true,
+        agentModels: { implementer: "impl/model#high" },
+        task: {
+          ...options(dir, executor).task,
+          model: "card/model#high",
+        },
+      }),
+    );
+
+    assert.strictEqual(result.status, "succeeded");
+    assert.strictEqual(
+      seen.find((step) => step.id === "implement-card-1")?.model,
+      "run/model#high",
+    );
+    assert.strictEqual(seen.find((step) => step.id === "close")?.model, "run/model#high");
+  });
+
+  void it("local implementer still uses implementerLocalModel", async () => {
+    const dir = project();
+    reviewCard(dir, 1, "mechanical");
+    const seen: SeenStep[] = [];
+    const executor = recordingExecutor(seen);
+
+    const result = await runCardStack(
+      options(dir, executor, {
+        runModel: "run/model#high",
+        agents: { ...agents, implementerLocalModel: "local/model#high" },
+        agentModels: {
+          implementer: "impl/model#high",
+          "implementer-local": "local/model#high",
+        },
+      }),
+    );
+
+    assert.strictEqual(result.status, "succeeded");
+    const implement = seen.find((step) => step.id === "implement-card-1");
+    assert.strictEqual(implement?.agent, "implementer-local");
+    assert.strictEqual(implement?.model, "local/model#high");
+    // Closing is always the stack implementer, never the local executor.
+    assert.strictEqual(seen.find((step) => step.id === "close")?.model, "impl/model#high");
   });
 });

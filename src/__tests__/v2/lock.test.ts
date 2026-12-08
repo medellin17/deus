@@ -6,10 +6,12 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 
 import {
+  acquireFileLock,
   acquireProjectLock,
   isAlive,
   projectLockPath,
   RunBusyError,
+  type LockOwner,
 } from "../../v2/lock.ts";
 
 const tempDirs: string[] = [];
@@ -54,6 +56,68 @@ void describe("isAlive", () => {
 
   void it("is alive for the current process", () => {
     assert.equal(isAlive(process.pid), true);
+  });
+});
+
+void describe("acquireFileLock", () => {
+  function busyError(): (owner: LockOwner | undefined, file: string) => Error {
+    return (owner, file) => new Error(`busy ${owner?.pid ?? "?"} (${file})`);
+  }
+
+  void it("creates the file, its parent directory and releases it", () => {
+    const file = path.join(tempDir(), "nested", "thing.lock");
+    const lock = acquireFileLock(file, { pid: process.pid, runId: "run-a" }, {
+      createBusyError: busyError(),
+      sameOwner: (disk, mine) => disk.pid === mine.pid && disk.runId === mine.runId,
+    });
+    try {
+      assert.ok(fs.existsSync(file));
+      const owner = JSON.parse(fs.readFileSync(file, "utf-8")) as { runId: string };
+      assert.equal(owner.runId, "run-a");
+    } finally {
+      lock.release();
+    }
+    assert.equal(fs.existsSync(file), false);
+  });
+
+  void it("takes over a dead owner and refuses a live one without waiting", () => {
+    const file = path.join(tempDir(), "thing.lock");
+    const child = spawnSync(process.execPath, ["-e", ""]);
+    fs.writeFileSync(file, `${JSON.stringify({ pid: child.pid, runId: "run-dead" })}\n`);
+
+    const lock = acquireFileLock(file, { pid: process.pid, runId: "run-new" }, {
+      createBusyError: busyError(),
+    });
+    try {
+      assert.equal(lock.tookOverStale, true);
+      const owner = JSON.parse(fs.readFileSync(file, "utf-8")) as { runId: string };
+      assert.equal(owner.runId, "run-new");
+
+      const started = Date.now();
+      assert.throws(
+        () =>
+          acquireFileLock(file, { pid: process.pid, runId: "run-again" }, {
+            createBusyError: busyError(),
+          }),
+        /busy/,
+      );
+      assert.ok(Date.now() - started < 1000);
+    } finally {
+      lock.release();
+    }
+  });
+
+  void it("does not release a lock rewritten by another owner", () => {
+    const file = path.join(tempDir(), "thing.lock");
+    const lock = acquireFileLock(file, { pid: process.pid, runId: "run-a" }, {
+      createBusyError: busyError(),
+      sameOwner: (disk, mine) => disk.pid === mine.pid && disk.runId === mine.runId,
+    });
+    fs.writeFileSync(file, `${JSON.stringify({ pid: process.pid, runId: "run-other" })}\n`);
+
+    lock.release();
+
+    assert.ok(fs.existsSync(file));
   });
 });
 

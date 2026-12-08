@@ -587,7 +587,7 @@ runner сохраняет SPEC/PLAN, а reviewer/verifier получают read-
 и `awaiting_spec` — человеческая пауза: карточка ждёт спецификацию, а не исполнителя,
 и `--team-run` её не берёт.
 У задачи есть `flow`: `session` (по умолчанию, прежний путь team) или
-`stack`/`stack_strict` (внутренний mini-stack, phase 2a). `flow=session` не получает
+`stack`/`stack_strict` (внутренний mini-stack, phase 2b). `flow=session` не получает
 `stack_run` и `card.json`.
 `running → done` запрещён: результат обязан пройти `review`, а в `done` задачу переводит
 только пройденный gate (`verification.status = passed`). Доска сама проверки не запускает:
@@ -612,7 +612,7 @@ runner сохраняет SPEC/PLAN, а reviewer/verifier получают read-
 `--board-task spec-ready` (и возвращает задачу в `backlog`).
 
 Схема: `board.db` — SQLite v7. v6 добавил в `CHECK(board_tasks.status)` только
-`awaiting_spec`. v7 (phase 2a) — отдельный rebuild `board_tasks`: колонки
+`awaiting_spec`. v7 — отдельный rebuild `board_tasks`: колонки
 `flow TEXT NOT NULL DEFAULT 'session' CHECK(flow IN ('session','stack','stack_strict'))`
 и `stack_run TEXT NULL` (run id `run-…`, не JSON; не уникален — несколько карточек
 могут ссылаться на один run), плюс partial index по `stack_run`. Все существующие
@@ -713,12 +713,15 @@ exit 0; битый card — `stack: invalid`, тоже warning и exit 0. `appro
 (`note [actor, дата]: текст`). Если в команде только `awaiting_spec`-задачи,
 печатается только блок `awaiting spec`; `(no tasks)` — только когда задач нет вообще.
 
-### Stack-карточки: `flow`, `card.json` и resume (phase 2a)
+### Stack-карточки: `flow`, `card.json` и resume (phase 2b)
 
 Stack-карточка — обычная задача доски с `flow=stack|stack_strict`; `--team-run`
 делает claim, worktree и `start`, а дальше фазы mini-stack ведёт `card-stack`.
-Phase 2a доводит карточку до принятого PLAN и осознанно останавливается:
-`implementing`/`verifying`/`closing`, внешний merge и cost reconciliation — 2b/2c.
+Phase 2b проходит путь `discover → planning → plan_review → implementing →
+verifying → closing` и отдаёт закрытую карточку внешнему пути team:
+`commitWorktree` → `mergeBranch` → post-merge gate → `submit` → `accept`.
+Staging-останова больше нет; cost reconciliation и live-CLI `flow=stack` —
+2c.
 
 Checkpoint лежит в `.deus/runs/<stackRun>/<taskId>/`:
 `card.json`, `SPEC.md`, `PLAN.md`, `plan.json`, discover/plan/plan-review артефакты.
@@ -735,9 +738,14 @@ rework и append-only `usage`. `phase` — только незавершённы
 - Писатель ровно один — `card-checkpoint`. `Board` остаётся единственным писателем
   статусов доски и `card.json` не читает; team только переводит результат фазы в
   переход доски. `card.json` не попадает в worktree.
+- Read-modify-write идёт под per-card межпроцессным lock `card.lock` рядом с
+  `card.json`: живой owner ждётся, мёртвый перехватывается по pid, чужой или
+  нечитаемый owner — отказ. Lock не реентрантный и держится только на короткую
+  запись, не на сессию, gate или git.
 - Запись атомарна (`card.json.tmp` → rename) и идёт через CAS: ожидаемый SHA-256
   точных прочитанных байтов. Несовпадение — конфликт, а не перезапись; битый
-  `card.json` — `invalid_checkpoint`, не «пустой».
+  `card.json` — `invalid_checkpoint`, не «пустой». Lock и CAS дополняют друг
+  друга: hash сверяется уже под lock.
 - `taskId`/`stackRun`/`version` валидируются до сессии; `card.flow` обязан совпадать
   с flow карточки, иначе run останавливается `blocked`.
 
@@ -753,9 +761,9 @@ rework и append-only `usage`. `phase` — только незавершённы
 **Recovery** выполняется на каждом заблокированном прогоне до выбора задач:
 
 - `running` с валидным card: `phase=awaiting_spec` без approval паркуется через
-  `Board.awaitSpec` без сессии; `phase=implementing` нормализуется в
-  `blocked` (staging 2a); любая другая незавершённая фаза закрывается `blocked` с
-  подсказкой про `retry` — вслепую paid-сессия не повторяется.
+  `Board.awaitSpec` без сессии; любая другая незавершённая фаза, включая
+  `implementing`/`verifying`/`closing`, закрывается `blocked` с подсказкой про
+  `retry` — вслепую paid-сессия не повторяется.
 - `card.json` нет, а каталог пуст/отсутствует — `recoverStack` возвращает задачу в
   `backlog`, сохраняя `stack_run` и `attempt`; следующий прогон создаёт checkpoint
   заново и начинает discover.
@@ -772,19 +780,55 @@ rework и append-only `usage`. `phase` — только незавершённы
 из card.
 Approval меняет только строку `Status:` и хэширует уже утверждённые байты; mismatch
 даёт `blocked` с требованием восстановить файлы или сделать `reset-stack`, новая
-сессия не стартует. В 2a это точки planning/plan_review; implementer/verifier,
-commit и merge добавят те же проверки в 2b.
+сессия не стартует. В 2b те же проверки стоят перед каждой
+implementer/verifier/closing-сессией и перед внешними `commitWorktree`/`mergeBranch`.
 
-**Staging.** `plan_review` с `pass` одной записью ставит card
-`phase=implementing, status=blocked`, а доску — `blocked` («plan accepted;
-implementing is stage 2b»). Никаких implementing/verifying/closing-сессий в 2a нет;
-2b заменит этот останов первым implementing-шагом.
+**Implementing, verifying, closing.** `plan_review` с `pass` одной записью ставит
+`phase=implementing, status=running` и продолжает тем же dispatch. Внутренние
+карточки принятого PLAN идут последовательно в одном worktree: implementer-сессия
+→ runner gate → verifier. `changes_requested` даёт один card rework, plan-дефект —
+один replan, local implementer — одну эскалацию в paid. После последней карточки
+`phase=closing`: close-сессия без `requireChanges`, gate и `close-report.md`.
+Внутренний `blocked`/`failed`/`interrupted` не запускает внешний merge; шаг
+implementer без изменений — `failed` (кроме rework/escalation).
 
-**Стоимость.** Ledger сессий пишется в `card.json.usage`, но в 2a не сходится с
+**Q5.** `assignee` и `model` карточки влияют только на implementer; явный override
+всегда ведёт в paid, без override local/paid решает stack-роль. Неизвестный
+агент/модель — ошибка до claim и сессии. Cost-preflight и per-agent budget — 2c.
+
+**Resume.** Worktree, branch и base карточки durable: при живом worktree и том же
+attempt resume идёт с `currentCard` (stack `retry` сохраняет attempt — D1); при
+потерянном worktree или другом attempt implementing начинается с карточки 1, а
+approval, PLAN и ledger сохраняются. Cross-run использует `task.stackRun`, а не
+новый `runId`.
+
+**Cancel.** Safe-boundary cancel разрешён stack-карточке в `claimed`, `running` и
+`review`; для `running` — только владельцу claim или лиду, и runner проверяет
+доску перед каждой новой сессией и перед commit/merge. Увидев `cancelled`, он
+останавливается без сессии и merge; `card.status=cancelled`, `stack_run`
+сохраняется для аудита, resume запрещён. В `review` внешний путь уже завершён —
+tombstone пишется через lock/CAS, `close-report.md` остаётся байт-в-байт. В
+`claimed` live-сессии нет, поэтому tombstone касается только существующего card.
+
+**Внешний merge.** После `status=succeeded` (`phase=closing`) team читает branch и
+base из card, ещё раз проверяет hash контракта и идёт тем же внешним путём, что
+`flow=session`: commit, merge, post-merge gate, `submit`, `accept`. `done` ставится
+только после `verification.status=passed` и успешного post-merge gate; сам stack
+commit/merge/accept не вызывает. Worktree и branch живут до завершения внешнего
+пути: `keepWorktrees`, merge-провал и rollback работают как у session-пути;
+отсутствующий worktree или несовпадающие branch/base — `blocked` без merge. Если
+внешний путь не видит изменений, карточка уходит в `blocked` («a human must retry
+or reset»), а не в `review`.
+
+**Изоляция.** Две stack-карточки в одном прогоне независимы: провал одной не
+валит соседнюю; упавшая остаётся `blocked`, успешная получает `done`, прогон
+возвращает exit 2, `team.json` отражает обе.
+
+**Стоимость.** Ledger сессий пишется в `card.json.usage`, но и в 2b не сходится с
 `team.json`, поэтому результат любой stack-карточки (включая recovery без сессии)
 несёт `costKnown=false`; неизвестное не выдаётся за `$0`. Прогон, в котором есть
-stack-карточки, вместе с `--max-cost` отклоняется (`cost_not_ready`) до появления
-reconciliation и per-agent budget в 2c.
+stack-карточки, вместе с `--max-cost` отклоняется (`cost_not_ready`); cost
+reconciliation, `appliedUsageKeys` и per-agent budget — 2c.
 
 ### Граф: `--board-graph`
 
@@ -807,7 +851,7 @@ deus --board-graph [--board-team <name>] [--board-status <csv>] [--json]
   `teams[].nodes/edges/layers/ready/waiting/unresolved/cycles/missingDependencies`,
   диагностика — `diagnostics` (`cycle`, `missing_dependency`,
   `invalid_dependency_json`). Печатается только объект, сообщения идут в stderr;
-  обязательных полей `flow`/`stack_run` граф не добавляет и в 2a — контракт
+  обязательных полей `flow`/`stack_run` граф не добавляет и в 2b — контракт
   phase 1 сохраняется. Граф read-only работает и на v6 без миграции.
 - Текст: `team <name> (<teamId>) — <status>`, затем `ready (N)`, слои (`layer 0:`
   и т.д.), `waiting (N): ждёт зависимости`, `unresolved (N):`, блок mermaid
@@ -1182,7 +1226,7 @@ Wake всегда передаёт сохранённый id; `messageTask` об
 │   ├── step-01-implement.md
 │   ├── step-01-implement-attempt-1.md
 │   └── step-02-review.md
-├── runs/<stackRun>/<taskId>/   # stack-карточка phase 2a
+├── runs/<stackRun>/<taskId>/   # stack-карточка phase 2b
 │   ├── card.json         # phase/status, approval, hash, usage; единственный writer
 │   ├── SPEC.md
 │   ├── PLAN.md
@@ -1231,10 +1275,10 @@ opencode-go/hy4-flash-free#high
 после текущей операции unknown или `knownSpent > cap` — fail; точное равенство разрешает
 завершить текущий gate/merge. `--no-max-cost` явно отключает cap из `deus.json`/CLI.
 
-В phase 2a ledger stack-карточки (`card.json.usage`) ещё не сходится с `team.json`,
+В phase 2b ledger stack-карточки (`card.json.usage`) ещё не сходится с `team.json`,
 поэтому любой её результат отдаётся как `costKnown=false`, а `--max-cost` на
 stack-карточке отклоняется `cost_not_ready`. Reconciliation, `appliedUsageKeys` и
-per-agent budget mini-stack — 2c.
+per-agent budget mini-stack остаются 2c — в 2b они не включены.
 
 ## Границы доверия
 
@@ -1272,9 +1316,10 @@ per-agent budget mini-stack — 2c.
 
 - Планировщик недетерминирован: два запуска на одну задачу дадут разные планы.
 - Нет параллельных шагов и DAG: шаги идут строго по очереди.
-- Phase 2a: stack-карточка доходит до принятого PLAN и останавливается в
-  `implementing/blocked` (staging); implementing/verifying/closing-сессий, внешнего
-  merge и cost reconciliation ещё нет, live-CLI `flow=stack|stack_strict` выключен.
+- Phase 2b: stack-карточка проходит implementing/verifying/closing и внешний
+  commit/merge/post-gate/submit/accept; `done` только после passed-гейта. Cost
+  reconciliation, `appliedUsageKeys`, per-agent budget и live-CLI
+  `flow=stack|stack_strict` остаются 2c и сейчас выключены.
 - Сравнение с baseline — эвристика: идентичный нераспознанный вывод считается pre-existing, изменившийся — падением. Нестандартный reporter может дать ложное падение, но не ложный зелёный. Timeout любого check — всегда провал. Fatal-сравнение построчное: изменившееся сообщение pre-existing ошибки считается новым fatal.
 - Checks, создавшие неигнорируемые файлы вне конфликтов, блокируют авто-мерж — by design.
 - Permission-запрос, на который reply не удался 5 раз, остаётся без ответа и ждёт step timeout.
@@ -1330,7 +1375,8 @@ npm run v2:smoke
 | `src/v2/registry.ts` | Реестр агентов: чтение шапки `.opencode/agents/*.md`, роли, бюджеты, модель на агента |
 | `src/v2/board.ts` | Доска задач: SQLite, статусы, flow/stack_run, CAS-аренда, зависимости, события |
 | `src/v2/card-checkpoint.ts` | Единственный writer `card.json`: атомарная запись, CAS, валидация фаз/status/usage |
-| `src/v2/card-stack.ts` | Mini-stack phase 2a: discover, approval/hash, planning, plan review, staging-останов |
+| `src/v2/card-stack.ts` | Mini-stack phase 2b: discover, approval/hash, planning, plan review, implementing/verifying/closing |
+| `src/v2/stack-card.ts` | Чистые helpers mini-stack: fingerprint/diff worktree, роутинг и модель карточки, артефакты |
 | `src/v2/team.ts` | Coding team: claim, worktree, gate, serialized merge, auto-lead, stack-маршрут и recovery |
 | `src/v2/team-state.ts` | Team checkpoint `.deus/runs/<runId>/team.json`: resume и audit |
 | `src/v2/swarm.ts` | Bounded read-only swarm: handoffs, лимиты, loop detection, отчёт |

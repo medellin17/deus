@@ -1044,7 +1044,8 @@ class SqliteBoard implements Board {
       this.db
         .prepare(
           `UPDATE board_tasks
-              SET status = 'backlog', attempt = attempt + 1,
+              SET status = 'backlog',
+                  attempt = attempt + CASE WHEN flow = 'session' THEN 1 ELSE 0 END,
                   blocked_reason = NULL, verification_json = NULL,
                   result_summary = NULL, execution_ref = NULL, updated_at = ?
             WHERE board_task_id = ?`,

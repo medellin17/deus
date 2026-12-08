@@ -415,6 +415,39 @@ void describe("board", () => {
     );
   });
 
+  void it("C8/D1: stack retry keeps attempt and stack_run; session retry bumps", () => {
+    const board = newBoard();
+
+    const session = newTask(board);
+    const sessionClaim = board.claim(session.boardTaskId, "main");
+    assert.ok(sessionClaim);
+    board.start(session.boardTaskId, sessionClaim.claimToken, "run-d1/session");
+    board.block(session.boardTaskId, "main", "stopped");
+    board.retry(session.boardTaskId, "main");
+    assert.equal(board.getTask(session.boardTaskId)?.attempt, 2);
+
+    const stack = newTask(board, { flow: "stack" });
+    const stackClaim = board.claim(stack.boardTaskId, "main");
+    assert.ok(stackClaim);
+    board.start(stack.boardTaskId, stackClaim.claimToken, "run-d1/stack");
+    board.attachStackRun(stack.boardTaskId, "run-d1stack", stackClaim.claimToken);
+    board.block(stack.boardTaskId, "main", "stopped");
+    board.retry(stack.boardTaskId, "main");
+    assert.equal(board.getTask(stack.boardTaskId)?.attempt, 1);
+    assert.equal(board.getTask(stack.boardTaskId)?.stackRun, "run-d1stack");
+
+    // Rework is a real new attempt for both flows.
+    const reworked = newTask(board, { flow: "stack" });
+    const reworkClaim = board.claim(reworked.boardTaskId, "main");
+    assert.ok(reworkClaim);
+    board.start(reworked.boardTaskId, reworkClaim.claimToken, "run-d1/rework");
+    board.attachStackRun(reworked.boardTaskId, "run-d1rework", reworkClaim.claimToken);
+    board.submit(reworked.boardTaskId, reworkClaim.claimToken, { status: "passed" }, { summary: "ok" });
+    board.rework(reworked.boardTaskId, "main");
+    assert.equal(board.getTask(reworked.boardTaskId)?.attempt, 2);
+    assert.equal(board.getTask(reworked.boardTaskId)?.stackRun, "run-d1rework");
+  });
+
   void it("rejects a foreign claim token", () => {
     const board = newBoard();
     const task = newTask(board);

@@ -7,6 +7,11 @@ import path from "node:path";
  *
  * The lock is advisory: an agent with a shell can delete it. It protects
  * against two runs started by mistake, not against a malicious one.
+ *
+ * The same primitive also guards a single card's read-modify-write. It is
+ * generic over the payload: `run.lock` carries `{pid, runId, kind}`, a card
+ * lock carries its own fields. Everything else (atomic create, stale
+ * takeover, owner-only release) is shared.
  */
 
 export type RunKind = "team" | "pipeline" | "swarm";
@@ -15,6 +20,7 @@ export interface RunLockOwner {
   pid?: number;
   runId?: string;
   kind?: string;
+  [extra: string]: unknown;
 }
 
 export interface RunLock {
@@ -48,20 +54,90 @@ function lockPath(projectDir: string): string {
   return path.join(projectDir, ".deus", LOCK_FILE);
 }
 
-function readOwner(file: string): RunLockOwner | undefined {
-  if (!fs.existsSync(file)) return undefined;
+export interface LockOwner {
+  pid?: number;
+  runId?: string;
+  kind?: string;
+  [extra: string]: unknown;
+}
+
+export interface FileLock<T extends LockOwner = LockOwner> {
+  owner: T;
+  /** True when a dead owner's lock was taken over. */
+  tookOverStale: boolean;
+  /** Removes the lock only if it still belongs to this owner. */
+  release(): void;
+}
+
+export interface AcquireFileLockOptions<T extends LockOwner> {
+  /**
+   * Builds the error thrown when the lock is held by a live owner (or by an
+   * owner that cannot be attributed while it is too young to steal).
+   */
+  createBusyError(owner: T | undefined, file: string): Error;
+  /**
+   * Total time to wait for a live owner to release before giving up. Zero
+   * (the default) means "do not wait": the caller gets a busy error at once.
+   */
+  waitMs?: number;
+  /** Sleep between attempts while a readable owner is alive. Default 25 ms. */
+  pollMs?: number;
+  /** How long a readable-but-unattributable lock is respected. Default 60 s. */
+  unreadableGraceMs?: number;
+  /**
+   * Turns a parsed JSON object into a typed owner or `"ambiguous"`. Ambiguous
+   * owners fail closed: they are never taken over. The default keeps known
+   * fields and ignores the rest.
+   */
+  classify?(raw: Record<string, unknown>): T | "ambiguous";
+  /**
+   * Fail immediately instead of waiting when the owner is this process, so a
+   * nested acquire reports busy rather than deadlocking on itself.
+   */
+  rejectImmediately?(owner: T): boolean;
+  /** A dead owner whose lock was taken over. */
+  onTakeover?(owner: T | undefined): void;
+  /** Owner comparison used by `release`; only the owner may remove the file. */
+  sameOwner?(disk: T, mine: T): boolean;
+}
+
+type RawOwner =
+  | { state: "missing" }
+  | { state: "unreadable" }
+  | { state: "readable"; raw: Record<string, unknown> };
+
+function readRawOwner(file: string): RawOwner {
+  let text: string;
   try {
-    const raw = JSON.parse(fs.readFileSync(file, "utf-8")) as unknown;
-    if (typeof raw !== "object" || raw === null) return {};
-    const record = raw as Record<string, unknown>;
-    return {
-      pid: typeof record.pid === "number" ? record.pid : undefined,
-      runId: typeof record.runId === "string" ? record.runId : undefined,
-      kind: typeof record.kind === "string" ? record.kind : undefined,
-    };
-  } catch {
-    return {};
+    text = fs.readFileSync(file, "utf-8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "missing" };
+    return { state: "unreadable" };
   }
+  try {
+    const raw = JSON.parse(text) as unknown;
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      return { state: "unreadable" };
+    }
+    return { state: "readable", raw: raw as Record<string, unknown> };
+  } catch {
+    return { state: "unreadable" };
+  }
+}
+
+function extractOwner(raw: Record<string, unknown>): LockOwner {
+  const owner: LockOwner = { ...raw };
+  if (typeof raw.pid !== "number") delete owner.pid;
+  if (typeof raw.runId !== "string") delete owner.runId;
+  if (typeof raw.kind !== "string") delete owner.kind;
+  return owner;
+}
+
+function readOwner(file: string): RunLockOwner | undefined {
+  const raw = readRawOwner(file);
+  if (raw.state === "missing") return undefined;
+  if (raw.state === "unreadable") return {};
+  return extractOwner(raw.raw);
 }
 
 function ageMs(file: string): number | undefined {
@@ -127,35 +203,182 @@ function tryCreate(file: string, payload: string): boolean {
   }
 }
 
+interface StealResult<T> {
+  stolen: boolean;
+  /** Owner seen in the moved file when it turned out to be alive. */
+  aliveOwner?: T;
+}
+
 /**
  * Removes a stale lock. `rename` is the compare-and-swap we need: exactly one
  * contender moves the file, everybody else gets ENOENT. The moved file is
  * checked again, because its owner may have changed between our read and the
- * rename; if it turns out to be alive, it is put back.
+ * rename; if it turns out to be alive (or ambiguous), it is put back.
  */
-function steal(file: string): boolean {
+function stealFile<T extends LockOwner>(
+  file: string,
+  classify: (raw: Record<string, unknown>) => T | "ambiguous",
+  isOwnerAlive: (owner: T) => boolean,
+): StealResult<T> {
   const grave = `${file}.stale.${process.pid}.${Date.now()}`;
   try {
     fs.renameSync(file, grave);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { stolen: false };
     throw error;
   }
 
   try {
-    const owner = readOwner(grave);
-    if (owner !== undefined && typeof owner.pid === "number" && isAlive(owner.pid)) {
-      // It was alive after all. Put it back unless a newer lock already exists.
+    const raw = readRawOwner(grave);
+    let aliveOwner: T | undefined;
+    let mustRestore = false;
+    if (raw.state === "readable") {
+      const classified = classify(raw.raw);
+      if (classified !== "ambiguous" && isOwnerAlive(classified)) {
+        aliveOwner = classified;
+        mustRestore = true;
+      } else if (classified === "ambiguous") {
+        // We raced with a writer; do not destroy a lock we cannot attribute.
+        mustRestore = true;
+      }
+    }
+    if (mustRestore) {
+      // Put it back unless a newer lock already exists.
       try {
         fs.linkSync(grave, file);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       }
-      throw new RunBusyError(owner, describe(owner, file));
+      return { stolen: false, aliveOwner };
     }
-    return true;
+    return { stolen: true };
   } finally {
     fs.rmSync(grave, { force: true });
+  }
+}
+
+/** Synchronous sleep: this module is used from synchronous call sites. */
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+function sleepSync(ms: number): void {
+  if (ms <= 0) return;
+  Atomics.wait(SLEEP_BUFFER, 0, 0, ms);
+}
+
+/**
+ * Generic advisory file lock. Creates `file` atomically from `owner`, waits a
+ * bounded time for a live owner, and takes over a dead one. One writer wins a
+ * stale takeover because only `rename` can move the file.
+ */
+export function acquireFileLock<T extends LockOwner>(
+  file: string,
+  owner: T,
+  options: AcquireFileLockOptions<T>,
+): FileLock<T> {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const payload = `${JSON.stringify(owner)}\n`;
+  const graceMs = options.unreadableGraceMs ?? UNREADABLE_GRACE_MS;
+  const waitMs = options.waitMs ?? 0;
+  const pollMs = Math.max(1, options.pollMs ?? 25);
+  const deadline = Date.now() + waitMs;
+  const classify = options.classify ?? ((raw: Record<string, unknown>) => extractOwner(raw) as T);
+  const isOwnerAlive = (candidate: T): boolean =>
+    typeof candidate.pid === "number" && isAlive(candidate.pid);
+  const sameOwner =
+    options.sameOwner ??
+    ((disk: T, mine: T): boolean =>
+      disk.pid === mine.pid && disk.runId === mine.runId && disk.kind === mine.kind);
+
+  let tookOverStale = false;
+
+  for (let spin = 0; spin < 10_000; spin++) {
+    if (tryCreate(file, payload)) {
+      return {
+        owner,
+        tookOverStale,
+        release: () => releaseFile(file, owner, classify, sameOwner),
+      };
+    }
+
+    const raw = readRawOwner(file);
+    if (raw.state === "missing") continue; // vanished; try to create again
+
+    if (raw.state === "unreadable") {
+      const age = ageMs(file);
+      if (age !== undefined && age < graceMs) {
+        throw options.createBusyError(undefined, file);
+      }
+      const result = stealFile(file, classify, isOwnerAlive);
+      if (result.stolen) {
+        tookOverStale = true;
+        options.onTakeover?.(undefined);
+      } else if (result.aliveOwner !== undefined) {
+        throw options.createBusyError(result.aliveOwner, file);
+      }
+      continue;
+    }
+
+    const classified = classify(raw.raw);
+    if (classified === "ambiguous" || typeof classified.pid !== "number") {
+      // A parseable file that cannot be attributed to a process: respect it
+      // for the grace period, then take it over. If the shape is actively
+      // ambiguous, `classify` said so and we fail closed.
+      if (classified === "ambiguous") {
+        throw options.createBusyError(undefined, file);
+      }
+      const age = ageMs(file);
+      if (age !== undefined && age < graceMs) {
+        throw options.createBusyError(undefined, file);
+      }
+      const result = stealFile(file, classify, isOwnerAlive);
+      if (result.stolen) {
+        tookOverStale = true;
+        options.onTakeover?.(classified);
+      } else if (result.aliveOwner !== undefined) {
+        throw options.createBusyError(result.aliveOwner, file);
+      }
+      continue;
+    }
+
+    if (options.rejectImmediately?.(classified)) {
+      throw options.createBusyError(classified, file);
+    }
+
+    if (isOwnerAlive(classified)) {
+      const remaining = deadline - Date.now();
+      if (waitMs > 0 && remaining > 0) {
+        sleepSync(Math.min(pollMs, remaining));
+        continue;
+      }
+      throw options.createBusyError(classified, file);
+    }
+
+    const result = stealFile(file, classify, isOwnerAlive);
+    if (result.stolen) {
+      tookOverStale = true;
+      options.onTakeover?.(classified);
+    } else if (result.aliveOwner !== undefined) {
+      throw options.createBusyError(result.aliveOwner, file);
+    }
+  }
+
+  throw options.createBusyError(undefined, file);
+}
+
+function releaseFile<T extends LockOwner>(
+  file: string,
+  mine: T,
+  classify: (raw: Record<string, unknown>) => T | "ambiguous",
+  sameOwner: (disk: T, mine: T) => boolean,
+): void {
+  const raw = readRawOwner(file);
+  if (raw.state !== "readable") return;
+  const disk = classify(raw.raw);
+  // Only the owner may release: a lock taken over by a newer run stays intact.
+  if (disk === "ambiguous" || !sameOwner(disk, mine)) return;
+  try {
+    fs.rmSync(file, { force: true });
+  } catch {
+    // Nothing to release.
   }
 }
 
@@ -177,48 +400,33 @@ export function acquireProjectLock(
   const dir = path.join(projectDir, ".deus");
   fs.mkdirSync(dir, { recursive: true });
   const file = lockPath(projectDir);
-  const payload = `${JSON.stringify({ pid: process.pid, runId, kind })}\n`;
-  let tookOverStale = false;
+  const owner: RunLockOwner = { pid: process.pid, runId, kind };
 
   const legacy = legacyOwner(projectDir);
   if (legacy !== undefined) {
     throw new RunBusyError(legacy, describe(legacy, path.join(dir, LEGACY_LOCK_FILE)));
   }
 
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (tryCreate(file, payload)) {
-      return {
-        runId,
-        kind,
-        tookOverStale,
-        release: () => release(file, runId),
-      };
-    }
-
-    const owner = readOwner(file);
-    if (owner === undefined) continue; // vanished; try to create again
-
-    if (typeof owner.pid === "number") {
-      if (isAlive(owner.pid)) throw new RunBusyError(owner, describe(owner, file));
-    } else {
-      // No owner at all: either a process is writing right now, or the file is
-      // debris. Wait out the grace period instead of stealing blindly.
-      const age = ageMs(file);
-      if (age !== undefined && age < UNREADABLE_GRACE_MS) {
-        throw new RunBusyError(owner, describe(owner, file));
-      }
-    }
-
-    if (steal(file)) {
-      tookOverStale = true;
+  const lock = acquireFileLock(file, owner, {
+    createBusyError: (held) => {
+      const current = held ?? {};
+      return new RunBusyError(current, describe(current, file));
+    },
+    unreadableGraceMs: UNREADABLE_GRACE_MS,
+    sameOwner: (disk, mine) => disk.pid === mine.pid && disk.runId === mine.runId,
+    onTakeover: (stale) => {
       // The next run may not be the one that notices: a pipeline can take the
       // lock over, and `tookOverStale` dies with its process. Leave a note.
-      markCrash(projectDir, owner);
-    }
-  }
+      markCrash(projectDir, stale ?? {});
+    },
+  });
 
-  const owner = readOwner(file) ?? {};
-  throw new RunBusyError(owner, describe(owner, file));
+  return {
+    runId,
+    kind,
+    tookOverStale: lock.tookOverStale,
+    release: lock.release,
+  };
 }
 
 function crashPath(projectDir: string): string {
@@ -251,17 +459,6 @@ export function clearCrashMarker(projectDir: string): void {
     fs.rmSync(crashPath(projectDir), { force: true });
   } catch {
     // Leave it for the next attempt if it cannot be removed.
-  }
-}
-
-function release(file: string, runId: string): void {
-  const owner = readOwner(file);
-  // Only the owner may release: a lock taken over by a newer run stays intact.
-  if (owner === undefined || owner.pid !== process.pid || owner.runId !== runId) return;
-  try {
-    fs.rmSync(file, { force: true });
-  } catch {
-    // Nothing to release.
   }
 }
 

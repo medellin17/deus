@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -7,7 +6,6 @@ import { isDeepStrictEqual } from "node:util";
 import { applyBaseline, runGate } from "./gate.ts";
 import { isCostKnown, isStepCostKnown, preflightCostCap } from "./pricing.ts";
 import {
-  collectDiff,
   formatGateFeedback,
   isRunCostKnown,
   persistRunState,
@@ -49,11 +47,18 @@ import type {
 } from "./types.ts";
 import { formatVerdict, normalizeLegacyVerdict, parseVerdict, type Verdict } from "./verdict.ts";
 import { formatImplementerBlock, parseImplementerBlock, type ImplementerBlock } from "./block.ts";
+import {
+  assertMechanicalAgents,
+  cardAgent,
+  collectStackDiff,
+  formatGateEvidence,
+  stackFingerprint,
+  writeCardDiffArtifact,
+  writeCardVerificationArtifact,
+} from "./stack-card.ts";
 
 export const STACK_SPEC_PATH = "SPEC.md";
 const MAX_SPEC_CHARS = 200_000;
-const MAX_STACK_DIFF_CHARS = 30_000;
-const MAX_UNTRACKED_FILE_CHARS = 100_000;
 const MAX_QUESTIONS = 20;
 const MAX_QUESTION_CHARS = 2_000;
 
@@ -915,145 +920,6 @@ export function assertStackDocumentsUnchanged(state: RunState): void {
   readCheckedPlan(state);
 }
 
-const STACK_FINGERPRINT_EXCLUDES = [
-  ":(top,exclude).deus",
-  ":(top,exclude)SPEC.md",
-  ":(top,exclude)PLAN.md",
-  ":(top,exclude)plan.json",
-] as const;
-
-function stackGit(workDir: string, args: string[]): string {
-  return execFileSync("git", ["-C", workDir, ...args], {
-    encoding: "utf-8",
-    stdio: ["ignore", "pipe", "pipe"],
-    maxBuffer: 32 * 1024 * 1024,
-  });
-}
-
-/**
- * Hashes tracked diffs and untracked contents while ignoring runner-owned files.
- * Unlike porcelain status alone, this notices edits to an already modified file.
- */
-function stackFingerprint(workDir: string): string | undefined {
-  try {
-    const excludes = [...STACK_FINGERPRINT_EXCLUDES];
-    const head = stackGit(workDir, ["rev-parse", "HEAD"]);
-    const status = stackGit(workDir, [
-      "status",
-      "--porcelain=v1",
-      "-z",
-      "--untracked-files=all",
-      "--",
-      ".",
-      ...excludes,
-    ]);
-    const diff = stackGit(workDir, [
-      "diff",
-      "--binary",
-      "--no-color",
-      "HEAD",
-      "--",
-      ".",
-      ...excludes,
-    ]);
-    const untracked = stackGit(workDir, [
-      "ls-files",
-      "--others",
-      "--exclude-standard",
-      "-z",
-      "--",
-      ".",
-      ...excludes,
-    ]);
-    const hash = crypto.createHash("sha256").update(head).update(status).update(diff);
-    for (const file of untracked.split("\0").filter(Boolean)) {
-      const absolute = path.resolve(workDir, file);
-      const stat = fs.lstatSync(absolute);
-      hash.update(`\0${file}\0${stat.mode}`);
-      if (stat.isSymbolicLink()) hash.update(fs.readlinkSync(absolute));
-      else if (stat.isFile()) hash.update(fs.readFileSync(absolute));
-    }
-    return hash.digest("hex");
-  } catch {
-    return undefined;
-  }
-}
-
-function formatGateEvidence(gate: GateResult): string {
-  const lines = [
-    `Status: ${gate.status}`,
-    gate.baselineStatus ? `Baseline: ${gate.baselineStatus}` : "Baseline: not used",
-    ...(gate.warnings ?? []).map((warning) => `Warning: ${warning}`),
-  ];
-  for (const check of gate.checks) {
-    lines.push("", `### ${check.name}: ${check.command}`, `Status: ${check.status}, exit: ${check.exitCode ?? "none"}`);
-    if (check.status !== "passed") lines.push(check.output || "(no output)");
-  }
-  if (gate.error) lines.push("", `Error: ${gate.error}`);
-  return lines.join("\n");
-}
-
-/** Stack review needs new-file contents too; legacy collectDiff only shows their status. */
-function collectStackDiff(workDir: string): string {
-  try {
-    const excludes = [...STACK_FINGERPRINT_EXCLUDES];
-    const status = stackGit(workDir, [
-      "status",
-      "--porcelain=v1",
-      "-z",
-      "--untracked-files=all",
-      "--",
-      ".",
-      ...excludes,
-    ]).replaceAll("\0", "\n").trim();
-    const diff = stackGit(workDir, [
-      "diff",
-      "--no-color",
-      "HEAD",
-      "--",
-      ".",
-      ...excludes,
-    ]).trim();
-    const untracked = stackGit(workDir, [
-      "ls-files",
-      "--others",
-      "--exclude-standard",
-      "-z",
-      "--",
-      ".",
-      ...excludes,
-    ]);
-    const sections: string[] = [];
-    if (status) sections.push(`### git status\n${status}`);
-    if (diff) sections.push(`### git diff\n${diff}`);
-    for (const file of untracked.split("\0").filter(Boolean)) {
-      const absolute = path.resolve(workDir, file);
-      const stat = fs.lstatSync(absolute);
-      let content: string;
-      if (stat.isSymbolicLink()) {
-        content = `(symlink -> ${fs.readlinkSync(absolute)})`;
-      } else if (!stat.isFile()) {
-        continue;
-      } else if (stat.size > MAX_UNTRACKED_FILE_CHARS) {
-        content = `(untracked file omitted: ${stat.size} bytes)`;
-      } else {
-        const bytes = fs.readFileSync(absolute);
-        content = bytes.includes(0)
-          ? `(binary file: ${stat.size} bytes)`
-          : bytes.toString("utf-8");
-      }
-      sections.push(`### untracked file: ${file}\n\n${content}`);
-    }
-    const body = sections.join("\n\n");
-    if (!body) return "(no changes)";
-    return body.length > MAX_STACK_DIFF_CHARS
-      ? `${body.slice(0, MAX_STACK_DIFF_CHARS)}\n\n… diff truncated`
-      : body;
-  } catch {
-    return collectDiff(workDir);
-  }
-}
-
 function writePlanFiles(workDir: string, plan: StackPlan): string {
   const markdown = renderStackPlanMarkdown(plan);
   writeAtomic(path.join(workDir, STACK_PLAN_JSON_PATH), serializeStackPlan(plan));
@@ -1062,7 +928,7 @@ function writePlanFiles(workDir: string, plan: StackPlan): string {
 }
 
 /** Card rework returns either a full plan or a strict SPEC conflict report. */
-function parseCardPlanResponse(
+export function parseCardPlanResponse(
   text: string,
 ): { kind: "plan"; plan: StackPlan } | { kind: "spec"; reason: string } {
   const body = stripFence(text);
@@ -1087,24 +953,6 @@ function parseCardPlanResponse(
   return { kind: "plan", plan: parseStackPlan(text) };
 }
 
-function cardKind(card: StackPlanCard): "mechanical" | "exploratory" {
-  return card.kind ?? "exploratory";
-}
-
-/** The single route authority: paid after escalation/rework, local for mechanical. */
-function cardAgent(
-  card: StackPlanCard,
-  progress: { cardEscalated?: boolean; cardRework: number },
-  agents: StackAgents,
-): string {
-  if (progress.cardEscalated === true || progress.cardRework > 0) return agents.implementer;
-  if (cardKind(card) !== "mechanical") return agents.implementer;
-  if (agents.implementerLocal === undefined) {
-    throw new Error(`stack plan card "${card.id}" is mechanical but agent "implementer-local" is not available`);
-  }
-  return agents.implementerLocal;
-}
-
 function planSteps(plan: StackPlan, agents: StackAgents): PlanStep[] {
   return plan.cards.map((card) => ({
     id: card.id,
@@ -1112,40 +960,6 @@ function planSteps(plan: StackPlan, agents: StackAgents): PlanStep[] {
     mode: "change",
     task: `${card.title}: ${card.what}`,
   }));
-}
-
-/**
- * Fails before any session when a mechanical card has no executor. The current
- * card is skipped once it is escalated or in verifier rework: it already runs
- * on the paid implementer.
- */
-function assertMechanicalAgents(
-  plan: StackPlan,
-  agents: StackAgents,
-  modelExplicit: boolean,
-  progress?: { currentCard: number; cardEscalated?: boolean; cardRework: number },
-): void {
-  for (const [index, card] of plan.cards.entries()) {
-    if (cardKind(card) !== "mechanical") continue;
-    if (
-      progress !== undefined &&
-      index === progress.currentCard &&
-      (progress.cardEscalated === true || progress.cardRework > 0)
-    ) {
-      continue;
-    }
-    if (agents.implementerLocal === undefined) {
-      throw new Error(
-        `stack plan card "${card.id}" is mechanical but agent "${IMPLEMENTER_LOCAL}" is not available`,
-      );
-    }
-    if (agents.implementerLocalModel === undefined && !modelExplicit) {
-      throw new Error(
-        `stack plan card "${card.id}" is mechanical but agent "${IMPLEMENTER_LOCAL}" has no model; ` +
-          `set its model or pass --model`,
-      );
-    }
-  }
 }
 
 /**
@@ -1249,73 +1063,6 @@ function writePlanReviewArtifact(runDir: string, result: StepExecution, verdict:
     ].join("\n")}\n`,
     "utf-8",
   );
-}
-
-function cardArtifactStem(index: number, cardId: string): string {
-  return `card-${String(index + 1).padStart(2, "0")}-${cardId}`;
-}
-
-function writeCardDiffArtifact(
-  runDir: string,
-  index: number,
-  card: StackPlanCard,
-  result: StepExecution,
-  gate: GateResult,
-  diff: string,
-): string {
-  const name = `${cardArtifactStem(index, card.id)}-diff.md`;
-  fs.writeFileSync(
-    path.join(runDir, name),
-    `${[
-      `# Card ${index + 1} diff — ${card.id}`,
-      "",
-      `- Implementer: \`${result.agent}\``,
-      `- Model: \`${result.model ?? "unknown"}\``,
-      `- Session: \`${result.sessionID || "none"}\``,
-      `- Gate: **${gate.status}**`,
-      gate.baselineStatus ? `- Baseline: **${gate.baselineStatus}**` : undefined,
-      "",
-      "## Diff evidence",
-      "",
-      diff,
-    ].filter((line): line is string => line !== undefined).join("\n")}\n`,
-    "utf-8",
-  );
-  return name;
-}
-
-function writeCardVerificationArtifact(
-  runDir: string,
-  index: number,
-  card: StackPlanCard,
-  result: StepExecution,
-  verdict: Verdict,
-  gate: GateResult,
-  diffArtifact: string,
-): string {
-  const name = `${cardArtifactStem(index, card.id)}-verification.md`;
-  fs.writeFileSync(
-    path.join(runDir, name),
-    `${[
-      `# Card ${index + 1} verification — ${card.id}`,
-      "",
-      `- Verifier: \`${result.agent}\``,
-      `- Role: \`${result.role ?? "verifier"}\``,
-      `- Model: \`${result.model ?? "unknown"}\``,
-      `- Session: \`${result.sessionID || "none"}\``,
-      `- Gate: **${gate.status}**`,
-      gate.baselineStatus ? `- Baseline: **${gate.baselineStatus}**` : undefined,
-      `- Diff evidence: [${diffArtifact}](${diffArtifact})`,
-      "",
-      formatVerdict(verdict),
-      "",
-      "## Gate evidence",
-      "",
-      formatGateEvidence(gate),
-    ].filter((line): line is string => line !== undefined).join("\n")}\n`,
-    "utf-8",
-  );
-  return name;
 }
 
 function acceptedCardsEvidence(state: RunState, plan: StackPlan): string {

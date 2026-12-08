@@ -12,6 +12,7 @@ import { BoardError, openBoard, type Board } from "../../v2/board.ts";
 import {
   cardDirFor,
   cardFile,
+  cardLockPath,
   initCard,
   readCard,
   writeCard,
@@ -2585,6 +2586,8 @@ const STACK_AGENTS: StackAgents = {
   reviewer: "reviewer",
   implementer: "implementer",
   verifier: "verifier",
+  implementerLocal: "implementer-local",
+  implementerLocalModel: "test/local-model",
 };
 
 function stackDraft(questions: string[] = ["Which target should the change touch?"]): string {
@@ -2650,7 +2653,7 @@ function writeStackCard(
 }
 
 /** Minimal durable refs the card validator requires for phase=implementing. */
-function stagingCardExtra(): Record<string, unknown> {
+function implementingCardExtra(): Record<string, unknown> {
   return {
     spec: { path: "SPEC.md", hash: "hash-1" },
     approval: { hash: "hash-1", approvedAt: new Date(0).toISOString(), mode: "human" },
@@ -2667,37 +2670,71 @@ function stackExecutorFor(text: string, calls: string[] = []): Executor {
   };
 }
 
-function stackPlanText(): string {
-  return JSON.stringify({
-    goal: "Ship the stack card safely",
-    cards: [
-      {
-        id: "card-1",
-        title: "Do the safe change",
-        why: "Part of the approved SPEC",
-        what: "Make the smallest safe change",
-        how: ["Edit the target file"],
-        dependsOn: [],
-        degradation: "Blocked without a safe change",
-        checks: ["node --test"],
-        rollback: "Revert the commit",
-        kind: "mechanical",
-      },
-    ],
-  });
+function stackPlanText(count = 1): string {
+  const cards = Array.from({ length: count }, (_, index) => ({
+    id: `card-${index + 1}`,
+    title: index === 0 ? "Do the safe change" : `Continue with card ${index + 1}`,
+    why: "Part of the approved SPEC",
+    what: "Make the smallest safe change",
+    how: ["Edit the target file"],
+    dependsOn: index === 0 ? [] : [`card-${index}`],
+    degradation: "Blocked without a safe change",
+    checks: ["node --test"],
+    rollback: "Revert the commit",
+    kind: "mechanical",
+  }));
+  return JSON.stringify({ goal: "Ship the stack card safely", cards });
 }
 
 function stackPassVerdict(): string {
   return JSON.stringify({ verdict: "pass", defect: "none", findings: [], evidence: ["ok"] });
 }
 
-/** Full 2a fake path: discover → (auto) approval → planning → passing review. */
+/** Full 2a/2b fake path: discover → approval → planning → review → cards. */
 function stackFullExecutor(calls: string[] = []): Executor {
   return {
     async run(input: ExecutorInput): Promise<StepExecution> {
       calls.push(input.step.id);
       if (input.step.id === "plan") return ok(input, stackPlanText());
       if (input.step.id === "plan-review") return ok(input, stackPassVerdict());
+      if (input.step.id.startsWith("implement-") || input.step.id === "close") {
+        const dir = path.join(input.workDir, "card-artifacts");
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, `${input.step.id}.txt`), input.step.id, "utf-8");
+        return ok(input, input.step.id === "close" ? "Closed." : "Implemented.");
+      }
+      if (input.step.id.startsWith("verify-")) return ok(input, stackPassVerdict());
+      return ok(input, stackDraft([]));
+    },
+  };
+}
+
+/**
+ * C8 fake path with a configurable PLAN size. `failCard2Once` fails the first
+ * implementer session of card 2 so the run stops with a live worktree and
+ * `currentCard=1`, the state both resume paths start from.
+ */
+function stackResumeExecutor(
+  count: number,
+  calls: string[],
+  options: { failCard2Once?: boolean } = {},
+): Executor {
+  let card2Failures = 0;
+  return {
+    async run(input: ExecutorInput): Promise<StepExecution> {
+      calls.push(input.step.id);
+      if (input.step.id === "plan") return ok(input, stackPlanText(count));
+      if (input.step.id === "plan-review") return ok(input, stackPassVerdict());
+      if (input.step.id === "implement-card-2" && options.failCard2Once && card2Failures++ === 0) {
+        return { ...ok(input), status: "failed", error: "simulated implementer failure" };
+      }
+      if (input.step.id.startsWith("implement-") || input.step.id === "close") {
+        const dir = path.join(input.workDir, "card-artifacts");
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, `${input.step.id}.txt`), input.step.id, "utf-8");
+        return ok(input, input.step.id === "close" ? "Closed." : "Implemented.");
+      }
+      if (input.step.id.startsWith("verify-")) return ok(input, stackPassVerdict());
       return ok(input, stackDraft([]));
     },
   };
@@ -2705,6 +2742,35 @@ function stackFullExecutor(calls: string[] = []): Executor {
 
 function sha256(text: string): string {
   return crypto.createHash("sha256").update(Buffer.from(text, "utf-8")).digest("hex");
+}
+
+/**
+ * C8 fixture: a 2-card PLAN whose second implementer fails once, leaving the
+ * card at `currentCard=1` with a live worktree — the state every resume test
+ * starts from.
+ */
+async function failedCard2Run(
+  repo: string,
+  board: Board,
+  teamId: string,
+  runId: string,
+): Promise<{ taskId: string; calls: string[]; snapshot: NonNullable<ReturnType<typeof readCard>> }> {
+  const taskId = createStackTask(board, teamId, "two card resume");
+  const calls: string[] = [];
+  const first = await runCodingTeam({} as OpenCodeClient, board, {
+    ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+    cardStack: { agents: STACK_AGENTS, executor: stackResumeExecutor(2, calls, { failCard2Once: true }) },
+  });
+  assert.equal(first.blocked, 1);
+  const snapshot = readCard(repo, runId, taskId);
+  assert.ok(snapshot);
+  assert.equal(snapshot.card.phase, "implementing");
+  assert.equal(snapshot.card.status, "failed");
+  assert.equal(snapshot.card.currentCard, 1);
+  const worktree = snapshot.card.worktree;
+  assert.equal(typeof worktree, "string");
+  assert.ok(fs.existsSync(worktree as string), "the failed run keeps its worktree");
+  return { taskId, calls, snapshot };
 }
 
 function stackAttachEvents(board: Board, taskId: string): number {
@@ -3063,11 +3129,81 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     assert.match(second.board.getTask(brokenTask)?.blockedReason ?? "", /invalid_checkpoint/);
   });
 
-  void it("normalizes a running implementing card to blocked staging", async () => {
+  void it("recovers a missing card when only stale lock files are left behind", async () => {
     const repo = makeRepo();
     const { board, teamId } = makeBoard(repo);
-    const taskId = createStackTask(board, teamId, "staging");
-    const runA = "run-staging";
+    const taskId = createStackTask(board, teamId, "stale lock only");
+    const runA = "run-stalelock";
+    startStackRun(board, taskId, runA);
+    const cardDir = cardDirFor(repo, runA, taskId);
+    // A child that has already exited: its pid is a real, dead pid.
+    const child = spawnSync(process.execPath, ["-e", ""]);
+    assert.equal(typeof child.pid, "number");
+    const staleOwner = `${JSON.stringify({
+      pid: child.pid,
+      runId: runA,
+      kind: "card",
+      taskId,
+      stackRun: runA,
+      acquiredAt: new Date(0).toISOString(),
+    })}\n`;
+    fs.mkdirSync(cardDir, { recursive: true });
+    fs.writeFileSync(cardLockPath(repo, runA, taskId), staleOwner);
+    fs.writeFileSync(path.join(cardDir, `card.lock.${process.pid}.1.tmp`), staleOwner);
+    fs.writeFileSync(path.join(cardDir, `card.lock.stale.${process.pid}.1`), staleOwner);
+
+    const calls: string[] = [];
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-stalelocknext", fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+    });
+
+    assert.notEqual(
+      board.getTask(taskId)?.blockedReason,
+      "card.json is missing but the card directory has artifacts",
+      "a stale lock is not a durable artifact",
+    );
+    assert.ok(readCard(repo, runA, taskId), "the checkpoint is recreated");
+    assert.equal(readCard(repo, runA, taskId)?.card.phase, "closing");
+    assert.equal(fs.existsSync(cardLockPath(repo, runA, taskId)), false, "the stale lock is released");
+    assert.ok(calls.includes("discover"), "the stack continues instead of stopping");
+    assert.equal(result.merged, 1, "C10 lands a full stack run on the project branch");
+    assert.equal(board.getTask(taskId)?.status, "done");
+  });
+
+  void it("still blocks when a stale lock sits next to a real artifact", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "stale lock with artifact");
+    const runA = "run-stalelockartifact";
+    startStackRun(board, taskId, runA);
+    const cardDir = cardDirFor(repo, runA, taskId);
+    const child = spawnSync(process.execPath, ["-e", ""]);
+    assert.equal(typeof child.pid, "number");
+    fs.mkdirSync(cardDir, { recursive: true });
+    fs.writeFileSync(
+      cardLockPath(repo, runA, taskId),
+      `${JSON.stringify({ pid: child.pid, runId: "run-dead", kind: "card" })}\n`,
+    );
+    fs.writeFileSync(path.join(cardDir, "SPEC.md"), "x\n");
+
+    const calls: string[] = [];
+    await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-stalelockartifactnext", fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+    });
+
+    assert.equal(calls.length, 0);
+    assert.equal(board.getTask(taskId)?.status, "blocked");
+    assert.match(board.getTask(taskId)?.blockedReason ?? "", /invalid_checkpoint/);
+    assert.equal(readCard(repo, runA, taskId), undefined, "no checkpoint is created over a real artifact");
+  });
+
+  void it("normalizes a running implementing card to a blocked retry", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "implementing recovery");
+    const runA = "run-implementingrecovery";
     startStackRun(board, taskId, runA);
     writeStackCard(repo, taskId, runA, {
       phase: "implementing",
@@ -3085,20 +3221,21 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
 
     const stackCalls: string[] = [];
     await runCodingTeam({} as OpenCodeClient, board, {
-      ...teamOptions(repo, teamId, "run-stagingnext", fakeExecutor({ run: () => undefined }).executor),
+      ...teamOptions(repo, teamId, "run-implementingrecoverynext", fakeExecutor({ run: () => undefined }).executor),
       cardStack: { agents: STACK_AGENTS, executor: stackExecutorFor(stackDraft(), stackCalls) },
     });
 
     assert.equal(stackCalls.length, 0);
     assert.equal(readCard(repo, runA, taskId)?.card.status, "blocked");
     assert.equal(board.getTask(taskId)?.status, "blocked");
-    assert.match(board.getTask(taskId)?.blockedReason ?? "", /implementing is stage 2b/);
+    assert.match(board.getTask(taskId)?.blockedReason ?? "", /did not finish the stack card/);
+    assert.match(board.getTask(taskId)?.blockedReason ?? "", /retry the task to resume/);
   });
 
-  void it("leaves a blocked staging card alone instead of blocking it again", async () => {
+  void it("leaves an already-blocked card alone instead of blocking it again", async () => {
     const repo = makeRepo();
     const { board, teamId } = makeBoard(repo);
-    const taskId = createStackTask(board, teamId, "blocked staging");
+    const taskId = createStackTask(board, teamId, "blocked card");
     const runA = "run-blockedstage";
     startStackRun(board, taskId, runA);
     writeStackCard(repo, taskId, runA, {
@@ -3114,7 +3251,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
         plan: { path: "PLAN.md", planJsonPath: "plan.json", hash: "hash-1" },
       },
     });
-    board.block(taskId, "main", "already stopped for staging");
+    board.block(taskId, "main", "already stopped");
     const before = readCard(repo, runA, taskId);
     const eventsBefore = stackBlockEvents(board, taskId);
 
@@ -3210,7 +3347,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     assert.equal(board.getTask(reset)?.stackRun, undefined);
   });
 
-  void it("C9: a full fake run stops at implementing/blocked staging", async () => {
+  void it("C10: a full stack run is committed, merged and accepted", async () => {
     const repo = makeRepo();
     const { board, teamId } = makeBoard(repo);
     const taskId = createStackTask(board, teamId, "full path");
@@ -3222,26 +3359,43 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
       cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
     });
 
-    assert.deepEqual(calls, ["discover", "plan", "plan-review"], "no implementing session");
-    assert.equal(board.getTask(taskId)?.status, "blocked");
-    assert.match(
-      board.getTask(taskId)?.blockedReason ?? "",
-      /plan accepted; implementing is stage 2b/,
+    assert.deepEqual(calls.slice(0, 3), ["discover", "plan", "plan-review"]);
+    assert.ok(calls.includes("implement-card-1"));
+    assert.ok(calls.includes("verify-card-1"));
+    assert.ok(calls.includes("close"));
+    assert.equal(board.getTask(taskId)?.status, "done");
+    assert.equal(
+      board.getTask(taskId)?.verification?.status,
+      "passed",
+      "accept only happens with passed verification",
     );
     const snapshot = readCard(repo, runId, taskId);
-    assert.equal(snapshot?.card.phase, "implementing");
-    assert.equal(snapshot?.card.status, "blocked");
-    assert.equal(snapshot?.card.usage.length, 3, "only discover/plan/review sessions");
+    assert.equal(snapshot?.card.phase, "closing");
+    assert.equal(snapshot?.card.status, "succeeded");
+    assert.equal(snapshot?.card.usage.length, 6, "discover/plan/review/implement/verify/close");
     assert.ok(snapshot?.card.plan, "the accepted plan is durable");
+    const worktree = snapshot?.card.worktree as string;
+    assert.ok(worktree);
+    assert.equal(fs.existsSync(worktree), false, "the worktree is removed after accept");
+    assert.equal(
+      git(repo, "branch", "--list", snapshot?.card.worktreeBranch as string),
+      "",
+      "the branch is removed after accept",
+    );
     const cardDir = cardDirFor(repo, runId, taskId);
     assert.equal(fs.existsSync(path.join(cardDir, "plan-review-attempt-1.md")), true);
     assert.equal(fs.existsSync(path.join(cardDir, "plan-review-attempt-2.md")), false);
+    assert.equal(fs.existsSync(path.join(cardDir, "card-01-card-1-diff.md")), true);
+    assert.equal(fs.existsSync(path.join(cardDir, "card-01-card-1-verification.md")), true);
+    assert.equal(fs.existsSync(path.join(cardDir, "close-report.md")), true);
     assert.equal(stackAttachEvents(board, taskId), 1);
-    assert.equal(stackBlockEvents(board, taskId), 1);
-    assert.equal(result.blocked, 1);
+    assert.equal(stackBlockEvents(board, taskId), 0, "the external path does not block");
+    assert.equal(result.merged, 1);
+    assert.equal(result.blocked, 0);
     assert.equal(result.cost, 0);
     assert.equal(result.costKnown, false);
-    assert.equal(teamExitCode(result), 2);
+    assert.equal(teamExitCode(result), 0);
+    assert.ok(Number(git(repo, "rev-list", "--count", "HEAD")) >= 2, "the merge landed");
 
     const record = loadTeamRun(repo, runId);
     assert.equal(record?.summary.cost, 0);
@@ -3249,12 +3403,12 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     assert.equal(
       (record?.summary as unknown as Record<string, unknown>).appliedUsageKeys,
       undefined,
-      "2a never applies card usage keys",
+      "2b never applies card usage keys",
     );
     assert.equal(record?.tasks.length, 1);
     assert.equal("cost" in (record?.tasks[0] ?? {}), false, "card cost is not copied to team.json");
 
-    // A second run cannot start implementing and must not rewrite the card.
+    // A second run cannot start a succeeded card and must not rewrite it.
     const before = snapshot?.fileHash;
     const againCalls: string[] = [];
     const again = await runCodingTeam({} as OpenCodeClient, board, {
@@ -3266,17 +3420,101 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     assert.equal(readCard(repo, runId, taskId)?.fileHash, before);
   });
 
+  void it("C7: plan review pass continues implementing in the same run, board stays running", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "no board stop");
+    const runId = "run-c7continue";
+    const calls: string[] = [];
+    const full = stackFullExecutor(calls);
+    let stateDuringImplement:
+      | { phase: string; status: string; board: string | undefined; blocked: number }
+      | undefined;
+    const executor: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        if (input.step.id === "implement-card-1") {
+          const card = readCard(repo, runId, taskId)?.card;
+          stateDuringImplement = {
+            phase: card?.phase ?? "missing",
+            status: card?.status ?? "missing",
+            board: board.getTask(taskId)?.status,
+            blocked: stackBlockEvents(board, taskId),
+          };
+        }
+        return full.run(input);
+      },
+    };
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: STACK_AGENTS, executor },
+    });
+
+    // Auto-approval (`questions=[]`) and plan-review pass both continue in this
+    // one run: the implementer is reached without a board stop.
+    assert.deepEqual(calls.slice(0, 4), ["discover", "plan", "plan-review", "implement-card-1"]);
+    assert.ok(stateDuringImplement, "the implementer ran in the same run");
+    assert.equal(stateDuringImplement?.phase, "implementing");
+    assert.equal(stateDuringImplement?.status, "running");
+    assert.equal(stateDuringImplement?.board, "running");
+    assert.equal(stateDuringImplement?.blocked, 0, "no block event before the implementer");
+    assert.equal(stackBlockEvents(board, taskId), 0, "C10 lands the card without a block");
+    assert.equal(board.getTask(taskId)?.status, "done");
+    assert.equal(result.merged, 1);
+  });
+
+  void it("C6/C10: a SPEC edited before the external finalizer blocks the card", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "drift before merge");
+    const runId = "run-c6drift";
+    const headBefore = git(repo, "rev-parse", "HEAD");
+    const calls: string[] = [];
+    const inner = stackFullExecutor(calls);
+    const drifting: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        const result = await inner.run(input);
+        if (input.step.id === "close") {
+          // The approved contract drifts after the internal gate but before
+          // the external finalizer commits or merges.
+          fs.writeFileSync(path.join(cardDirFor(repo, runId, taskId), "SPEC.md"), "# changed\n");
+        }
+        return result;
+      },
+    };
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: STACK_AGENTS, executor: drifting },
+    });
+
+    assert.equal(board.getTask(taskId)?.status, "blocked");
+    assert.match(
+      board.getTask(taskId)?.blockedReason ?? "",
+      /SPEC\.md changed after approval/,
+    );
+    assert.equal(readCard(repo, runId, taskId)?.card.status, "blocked");
+    assert.equal(result.blocked, 1);
+    assert.equal(teamExitCode(result), 2);
+    assert.equal(git(repo, "rev-parse", "HEAD"), headBefore, "no commit and no merge ran");
+    assert.equal(
+      git(repo, "branch", "--list", `deus/t-${taskId}-*`),
+      "",
+      "the guard stops before the branch is created",
+    );
+  });
+
   void it("C9: recovery closes the C7-pass↔board.block window, retry early-skips", async () => {
     const repo = makeRepo();
     const { board, teamId } = makeBoard(repo);
     const taskId = createStackTask(board, teamId, "crash after pass");
     const runA = "run-c9crash";
     startStackRun(board, taskId, runA);
-    // C7 already wrote the staging pair; the board is still running.
+    // C7 already wrote the implementing card; the board is still running.
     writeStackCard(repo, taskId, runA, {
       phase: "implementing",
       status: "blocked",
-      extra: stagingCardExtra(),
+      extra: implementingCardExtra(),
     });
     const snapshot = readCard(repo, runA, taskId);
 
@@ -3288,7 +3526,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
 
     assert.equal(calls.length, 0);
     assert.equal(board.getTask(taskId)?.status, "blocked");
-    assert.match(board.getTask(taskId)?.blockedReason ?? "", /implementing is stage 2b/);
+    assert.match(board.getTask(taskId)?.blockedReason ?? "", /did not finish the stack card/);
     assert.equal(readCard(repo, runA, taskId)?.fileHash, snapshot?.fileHash);
     assert.equal(first.blocked, 1);
 
@@ -3300,13 +3538,10 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
       cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(replay) },
     });
 
-    assert.equal(replay.length, 0, "2a early-skip opens no session");
+    assert.equal(replay.length, 0, "no session runs without a readable SPEC");
     assert.equal(board.getTask(taskId)?.status, "blocked");
-    assert.equal(
-      readCard(repo, runA, taskId)?.fileHash,
-      snapshot?.fileHash,
-      "C9 must not write the card a second time",
-    );
+    assert.match(board.getTask(taskId)?.blockedReason ?? "", /approved SPEC\.md is missing/);
+    assert.equal(readCard(repo, runA, taskId)?.card.status, "blocked");
     assert.equal(second.blocked, 1);
     assert.equal(teamExitCode(second), 2);
   });
@@ -3327,11 +3562,10 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
       cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
     });
 
-    assert.deepEqual(calls, ["discover", "plan", "plan-review"]);
-    assert.equal(board.getTask(taskId)?.status, "blocked");
-    assert.match(board.getTask(taskId)?.blockedReason ?? "", /implementing is stage 2b/);
-    assert.equal(readCard(repo, runA, taskId)?.card.phase, "implementing");
-    assert.equal(result.blocked, 1);
+    assert.deepEqual(calls.slice(0, 3), ["discover", "plan", "plan-review"]);
+    assert.equal(board.getTask(taskId)?.status, "done");
+    assert.equal(readCard(repo, runA, taskId)?.card.phase, "closing");
+    assert.equal(result.merged, 1);
   });
 
   void it("C9: retry normalizes a blocked planning card and does not redo discover", async () => {
@@ -3360,13 +3594,12 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
       cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
     });
 
-    assert.deepEqual(calls, ["plan", "plan-review"], "discover is not replayed");
-    assert.equal(board.getTask(taskId)?.status, "blocked");
-    assert.match(board.getTask(taskId)?.blockedReason ?? "", /implementing is stage 2b/);
+    assert.deepEqual(calls.slice(0, 2), ["plan", "plan-review"], "discover is not replayed");
+    assert.equal(board.getTask(taskId)?.status, "done");
     const snapshot = readCard(repo, runA, taskId);
-    assert.equal(snapshot?.card.phase, "implementing");
-    assert.equal(snapshot?.card.usage.length, 2, "one planner and one reviewer session");
-    assert.equal(result.blocked, 1);
+    assert.equal(snapshot?.card.phase, "closing");
+    assert.equal(snapshot?.card.usage.length, 5, "planner, reviewer and one full card cycle");
+    assert.equal(result.merged, 1);
   });
 
   void it("C9: --resume with the same runId replays no completed phase", async () => {
@@ -3378,7 +3611,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     writeStackCard(repo, taskId, runA, {
       phase: "implementing",
       status: "blocked",
-      extra: stagingCardExtra(),
+      extra: implementingCardExtra(),
     });
     board.block(taskId, "main", "crash after pass");
     const snapshot = readCard(repo, runA, taskId);
@@ -3393,10 +3626,10 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
       cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
     });
 
-    assert.equal(calls.length, 0, "discover/planning/review are already durable");
+    assert.equal(calls.length, 0, "no session runs without a readable SPEC");
     assert.equal(board.getTask(taskId)?.status, "blocked");
-    assert.match(board.getTask(taskId)?.blockedReason ?? "", /implementing is stage 2b/);
-    assert.equal(readCard(repo, runA, taskId)?.fileHash, snapshot?.fileHash);
+    assert.match(board.getTask(taskId)?.blockedReason ?? "", /approved SPEC\.md is missing/);
+    assert.equal(readCard(repo, runA, taskId)?.card.status, "blocked");
     assert.equal(result.blocked, 1);
   });
 
@@ -3405,15 +3638,26 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const { board, teamId } = makeBoard(repo);
     const taskId = createStackTask(board, teamId, "reset sequence");
     const runA = "run-c9resetA";
+    // An internal failure keeps the card blocked instead of accepting it, so
+    // reset-stack has a checkpoint to throw away.
+    const failing: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        if (input.step.id === "implement-card-1") {
+          return { ...ok(input), status: "failed", error: "reset probe" };
+        }
+        return stackFullExecutor().run(input);
+      },
+    };
 
     await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runA, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor() },
+      cardStack: { agents: STACK_AGENTS, executor: failing },
     });
     assert.equal(board.getTask(taskId)?.status, "blocked");
     assert.equal(board.getTask(taskId)?.stackRun, runA);
     const oldSnapshot = readCard(repo, runA, taskId);
     assert.ok(oldSnapshot);
+    assert.equal(oldSnapshot?.card.status, "failed");
 
     board.resetStack(taskId, "main", "lost the checkpoint");
     assert.equal(board.getTask(taskId)?.status, "backlog");
@@ -3422,12 +3666,12 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const runB = "run-c9resetB";
     await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runB, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor() },
+      cardStack: { agents: STACK_AGENTS, executor: failing },
     });
 
     assert.equal(board.getTask(taskId)?.status, "blocked");
     assert.equal(board.getTask(taskId)?.stackRun, runB);
-    assert.equal(readCard(repo, runB, taskId)?.card.phase, "implementing");
+    assert.equal(readCard(repo, runB, taskId)?.card.status, "failed");
     assert.equal(
       readCard(repo, runA, taskId)?.fileHash,
       oldSnapshot?.fileHash,
@@ -3445,7 +3689,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     writeStackCard(repo, taskId, runA, {
       phase: "implementing",
       status: "cancelled",
-      extra: stagingCardExtra(),
+      extra: implementingCardExtra(),
     });
     board.cancel(taskId, "main");
 
@@ -3459,5 +3703,671 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     assert.equal(board.getTask(taskId)?.status, "cancelled");
     assert.equal(readCard(repo, runA, taskId)?.card.status, "cancelled");
     assert.equal(result.blocked, 0);
+  });
+
+  void it("C9: cancelling during an implementer session keeps usage and skips verify", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "cancel mid session");
+    const runId = "run-c9midsession";
+    const calls: string[] = [];
+    const inner = stackFullExecutor(calls);
+    const cancelling: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        const result = await inner.run(input);
+        if (input.step.id === "implement-card-1") {
+          const snapshot = readCard(repo, runId, taskId);
+          assert.ok(snapshot);
+          board.cancel(taskId, "main");
+          writeCard(
+            repo,
+            { ...snapshot.card, status: "cancelled" },
+            { expectFileHash: snapshot.fileHash },
+          );
+        }
+        return result;
+      },
+    };
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: STACK_AGENTS, executor: cancelling },
+    });
+
+    assert.ok(calls.includes("implement-card-1"));
+    assert.equal(calls.filter((id) => id.startsWith("verify-")).length, 0);
+    assert.equal(calls.includes("close"), false);
+    const card = readCard(repo, runId, taskId)?.card;
+    assert.equal(card?.status, "cancelled");
+    assert.equal(
+      card?.usage.filter((entry) => entry.role === "implementer").length,
+      1,
+      "the paid implementer session is recorded on the cancelled card",
+    );
+    assert.equal(card?.usage.at(-1)?.role, "implementer");
+    assert.equal(board.getTask(taskId)?.status, "cancelled");
+    assert.equal(result.blocked, 0);
+    assert.equal(result.skipped, 1);
+  });
+
+  void it("C9: a board cancel before the next session opens no session", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "cancel before session");
+    const runId = "run-c9presession";
+    const calls: string[] = [];
+    const inner = stackFullExecutor(calls);
+    const cancelling: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        const result = await inner.run(input);
+        if (input.step.id === "plan-review") {
+          // Board-only cancel: the CLI tombstone may not have landed yet, so
+          // the runner must read `board.getTask` at the session boundary.
+          board.cancel(taskId, "main");
+        }
+        return result;
+      },
+    };
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: STACK_AGENTS, executor: cancelling },
+    });
+
+    assert.ok(calls.includes("plan-review"));
+    assert.equal(calls.filter((id) => id.startsWith("implement-")).length, 0);
+    assert.equal(calls.filter((id) => id.startsWith("verify-")).length, 0);
+    assert.equal(calls.includes("close"), false);
+    assert.equal(board.getTask(taskId)?.status, "cancelled");
+    assert.equal(result.blocked, 0);
+    assert.equal(result.skipped, 1);
+  });
+
+  void it("C9: a board cancel before the external finalizer stops before submit", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "cancel before finalizer");
+    const runId = "run-c9finalizer";
+    const calls: string[] = [];
+    const inner = stackFullExecutor(calls);
+    const cancelling: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        const result = await inner.run(input);
+        if (input.step.id === "close") {
+          // Board-only cancel after the closing session: the reusable C10
+          // boundary must read the board and skip any external commit/merge.
+          board.cancel(taskId, "main");
+        }
+        return result;
+      },
+    };
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: STACK_AGENTS, executor: cancelling },
+    });
+
+    assert.ok(calls.includes("close"));
+    assert.equal(board.getTask(taskId)?.status, "cancelled");
+    assert.equal(result.blocked, 0);
+    assert.equal(result.skipped, 1);
+  });
+
+  void it("C5: an unknown stack assignee fails before claim without mutations", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "unknown assignee", "ghost-agent");
+    const { executor, calls } = fakeExecutor({ run: () => undefined });
+    const agents = STACK_AGENTS;
+    const agentRefs = [
+      agents.architect,
+      agents.planner,
+      agents.reviewer,
+      agents.implementer,
+      agents.verifier,
+      agents.implementerLocal as string,
+    ].map((id) => ({ id, model: "test/model#high" }));
+    const eventsBefore = board.events({ taskId }).length;
+
+    await assert.rejects(
+      runCodingTeam({} as OpenCodeClient, board, {
+        ...teamOptions(repo, teamId, "run-unknownagent", executor),
+        agents: agentRefs,
+        cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor() },
+      }),
+      (error: unknown) =>
+        error instanceof TeamError &&
+        error.code === "invalid_input" &&
+        /unknown agent "ghost-agent"/.test(error.message),
+    );
+
+    assert.equal(board.getTask(taskId)?.status, "backlog");
+    assert.equal(board.getTask(taskId)?.stackRun, undefined);
+    assert.equal(board.events({ taskId }).length, eventsBefore);
+    assert.equal(calls.length, 0);
+    assert.equal(fs.existsSync(cardDirFor(repo, "run-unknownagent", taskId)), false);
+  });
+
+  void it("C5: implementer and closing use the known stack agent model", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "agent model");
+    const agents = STACK_AGENTS;
+    const agentRefs = [
+      agents.architect,
+      agents.planner,
+      agents.reviewer,
+      agents.verifier,
+      agents.implementerLocal as string,
+      agents.implementer,
+    ].map((id) => ({
+      id,
+      model:
+        id === agents.implementer
+          ? "impl/model#high"
+          : id === agents.implementerLocal
+            ? "test/local-model"
+            : "test/model#high",
+    }));
+    const exploratoryPlan = JSON.stringify({
+      ...(JSON.parse(stackPlanText()) as Record<string, unknown>),
+      cards: [
+        {
+          ...(JSON.parse(stackPlanText()) as { cards: Array<Record<string, unknown>> })
+            .cards[0],
+          kind: "exploratory",
+        },
+      ],
+    });
+    const seen: Array<{ id: string; model?: string }> = [];
+    const base = stackFullExecutor();
+    const executor: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        if (input.step.id === "plan") return ok(input, exploratoryPlan);
+        const result = await base.run(input);
+        if (input.step.id.startsWith("implement-") || input.step.id === "close") {
+          seen.push({ id: input.step.id, model: input.step.model });
+        }
+        return result;
+      },
+    };
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-agentmodel", fakeExecutor({ run: () => undefined }).executor),
+      agents: agentRefs,
+      cardStack: { agents: STACK_AGENTS, executor },
+    });
+
+    assert.equal(result.merged, 1);
+    assert.equal(seen.find((step) => step.id.startsWith("implement-"))?.model, "impl/model#high");
+    assert.equal(seen.find((step) => step.id === "close")?.model, "impl/model#high");
+    assert.equal(readCard(repo, "run-agentmodel", taskId)?.card.phase, "closing");
+  });
+
+  void it("C8: same-run resume with a live worktree continues from currentCard", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const runId = "run-c8resume";
+    const { taskId, snapshot } = await failedCard2Run(repo, board, teamId, runId);
+    const worktree = snapshot.card.worktree as string;
+
+    board.retry(taskId, "main");
+    assert.equal(board.getTask(taskId)?.attempt, 1, "stack retry keeps the attempt");
+
+    const calls: string[] = [];
+    const second = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      resume: true,
+      cardStack: { agents: STACK_AGENTS, executor: stackResumeExecutor(2, calls) },
+    });
+
+    assert.equal(calls[0], "implement-card-2", "resume continues from currentCard");
+    assert.equal(calls.includes("implement-card-1"), false, "card 1 is not replayed");
+    assert.equal(second.merged, 1);
+    const after = readCard(repo, runId, taskId)?.card;
+    assert.equal(after?.phase, "closing");
+    assert.equal(after?.status, "succeeded");
+    assert.equal(after?.worktree, worktree, "the live worktree is reused");
+    assert.equal(fs.existsSync(worktree), false, "C10 deletes the worktree after accept");
+  });
+
+  void it("C8: a lost worktree restarts implementing from card 1 and keeps approval/PLAN/usage", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const runId = "run-c8losttree";
+    const { taskId, snapshot } = await failedCard2Run(repo, board, teamId, runId);
+    const before = snapshot.card;
+    const worktree = before.worktree as string;
+    assert.ok(fs.existsSync(worktree));
+
+    fs.rmSync(worktree, { recursive: true, force: true });
+    board.retry(taskId, "main");
+
+    const calls: string[] = [];
+    const second = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      resume: true,
+      cardStack: { agents: STACK_AGENTS, executor: stackResumeExecutor(2, calls) },
+    });
+
+    assert.equal(calls[0], "implement-card-1", "a lost worktree starts at card 1");
+    assert.equal(second.merged, 1);
+    const after = readCard(repo, runId, taskId)?.card;
+    assert.ok(after);
+    assert.deepEqual(after?.approval, before.approval);
+    assert.deepEqual(after?.plan, before.plan);
+    assert.deepEqual(
+      after?.usage.slice(0, before.usage.length),
+      before.usage,
+      "the ledger is append-only across a restart",
+    );
+    assert.equal(after?.worktree, worktree, "the fresh worktree uses the card path");
+    assert.equal(fs.existsSync(worktree), false, "C10 deletes it only after accept");
+  });
+
+  void it("C8: another attempt starts implementing from card 1 instead of reusing the tree", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const runId = "run-c8attempt1";
+    const { taskId, snapshot } = await failedCard2Run(repo, board, teamId, runId);
+    const oldWorktree = snapshot.card.worktree as string;
+    assert.equal(snapshot.card.attempt, 1);
+
+    board.retry(taskId, "main");
+    const claim = board.claim(taskId, "main");
+    assert.ok(claim);
+    board.start(taskId, claim.claimToken, `${runId}/${taskId}`);
+    board.submit(taskId, claim.claimToken, { status: "passed" }, { summary: "new attempt" });
+    board.rework(taskId, "main", "a real new attempt");
+    assert.equal(board.getTask(taskId)?.attempt, 2);
+
+    const calls: string[] = [];
+    const second = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-c8attempt2", fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: STACK_AGENTS, executor: stackResumeExecutor(2, calls) },
+    });
+
+    assert.equal(calls[0], "implement-card-1", "another attempt restarts at card 1");
+    assert.equal(second.merged, 1);
+    const after = readCard(repo, runId, taskId)?.card;
+    assert.equal(after?.attempt, 2);
+    assert.match(path.basename(after?.worktree as string), /-a2-/);
+    assert.notEqual(after?.worktree, oldWorktree);
+  });
+
+  void it("C8: cross-run reuse keeps stack_run, one card and the card's branch/base ledger", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const runIdA = "run-c8succ";
+    const taskId = createStackTask(board, teamId, "succeeded resume");
+    // Passes in the card worktree (one commit) and fails once the merge adds a
+    // second commit, so the external path is the only thing that sees it.
+    const postGateFails = [
+      { name: "post-merge-only", command: 'test "$(git rev-list --count HEAD)" -le 1' },
+    ];
+    const firstCalls: string[] = [];
+    const first = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runIdA, fakeExecutor({ run: () => undefined }).executor),
+      checks: postGateFails,
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(firstCalls) },
+    });
+    assert.equal(first.blocked, 1);
+    assert.match(
+      board.getTask(taskId)?.blockedReason ?? "",
+      /post-merge gate failed.*merge rolled back/,
+    );
+    assert.equal(
+      Number(git(repo, "rev-list", "--count", "HEAD")),
+      1,
+      "the post-merge gate rolled this run's merge back",
+    );
+    const succeeded = readCard(repo, runIdA, taskId)?.card;
+    assert.equal(succeeded?.status, "succeeded", "the card is kept as success evidence");
+    const worktree = succeeded?.worktree as string;
+    const branch = succeeded?.worktreeBranch as string;
+    const baseCommit = succeeded?.worktreeBaseCommit as string;
+    assert.ok(worktree && branch && baseCommit);
+    assert.ok(fs.existsSync(worktree), "the worktree survives a post-merge failure");
+    assert.notEqual(git(repo, "branch", "--list", branch), "", "the branch survives");
+    const usageLength = succeeded?.usage.length as number;
+
+    // Cross-run: a new runId reuses the old stack_run/card, commits the live
+    // worktree and accepts it once the gate is clean.
+    board.retry(taskId, "main");
+    const crossCalls: string[] = [];
+    const runIdB = "run-c8succnext";
+    const cross = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runIdB, fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(crossCalls) },
+    });
+    assert.equal(crossCalls.length, 0, "a succeeded card opens no session");
+    assert.equal(cross.merged, 1);
+    assert.equal(board.getTask(taskId)?.status, "done");
+    assert.equal(board.getTask(taskId)?.stackRun, runIdA, "the old stack run is kept");
+    assert.equal(readCard(repo, runIdB, taskId), undefined, "no second card.json is created");
+    const after = readCard(repo, runIdA, taskId)?.card;
+    assert.equal(after?.worktreeBranch, branch, "branch is read from the durable card");
+    assert.equal(after?.worktreeBaseCommit, baseCommit, "base is read from the durable card");
+    assert.equal(after?.usage.length, usageLength, "the ledger is not duplicated");
+    assert.equal(fs.existsSync(worktree), false, "accept removes the reused worktree");
+    assert.equal(after?.status, "succeeded");
+  });
+
+  void it("C8: lifecycle keeps the worktree on blocked and interrupted runs", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const blockedTask = createStackTask(board, teamId, "blocked card");
+    const blockedCalls: string[] = [];
+    const base = stackResumeExecutor(1, blockedCalls);
+    const blocking: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        if (input.step.id === "implement-card-1") {
+          blockedCalls.push(input.step.id);
+          return ok(
+            input,
+            JSON.stringify({
+              status: "blocked",
+              defect: "spec",
+              card: "card-1",
+              evidence: ["test — blocked"],
+              conflict: "test",
+              minimal_fix: "test",
+            }),
+          );
+        }
+        return base.run(input);
+      },
+    };
+    const blockedRun = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-c8blocked", fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: STACK_AGENTS, executor: blocking },
+    });
+    assert.equal(blockedRun.blocked, 1);
+    const blockedCard = readCard(repo, "run-c8blocked", blockedTask)?.card;
+    assert.equal(blockedCard?.status, "blocked");
+    assert.ok(fs.existsSync(blockedCard?.worktree as string), "blocked keeps the worktree");
+
+    const interruptedTask = createStackTask(board, teamId, "interrupted card");
+    const controller = new AbortController();
+    const interruptedCalls: string[] = [];
+    const inner = stackResumeExecutor(1, interruptedCalls);
+    const aborting: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        const result = await inner.run(input);
+        if (input.step.id === "implement-card-1") controller.abort();
+        return result;
+      },
+    };
+    const interruptedRun = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-c8interrupted", fakeExecutor({ run: () => undefined }).executor),
+      signal: controller.signal,
+      cardStack: { agents: STACK_AGENTS, executor: aborting },
+    });
+    assert.equal(interruptedRun.blocked, 1);
+    const interruptedCard = readCard(repo, "run-c8interrupted", interruptedTask)?.card;
+    assert.equal(interruptedCard?.status, "interrupted");
+    assert.ok(fs.existsSync(interruptedCard?.worktree as string), "interrupted keeps the worktree");
+  });
+
+  void it("C8: a cancelled card does not resume and keeps its worktree", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const runId = "run-c8cancelled";
+    const { taskId, snapshot } = await failedCard2Run(repo, board, teamId, runId);
+    const worktree = snapshot.card.worktree as string;
+
+    board.retry(taskId, "main");
+    writeCard(
+      repo,
+      { ...snapshot.card, status: "cancelled" },
+      { expectFileHash: snapshot.fileHash },
+    );
+
+    const calls: string[] = [];
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      resume: true,
+      cardStack: { agents: STACK_AGENTS, executor: stackResumeExecutor(2, calls) },
+    });
+
+    assert.equal(calls.length, 0, "a cancelled card opens no session");
+    assert.equal(result.blocked, 0);
+    assert.equal(readCard(repo, runId, taskId)?.card.status, "cancelled");
+    assert.ok(fs.existsSync(worktree), "cancelled keeps the worktree");
+    assert.equal(board.getTask(taskId)?.status, "backlog");
+  });
+
+  void it("C5: an unknown stack model fails before claim without mutations", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = board.createTask({
+      teamId,
+      title: "unknown model",
+      goal: "goal for unknown model",
+      actor: "lead",
+      flow: "stack",
+      model: "provider/unknown-model",
+    }).boardTaskId;
+    const { executor, calls } = fakeExecutor({ run: () => undefined });
+    const agents = STACK_AGENTS;
+    const agentRefs = [
+      agents.architect,
+      agents.planner,
+      agents.reviewer,
+      agents.implementer,
+      agents.verifier,
+      agents.implementerLocal as string,
+    ].map((id) => ({ id, model: "test/model#high" }));
+    const eventsBefore = board.events({ taskId }).length;
+
+    await assert.rejects(
+      runCodingTeam({} as OpenCodeClient, board, {
+        ...teamOptions(repo, teamId, "run-unknownmodel", executor),
+        agents: agentRefs,
+        cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor() },
+      }),
+      (error: unknown) =>
+        error instanceof TeamError &&
+        error.code === "invalid_input" &&
+        /effective implementer model "provider\/unknown-model" is not known/.test(error.message),
+    );
+
+    assert.equal(board.getTask(taskId)?.status, "backlog");
+    assert.equal(board.getTask(taskId)?.stackRun, undefined);
+    assert.equal(board.events({ taskId }).length, eventsBefore);
+    assert.equal(calls.length, 0);
+    assert.equal(fs.existsSync(cardDirFor(repo, "run-unknownmodel", taskId)), false);
+  });
+
+  void it("C10: a merge conflict leaves the card succeeded and keeps branch/worktree", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "conflicting merge");
+    const runId = "run-c10conflict";
+    const inner = stackFullExecutor();
+    const conflicting: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        if (input.step.id === "implement-card-1") {
+          // The worktree changes readme.md; the project gains its own commit on
+          // the same file, so the external merge must conflict.
+          fs.writeFileSync(path.join(input.workDir, "readme.md"), "worktree\n", "utf-8");
+          fs.writeFileSync(path.join(repo, "readme.md"), "project\n", "utf-8");
+          git(repo, "add", "readme.md");
+          git(repo, "commit", "-qm", "project side");
+        }
+        return inner.run(input);
+      },
+    };
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: STACK_AGENTS, executor: conflicting },
+    });
+
+    assert.equal(board.getTask(taskId)?.status, "review");
+    assert.equal(board.getTask(taskId)?.verification?.status, "failed");
+    assert.equal(result.merged, 0);
+    assert.equal(result.review, 1);
+    const card = readCard(repo, runId, taskId)?.card;
+    assert.equal(card?.status, "succeeded", "the card stays as success evidence");
+    const worktree = card?.worktree as string;
+    const branch = card?.worktreeBranch as string;
+    assert.ok(fs.existsSync(worktree), "the worktree is preserved on merge failure");
+    assert.notEqual(git(repo, "branch", "--list", branch), "", "the branch is preserved");
+    assert.equal(board.getTask(taskId)?.status === "done", false);
+  });
+
+  void it("C10: a pre-existing failing check is baseline, a newly failing one blocks", async () => {
+    const alwaysRed = [{ name: "pre-existing", command: "test -f never-existed.txt" }];
+    const newRed = { name: "post-merge-only", command: 'test "$(git rev-list --count HEAD)" -le 1' };
+
+    const clean = makeRepo();
+    const cleanBoard = makeBoard(clean);
+    const cleanTask = createStackTask(cleanBoard.board, cleanBoard.teamId, "baseline green");
+    const cleanResult = await runCodingTeam({} as OpenCodeClient, cleanBoard.board, {
+      ...teamOptions(clean, cleanBoard.teamId, "run-c10baseline", fakeExecutor({ run: () => undefined }).executor),
+      checks: alwaysRed,
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor() },
+    });
+    assert.equal(cleanResult.merged, 1, cleanResult.tasks[0]?.reason ?? "");
+    assert.equal(cleanBoard.board.getTask(cleanTask)?.status, "done");
+    assert.equal(
+      cleanBoard.board.getTask(cleanTask)?.verification?.status,
+      "passed",
+      "the pre-existing failure is not charged to this run",
+    );
+
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "baseline new red");
+    const blocked = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-c10baseline2", fakeExecutor({ run: () => undefined }).executor),
+      // The new check runs first: the post-merge gate stops on the first
+      // failure, so it must be the one that fails after the merge.
+      checks: [newRed, ...alwaysRed],
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor() },
+    });
+    assert.equal(blocked.merged, 0);
+    assert.equal(blocked.blocked, 1);
+    assert.match(board.getTask(taskId)?.blockedReason ?? "", /post-merge gate failed/);
+    assert.match(board.getTask(taskId)?.blockedReason ?? "", /post-merge-only/);
+    assert.equal(board.getTask(taskId)?.status, "blocked");
+    assert.equal(readCard(repo, "run-c10baseline2", taskId)?.card.status, "succeeded");
+  });
+
+  for (const document of ["SPEC.md", "PLAN.md", "plan.json"]) {
+    void it(`C10: editing ${document} before the external path blocks without commit or merge`, async () => {
+      const repo = makeRepo();
+      const { board, teamId } = makeBoard(repo);
+      const taskId = createStackTask(board, teamId, `drift ${document}`);
+      const runId = `run-c10drift${document.replace(/[^a-zA-Z0-9]/g, "")}`;
+      const headBefore = git(repo, "rev-parse", "HEAD");
+      const inner = stackFullExecutor();
+      const drifting: Executor = {
+        async run(input: ExecutorInput): Promise<StepExecution> {
+          const result = await inner.run(input);
+          if (input.step.id === "close") {
+            fs.writeFileSync(
+              path.join(cardDirFor(repo, runId, taskId), document),
+              "# edited after approval\n",
+              "utf-8",
+            );
+          }
+          return result;
+        },
+      };
+
+      const result = await runCodingTeam({} as OpenCodeClient, board, {
+        ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+        cardStack: { agents: STACK_AGENTS, executor: drifting },
+      });
+
+      assert.equal(board.getTask(taskId)?.status, "blocked");
+      assert.match(board.getTask(taskId)?.blockedReason ?? "", /invalid_checkpoint/);
+      assert.equal(readCard(repo, runId, taskId)?.card.status, "blocked");
+      assert.equal(result.blocked, 1);
+      assert.equal(git(repo, "rev-parse", "HEAD"), headBefore, "no commit and no merge ran");
+      assert.equal(git(repo, "branch", "--list", `deus/t-${taskId}-*`), "");
+    });
+  }
+
+  void it("C10: a stack card with no changes is blocked for a human, not accepted", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "no changes");
+    const runId = "run-c10nochanges";
+    const cleanExecutor: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        if (input.step.id === "plan") return ok(input, stackPlanText());
+        if (input.step.id === "plan-review") return ok(input, stackPassVerdict());
+        if (input.step.id.startsWith("verify-")) return ok(input, stackPassVerdict());
+        if (input.step.id === "implement-card-1") {
+          // The card needs a change to pass its own step check; close then
+          // reverts it, so the external commit sees a clean worktree.
+          const dir = path.join(input.workDir, "card-artifacts");
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(path.join(dir, "temporary.txt"), "temporary\n", "utf-8");
+          return ok(input, "Implemented.");
+        }
+        if (input.step.id === "close") {
+          fs.rmSync(path.join(input.workDir, "card-artifacts"), { recursive: true, force: true });
+          return ok(input, "Closed without net changes.");
+        }
+        return ok(input, stackDraft([]));
+      },
+    };
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: STACK_AGENTS, executor: cleanExecutor },
+    });
+
+    assert.equal(board.getTask(taskId)?.status, "blocked");
+    assert.match(
+      board.getTask(taskId)?.blockedReason ?? "",
+      /stack produced no changes; a human must retry or reset/,
+    );
+    assert.equal(readCard(repo, runId, taskId)?.card.status, "succeeded");
+    assert.equal(result.merged, 0);
+    assert.equal(result.blocked, 1);
+    const types = board.events({ taskId }).map((event) => event.type);
+    assert.equal(types.includes("task/submitted"), false, "no submit(skipped) for a stack card");
+    assert.equal(types.includes("task/accepted"), false, "no accept without a merge");
+  });
+
+  void it("C10: one failing stack card is isolated from a succeeding one", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const firstTask = createStackTask(board, teamId, "isolation pass");
+    const failingTask = createStackTask(board, teamId, "isolation fail");
+    const runId = "run-c10isolation";
+    const inner = stackFullExecutor();
+    const split: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        if (
+          input.step.id === "implement-card-1" &&
+          path.basename(input.workDir).includes(failingTask)
+        ) {
+          return { ...ok(input), status: "failed", error: "simulated internal failure" };
+        }
+        return inner.run(input);
+      },
+    };
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: STACK_AGENTS, executor: split },
+    });
+
+    assert.equal(board.getTask(failingTask)?.status, "blocked");
+    assert.equal(board.getTask(firstTask)?.status, "done");
+    assert.equal(result.merged, 1);
+    assert.equal(result.blocked, 1);
+    assert.equal(teamExitCode(result), 2);
+    const record = loadTeamRun(repo, runId);
+    assert.equal(record?.tasks.length, 2, "team.json records both cards");
+    const byId = new Map(record?.tasks.map((task) => [task.boardTaskId, task.status]));
+    assert.equal(byId.get(firstTask), "merged");
+    assert.equal(byId.get(failingTask), "blocked");
   });
 });

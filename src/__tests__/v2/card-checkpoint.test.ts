@@ -1,4 +1,5 @@
 import assert from "node:assert";
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -10,11 +11,15 @@ import {
   approveSpec,
   cardDirFor,
   cardFile,
+  CardBusyError,
   CardCheckpointError,
   CardConflictError,
+  cardLockPath,
   initCard,
   readCard,
+  updateCard,
   validateCard,
+  withCardLock,
   writeCard,
   type CardCheckpoint,
   type CardPhase,
@@ -80,6 +85,49 @@ function validCard(overrides: Partial<CardCheckpoint> = {}): CardCheckpoint {
     createdAt: at,
     updatedAt: at,
     ...overrides,
+  };
+}
+
+/**
+ * The exact shape a 2a writer produced (SPEC §7.2): no 2b optional progress
+ * fields. It must load and resume without a migration.
+ */
+function card2aFixture(): Record<string, unknown> {
+  const at = new Date(0).toISOString();
+  return {
+    version: 1,
+    taskId: TASK_ID,
+    stackRun: STACK_RUN,
+    flow: "stack",
+    phase: "awaiting_spec",
+    status: "waiting",
+    attempt: 1,
+    worktree: ".deus/worktrees/t-bt-abc123-a1",
+    spec: { path: "SPEC.md", hash: sha("spec") },
+    questions: ["What is the goal?"],
+    planRework: 0,
+    planLimitRework: false,
+    currentCard: 0,
+    cardRework: 0,
+    cardPlanRework: 0,
+    gateAttempt: 0,
+    usage: [
+      {
+        usageKey: `${STACK_RUN}/${TASK_ID}/1`,
+        sessionId: "ses_1",
+        role: "architect",
+        agent: "architect",
+        model: "provider/model#variant",
+        attempt: 1,
+        phase: "discover",
+        cost: 0.0123,
+        costKnown: true,
+        state: "complete",
+        recordedAt: at,
+      },
+    ],
+    createdAt: at,
+    updatedAt: at,
   };
 }
 
@@ -339,6 +387,112 @@ describe("writeCard CAS", () => {
   });
 });
 
+describe("updateCard", () => {
+  function seed(): { dir: string; snapshot: CardSnapshot } {
+    const dir = project();
+    const snapshot = initCard(dir, {
+      taskId: TASK_ID,
+      stackRun: STACK_RUN,
+      flow: "stack",
+      attempt: 1,
+    });
+    return { dir, snapshot };
+  }
+
+  it("mutates the snapshot read inside the lock and returns the written one", () => {
+    const { dir, snapshot } = seed();
+    const written = updateCard(
+      dir,
+      STACK_RUN,
+      TASK_ID,
+      (card) => ({ ...card, planRework: 3 }),
+      { expectedFileHash: snapshot.fileHash },
+    );
+    assert.ok(written);
+    assert.strictEqual(written.card.planRework, 3);
+    assert.notStrictEqual(written.fileHash, snapshot.fileHash);
+    assert.strictEqual(readCard(dir, STACK_RUN, TASK_ID)?.card.planRework, 3);
+    assert.strictEqual(fs.existsSync(cardLockPath(dir, STACK_RUN, TASK_ID)), false);
+  });
+
+  it("rejects a stale caller hash without changing the file", () => {
+    const { dir, snapshot } = seed();
+    updateCard(
+      dir,
+      STACK_RUN,
+      TASK_ID,
+      (card) => ({ ...card, planRework: 3 }),
+      { expectedFileHash: snapshot.fileHash },
+    );
+    const file = snapshotFile(dir);
+    const before = fs.readFileSync(file);
+    assert.throws(
+      () =>
+        updateCard(
+          dir,
+          STACK_RUN,
+          TASK_ID,
+          (card) => ({ ...card, planRework: 4 }),
+          { expectedFileHash: snapshot.fileHash },
+        ),
+      CardConflictError,
+    );
+    assert.deepStrictEqual(fs.readFileSync(file), before);
+    assert.strictEqual(readCard(dir, STACK_RUN, TASK_ID)?.card.planRework, 3);
+    assert.strictEqual(fs.existsSync(cardLockPath(dir, STACK_RUN, TASK_ID)), false);
+  });
+
+  it("applies exactly one of two updates that share a pre-lock hash", () => {
+    const { dir, snapshot } = seed();
+    const outcomes = [
+      () =>
+        updateCard(dir, STACK_RUN, TASK_ID, (card) => ({ ...card, currentCard: 1 }), {
+          expectedFileHash: snapshot.fileHash,
+        }),
+      () =>
+        updateCard(dir, STACK_RUN, TASK_ID, (card) => ({ ...card, currentCard: 2 }), {
+          expectedFileHash: snapshot.fileHash,
+        }),
+    ].map((run) => {
+      try {
+        return { ok: true as const, snapshot: run() };
+      } catch (error) {
+        return { ok: false as const, error };
+      }
+    });
+    assert.strictEqual(outcomes.filter((outcome) => outcome.ok).length, 1);
+    const failed = outcomes.find((outcome) => !outcome.ok);
+    assert.ok(failed && !failed.ok && failed.error instanceof CardConflictError);
+    const onDisk = readCard(dir, STACK_RUN, TASK_ID);
+    assert.ok(onDisk);
+    assert.ok(onDisk.card.currentCard === 1 || onDisk.card.currentCard === 2);
+  });
+
+  it("skips the write when mutate returns undefined", () => {
+    const { dir, snapshot } = seed();
+    const file = snapshotFile(dir);
+    const before = fs.readFileSync(file);
+    const result = updateCard(dir, STACK_RUN, TASK_ID, () => undefined, {
+      expectedFileHash: snapshot.fileHash,
+    });
+    assert.strictEqual(result, undefined);
+    assert.deepStrictEqual(fs.readFileSync(file), before);
+    assert.strictEqual(fs.existsSync(cardLockPath(dir, STACK_RUN, TASK_ID)), false);
+  });
+
+  it("conflicts when the card is missing", () => {
+    const dir = project();
+    assert.throws(
+      () =>
+        updateCard(dir, STACK_RUN, TASK_ID, (card) => card, {
+          expectedFileHash: sha("missing"),
+        }),
+      CardConflictError,
+    );
+    assert.strictEqual(fs.existsSync(snapshotFile(dir)), false);
+  });
+});
+
 describe("validateCard", () => {
   it("accepts a fully populated card", () => {
     validateCard(validCard());
@@ -453,6 +607,145 @@ describe("validateCard", () => {
         }),
       ),
     );
+  });
+
+  it("bounds currentCard to 0..7", () => {
+    validateCard(validCard({ currentCard: 0 }));
+    validateCard(validCard({ currentCard: 7 }));
+    expectInvalidCheckpoint(() => validateCard(validCard({ currentCard: 8 })));
+    expectInvalidCheckpoint(() => validateCard(validCard({ currentCard: -1 })));
+    expectInvalidCheckpoint(() => validateCard(validCard({ currentCard: 1.5 })));
+  });
+
+  it("bounds cardRework and cardPlanRework to 0..1", () => {
+    for (const field of ["cardRework", "cardPlanRework"] as const) {
+      validateCard(validCard({ [field]: 0 }));
+      validateCard(validCard({ [field]: 1 }));
+      expectInvalidCheckpoint(() => validateCard(validCard({ [field]: 2 })));
+      expectInvalidCheckpoint(() => validateCard(validCard({ [field]: -1 })));
+    }
+  });
+
+  it("requires gateAttempt to be a non-negative integer", () => {
+    validateCard(validCard({ gateAttempt: 0 }));
+    validateCard(validCard({ gateAttempt: 42 }));
+    expectInvalidCheckpoint(() => validateCard(validCard({ gateAttempt: -1 })));
+    expectInvalidCheckpoint(() => validateCard(validCard({ gateAttempt: 1.5 })));
+  });
+
+  it("requires cardEscalated to be boolean when present", () => {
+    validateCard(validCard({ cardEscalated: true }));
+    validateCard(validCard({ cardEscalated: false }));
+    expectInvalidCheckpoint(() =>
+      validateCard(validCard({ cardEscalated: "yes" as unknown as boolean })),
+    );
+  });
+
+  it("requires optional feedback/worktree fields to be non-empty strings when present", () => {
+    const fields = [
+      "escalationFeedback",
+      "verifiedPlanHash",
+      "preCardFingerprint",
+      "reworkFeedback",
+      "gateFeedback",
+      "worktreeBranch",
+      "worktreeBaseCommit",
+      "worktreeBaseBranch",
+    ] as const;
+    for (const field of fields) {
+      validateCard(validCard({ [field]: "value" }));
+      expectInvalidCheckpoint(() => validateCard(validCard({ [field]: "" })));
+      expectInvalidCheckpoint(() =>
+        validateCard(validCard({ [field]: 42 as unknown as string })),
+      );
+    }
+  });
+
+  it("keeps approval/plan invariants with the new fields present", () => {
+    const extended = validCard({
+      cardEscalated: true,
+      worktreeBranch: "deus/t-bt-abc123",
+      verifiedPlanHash: sha("plan"),
+    });
+    validateCard(extended);
+    expectInvalidCheckpoint(() => validateCard({ ...extended, approval: undefined }));
+    expectInvalidCheckpoint(() =>
+      validateCard({ ...extended, phase: "plan_review", plan: undefined }),
+    );
+  });
+});
+
+describe("2b progress fields and 2a compatibility", () => {
+  it("reads a 2a card that carries no 2b optional fields", () => {
+    const dir = project();
+    writeRawCard(dir, card2aFixture());
+    const snapshot = readCard(dir, STACK_RUN, TASK_ID);
+    assert.ok(snapshot);
+    assert.strictEqual(snapshot.card.version, 1);
+    assert.strictEqual(snapshot.card.phase, "awaiting_spec");
+    for (const field of [
+      "cardEscalated",
+      "escalationFeedback",
+      "verifiedPlanHash",
+      "preCardFingerprint",
+      "reworkFeedback",
+      "gateFeedback",
+      "worktreeBranch",
+      "worktreeBaseCommit",
+      "worktreeBaseBranch",
+    ]) {
+      assert.ok(!(field in snapshot.card), `${field} must stay absent`);
+    }
+  });
+
+  it("continues a 2a card through RMW without a migration or version bump", () => {
+    const dir = project();
+    writeRawCard(dir, card2aFixture());
+    const snapshot = readCard(dir, STACK_RUN, TASK_ID);
+    assert.ok(snapshot);
+    const written = updateCard(
+      dir,
+      STACK_RUN,
+      TASK_ID,
+      (card) => ({ ...card, planRework: 1 }),
+      { expectedFileHash: snapshot.fileHash },
+    );
+    assert.ok(written);
+    assert.strictEqual(written.card.version, 1);
+    assert.strictEqual(written.card.planRework, 1);
+    const onDisk = JSON.parse(fs.readFileSync(snapshotFile(dir), "utf-8")) as Record<string, unknown>;
+    assert.strictEqual(onDisk.version, 1);
+    assert.strictEqual(onDisk.currentCard, 0);
+    assert.ok(!("worktreeBranch" in onDisk));
+  });
+
+  it("preserves worktree fields and unknown keys across RMW", () => {
+    const dir = project();
+    const seeded = writeCard(dir, validCard(), { expectFileHash: undefined });
+    const file = snapshotFile(dir);
+    const raw = JSON.parse(fs.readFileSync(file, "utf-8")) as Record<string, unknown>;
+    raw.worktreeBranch = "deus/t-bt-abc123";
+    raw.worktreeBaseCommit = "0123456789abcdef";
+    raw.worktreeBaseBranch = "main";
+    raw.futureField = { keep: true };
+    fs.writeFileSync(file, `${JSON.stringify(raw, null, 2)}\n`, "utf-8");
+
+    const snapshot = readCard(dir, STACK_RUN, TASK_ID);
+    assert.ok(snapshot);
+    const written = updateCard(
+      dir,
+      STACK_RUN,
+      TASK_ID,
+      (card) => ({ ...card, currentCard: 3 }),
+      { expectedFileHash: snapshot.fileHash },
+    );
+    assert.ok(written);
+    assert.strictEqual(written.card.currentCard, 3);
+    assert.strictEqual(written.card.worktreeBranch, "deus/t-bt-abc123");
+    assert.strictEqual(written.card.worktreeBaseCommit, "0123456789abcdef");
+    assert.strictEqual(written.card.worktreeBaseBranch, "main");
+    assert.deepStrictEqual(written.card.futureField, { keep: true });
+    assert.ok(seeded.fileHash.length > 0);
   });
 });
 
@@ -634,5 +927,254 @@ describe("approveSpec", () => {
     expectInvalidCheckpoint(() => approveSpec(snapshot, cardDir, "human"));
     writeFile(path.join(cardDir, "SPEC.md"), "   \n\n");
     expectInvalidCheckpoint(() => approveSpec(snapshot, cardDir, "auto"));
+  });
+});
+
+describe("card lock", () => {
+  function deadPid(): number {
+    const child = spawnSync(process.execPath, ["-e", ""]);
+    assert.equal(typeof child.pid, "number");
+    return child.pid as number;
+  }
+
+  function cardOwner(
+    pid: number,
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      pid,
+      runId: STACK_RUN,
+      kind: "card",
+      taskId: TASK_ID,
+      stackRun: STACK_RUN,
+      acquiredAt: new Date(0).toISOString(),
+      ...overrides,
+    };
+  }
+
+  function writeCardLock(
+    dir: string,
+    owner: Record<string, unknown>,
+    stackRun = STACK_RUN,
+    taskId = TASK_ID,
+  ): string {
+    const file = cardLockPath(dir, stackRun, taskId);
+    writeFile(file, `${JSON.stringify(owner)}\n`);
+    return file;
+  }
+
+  it("builds card.lock next to the card and rejects traversal without creating .deus", () => {
+    const dir = project();
+    assert.strictEqual(
+      cardLockPath(dir, STACK_RUN, TASK_ID),
+      path.join(dir, ".deus", "runs", STACK_RUN, TASK_ID, "card.lock"),
+    );
+    // The lock lives beside card.json, not inside the card's worktree.
+    assert.strictEqual(
+      path.dirname(cardLockPath(dir, STACK_RUN, TASK_ID)),
+      path.dirname(cardFile(dir, STACK_RUN, TASK_ID)),
+    );
+    expectInvalidInput(() => cardLockPath(dir, "run-a/b", TASK_ID));
+    assert.strictEqual(fs.existsSync(path.join(dir, ".deus")), false);
+  });
+
+  it("holds the lock while reading the snapshot and releases it after the callback", () => {
+    const dir = project();
+    const observed: string[] = [];
+    const result = withCardLock(dir, STACK_RUN, TASK_ID, (snapshot) => {
+      assert.strictEqual(snapshot, undefined);
+      observed.push(fs.readFileSync(cardLockPath(dir, STACK_RUN, TASK_ID), "utf-8"));
+      return 42;
+    });
+    assert.strictEqual(result, 42);
+    assert.strictEqual(observed.length, 1);
+    const owner = JSON.parse(observed[0]!) as Record<string, unknown>;
+    assert.strictEqual(owner.pid, process.pid);
+    assert.strictEqual(owner.kind, "card");
+    assert.strictEqual(owner.taskId, TASK_ID);
+    assert.strictEqual(owner.stackRun, STACK_RUN);
+    assert.strictEqual(fs.existsSync(cardLockPath(dir, STACK_RUN, TASK_ID)), false);
+  });
+
+  it("takes over a dead owner and only one contender proceeds", () => {
+    const dir = project();
+    writeCardLock(dir, cardOwner(deadPid()));
+
+    let nestedBusy = false;
+    const winner = withCardLock(dir, STACK_RUN, TASK_ID, () => {
+      assert.throws(
+        () => withCardLock(dir, STACK_RUN, TASK_ID, () => "second"),
+        CardBusyError,
+      );
+      nestedBusy = true;
+      return "first";
+    });
+
+    assert.strictEqual(winner, "first");
+    assert.strictEqual(nestedBusy, true);
+    assert.strictEqual(fs.existsSync(cardLockPath(dir, STACK_RUN, TASK_ID)), false);
+  });
+
+  it("does not steal a live owner and leaves the lock file untouched", () => {
+    const dir = project();
+    const file = writeCardLock(dir, cardOwner(process.ppid));
+    const before = fs.readFileSync(file);
+
+    assert.throws(
+      () =>
+        withCardLock(dir, STACK_RUN, TASK_ID, () => "no", { waitMs: 100, pollMs: 10 }),
+      (error: unknown) =>
+        error instanceof CardBusyError && new RegExp(`pid ${process.ppid}`).test(error.message),
+    );
+    assert.deepStrictEqual(fs.readFileSync(file), before);
+  });
+
+  it("fails fast on a fresh unreadable owner instead of waiting out the grace period", () => {
+    const dir = project();
+    const file = writeCardLock(dir, {});
+    fs.writeFileSync(file, "not json", "utf-8");
+
+    const started = Date.now();
+    assert.throws(
+      () => withCardLock(dir, STACK_RUN, TASK_ID, () => "no"),
+      CardBusyError,
+    );
+    assert.ok(Date.now() - started < 1000, "must not wait the 60 s grace period");
+    assert.strictEqual(fs.readFileSync(file, "utf-8"), "not json");
+  });
+
+  it("takes over an unreadable owner past the grace period using mtime", () => {
+    const dir = project();
+    const file = writeCardLock(dir, {});
+    fs.writeFileSync(file, "not json", "utf-8");
+    const old = new Date(Date.now() - 120_000);
+    fs.utimesSync(file, old, old);
+
+    const owner = withCardLock(dir, STACK_RUN, TASK_ID, () => {
+      const text = fs.readFileSync(cardLockPath(dir, STACK_RUN, TASK_ID), "utf-8");
+      return JSON.parse(text) as Record<string, unknown>;
+    });
+    assert.strictEqual(owner.pid, process.pid);
+    assert.strictEqual(fs.existsSync(cardLockPath(dir, STACK_RUN, TASK_ID)), false);
+  });
+
+  it("fails closed on an ambiguous owner without changing the file", () => {
+    const dir = project();
+    const file = writeCardLock(dir, cardOwner(deadPid(), { taskId: "bt-other" }));
+    const before = fs.readFileSync(file);
+
+    assert.throws(
+      () => withCardLock(dir, STACK_RUN, TASK_ID, () => "no"),
+      (error: unknown) =>
+        error instanceof CardBusyError && /cannot attribute/.test(error.message),
+    );
+    assert.deepStrictEqual(fs.readFileSync(file), before);
+  });
+
+  it("rejects a stale expectedFileHash under the lock", () => {
+    const dir = project();
+    const first = initCard(dir, {
+      taskId: TASK_ID,
+      stackRun: STACK_RUN,
+      flow: "stack",
+      attempt: 1,
+    });
+    writeCard(dir, { ...first.card, planRework: 1 }, { expectFileHash: first.fileHash });
+    const file = cardFile(dir, STACK_RUN, TASK_ID);
+    const before = fs.readFileSync(file);
+
+    assert.throws(
+      () =>
+        withCardLock(dir, STACK_RUN, TASK_ID, () => "no", {
+          expectedFileHash: first.fileHash,
+        }),
+      CardConflictError,
+    );
+    assert.deepStrictEqual(fs.readFileSync(file), before);
+    assert.strictEqual(readCard(dir, STACK_RUN, TASK_ID)?.card.planRework, 1);
+    assert.strictEqual(fs.existsSync(cardLockPath(dir, STACK_RUN, TASK_ID)), false);
+  });
+
+  it("treats expectedFileHash: undefined as 'no file may exist'", () => {
+    const dir = project();
+    const created = withCardLock(
+      dir,
+      STACK_RUN,
+      TASK_ID,
+      (snapshot) => {
+        assert.strictEqual(snapshot, undefined);
+        return writeCard(dir, validCard(), { expectFileHash: undefined });
+      },
+      { expectedFileHash: undefined },
+    );
+    assert.strictEqual(created.card.taskId, TASK_ID);
+
+    assert.throws(
+      () => withCardLock(dir, STACK_RUN, TASK_ID, () => "no", { expectedFileHash: undefined }),
+      CardConflictError,
+    );
+  });
+
+  it("treats an omitted expectedFileHash like 'no file may exist'", () => {
+    const dir = project();
+    const first = initCard(dir, {
+      taskId: TASK_ID,
+      stackRun: STACK_RUN,
+      flow: "stack",
+      attempt: 1,
+    });
+    assert.ok(first.fileHash.length > 0);
+    assert.throws(
+      () => withCardLock(dir, STACK_RUN, TASK_ID, () => "no"),
+      CardConflictError,
+    );
+    assert.strictEqual(fs.existsSync(cardLockPath(dir, STACK_RUN, TASK_ID)), false);
+  });
+
+  it("is not reentrant: a nested acquire is busy, not a wait", () => {
+    const dir = project();
+    const started = Date.now();
+    withCardLock(dir, STACK_RUN, TASK_ID, () => {
+      assert.throws(
+        () => withCardLock(dir, STACK_RUN, TASK_ID, () => "inner"),
+        CardBusyError,
+      );
+    });
+    assert.ok(Date.now() - started < 1000);
+    assert.strictEqual(fs.existsSync(cardLockPath(dir, STACK_RUN, TASK_ID)), false);
+  });
+
+  it("releases the lock when the callback throws", () => {
+    const dir = project();
+    assert.throws(
+      () =>
+        withCardLock(dir, STACK_RUN, TASK_ID, () => {
+          throw new Error("boom");
+        }),
+      /boom/,
+    );
+    assert.strictEqual(fs.existsSync(cardLockPath(dir, STACK_RUN, TASK_ID)), false);
+  });
+
+  it("does not release a lock rewritten by another owner", () => {
+    const dir = project();
+    const file = cardLockPath(dir, STACK_RUN, TASK_ID);
+    withCardLock(dir, STACK_RUN, TASK_ID, () => {
+      writeCardLock(dir, cardOwner(4242));
+    });
+    assert.ok(fs.existsSync(file));
+    const owner = JSON.parse(fs.readFileSync(file, "utf-8")) as { pid: number };
+    assert.strictEqual(owner.pid, 4242);
+  });
+
+  it("never turns a held live lock into an unbounded wait", () => {
+    const dir = project();
+    writeCardLock(dir, cardOwner(process.ppid));
+    const started = Date.now();
+    assert.throws(
+      () => withCardLock(dir, STACK_RUN, TASK_ID, () => "no", { waitMs: 60, pollMs: 10 }),
+      CardBusyError,
+    );
+    assert.ok(Date.now() - started < 3000);
   });
 });

@@ -7,21 +7,44 @@ import {
   appendUsage,
   approveSpec,
   CardCheckpointError,
+  CardConflictError,
   cardDirFor,
   readCard,
-  writeCard,
+  updateCard,
   type CardCheckpoint,
   type CardPhase,
   type CardSnapshot,
 } from "./card-checkpoint.ts";
+import { formatImplementerBlock, parseImplementerBlock } from "./block.ts";
 import { isStepCostKnown } from "./pricing.ts";
+import { applyBaseline, runGate } from "./gate.ts";
+import { formatGateFeedback } from "./pipeline.ts";
 import { stackPermissions, type StackAgents } from "./roles.ts";
 import {
   buildArchitectPrompt,
+  buildStackCardPlanPrompt,
+  buildStackCardReviewPrompt,
+  buildStackClosePrompt,
+  buildStackImplementPrompt,
   buildStackPlannerPrompt,
   buildStackReviewerPrompt,
+  buildStackVerifierPrompt,
+  assertSingleCardRevision,
+  mergeSingleCardRevision,
   parseArchitectDraft,
+  parseCardPlanResponse,
 } from "./stack.ts";
+import {
+  assertMechanicalAgents,
+  cardAgent,
+  cardKind,
+  collectStackDiff,
+  formatGateEvidence,
+  resolveImplementerModel,
+  stackFingerprint,
+  writeCardDiffArtifact,
+  writeCardVerificationArtifact,
+} from "./stack-card.ts";
 import {
   parseStackPlan,
   PlanCardLimitError,
@@ -32,14 +55,15 @@ import {
   validateStackPlan,
   type StackPlan,
 } from "./stack-plan.ts";
-import type { Executor, PipelineStepDef, StepExecution } from "./types.ts";
+import type { Executor, CheckCommand, GateResult, PipelineStepDef, StepExecution } from "./types.ts";
 import { formatVerdict, parseVerdict, type Verdict } from "./verdict.ts";
 
 /**
- * Phase 2a executor for `flow=stack|stack_strict` cards. It owns only
- * discover/approval/pause: it never touches the board and never starts a
- * planning session (that is phase 2a C7). Every paid session is preceded by a
- * durable `card.json` and each session appends to the ledger.
+ * Phase 2b executor for `flow=stack|stack_strict` cards. It runs discover,
+ * approval, planning, plan review, implementing, verifying and closing; it
+ * never touches the board, and the external commit/merge/accept belongs to
+ * team. Every paid session is preceded by a durable `card.json` and each
+ * session appends to the ledger.
  */
 export interface CardStackTask {
   id: string;
@@ -47,6 +71,10 @@ export interface CardStackTask {
   attempt: number;
   title: string;
   goal: string;
+  /** Board card assignee; affects only the implementer session (Q5). */
+  assignee?: string;
+  /** Board card model override; affects only the implementer session (Q5). */
+  model?: string;
 }
 
 export interface CardStackOptions {
@@ -60,26 +88,55 @@ export interface CardStackOptions {
   executor: Executor;
   /** Optional per-step model override used only for usage bookkeeping. */
   modelFor?: (step: PipelineStepDef) => string;
+  /** Base run model when the card has no override. */
+  runModel?: string;
+  modelExplicit?: boolean;
+  /** Live agent models by id; the same source the team preflight validates. */
+  agentModels?: Readonly<Record<string, string | undefined>>;
+  /** Board card assignee/model overrides; Q5 applies them to the implementer. */
+  assignee?: string;
+  model?: string;
+  checks?: CheckCommand[];
+  baseline?: boolean;
+  checkTimeoutMs?: number;
+  /** Gate attempts per implementer/closing step. */
+  maxAttempts?: number;
+  /** Test seam for the emergency transition cap. */
+  maxPhaseTransitions?: number;
   timeoutMs: number;
   signal?: AbortSignal;
+  /**
+   * Safe-boundary cancel (SPEC §3.5.6): the runner reads the board and returns
+   * true when the card was cancelled. The stack itself never opens the board.
+   */
+  isCancelled?: () => boolean;
   onProgress?: (event: CardStackProgress) => void;
-  /** Phase 2a guard: any cap is refused before a session until 2c. */
+  /** Phase 2b guard: any cap is refused before a session until 2c. */
   maxCost?: number;
 }
 
 export type CardStackResultStatus =
   | "awaiting_spec"
-  | "plan_accepted"
   | "blocked"
   | "failed"
   | "interrupted"
-  | "cancelled";
+  | "cancelled"
+  | "succeeded";
+
+export interface CardStackClosingEvidence {
+  gate: GateResult;
+  sessionID: string;
+  agent: string;
+  model: string;
+}
 
 export interface CardStackResult {
   status: CardStackResultStatus;
   /** Absent only when no checkpoint could be read. */
   card: CardCheckpoint | undefined;
   error?: string;
+  /** Closing evidence for the external submit/finalizer; never written to card.json. */
+  closing?: CardStackClosingEvidence;
 }
 
 export type CardStackProgress =
@@ -92,7 +149,20 @@ const PLAN_ARTIFACT = /^plan-attempt-(\d+)\.md$/;
 const PLAN_REVIEW_ARTIFACT = /^plan-review-attempt-(\d+)\.md$/;
 const RESUMABLE_STATUSES = new Set(["blocked", "failed", "interrupted"]);
 const CARD_STACK_FLOWS: readonly TaskFlow[] = ["stack", "stack_strict"];
-const MAX_PHASE_TRANSITIONS = 16;
+/** Emergency absolute cap; the normal budget is computed per accepted plan. */
+export const MAX_PHASE_TRANSITIONS = 128;
+/** Below the accepted plan the run can only discover/plan/review. */
+const MIN_PHASE_TRANSITIONS = 16;
+
+/**
+ * N1: one transition covers an advance plus a session/gate step. The per-card
+ * allowance leaves room for implement, verify, one rework and one plan rework.
+ */
+export function phaseTransitionBudget(cardCount: number): number {
+  const count =
+    Number.isFinite(cardCount) && cardCount > 0 ? Math.floor(cardCount) : 0;
+  return Math.min(MAX_PHASE_TRANSITIONS, Math.max(MIN_PHASE_TRANSITIONS, 8 * count + 8));
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -121,12 +191,62 @@ function result(
   status: CardStackResultStatus,
   card: CardCheckpoint | undefined,
   error?: string,
+  closing?: CardStackClosingEvidence,
 ): CardStackResult {
-  return error === undefined ? { status, card } : { status, card, error };
+  const base: CardStackResult = { status, card };
+  if (error !== undefined) base.error = error;
+  if (closing !== undefined) base.closing = closing;
+  return base;
 }
 
 function blocked(card: CardCheckpoint | undefined, message: string): CardStackResult {
   return result("blocked", card, `invalid_checkpoint: ${message}`);
+}
+
+/**
+ * Runs the SPEC/PLAN guard before a paid session and turns a mismatch into a
+ * durable blocked card. The caller returns the result immediately, so no
+ * session starts after drift.
+ */
+function guardCardDocuments(
+  options: CardStackOptions,
+  snapshot: CardSnapshot,
+): CardStackResult | undefined {
+  try {
+    assertCardDocumentsUnchanged(snapshot.card, options.cardDir);
+    return undefined;
+  } catch (error) {
+    if (!(error instanceof CardCheckpointError)) throw error;
+    const stopped = persist(options, snapshot, { ...snapshot.card, status: "blocked" });
+    return blocked(stopped.card, error.message);
+  }
+}
+
+/**
+ * Cancellation boundary: runs before every implementer/verifier/closing session.
+ * The board is the source of truth (the CLI may have cancelled the task and is
+ * about to tombstone the card), so a board-cancelled or aborted run never opens
+ * a paid session. The card is re-read so a tombstone written by the CLI is
+ * reported even when the caller's snapshot is stale.
+ */
+function assertNotCancelled(
+  options: CardStackOptions,
+  snapshot: CardSnapshot,
+): CardStackResult | undefined {
+  let latest = snapshot;
+  try {
+    latest = readCard(options.projectDir, options.stackRun, options.task.id) ?? snapshot;
+  } catch {
+    // An unreadable checkpoint is not a cancel; the phase guard reports it.
+  }
+  if (options.isCancelled?.() === true || latest.card.status === "cancelled") {
+    return result("cancelled", latest.card);
+  }
+  if (options.signal?.aborted) {
+    const stopped = persist(options, latest, { ...latest.card, status: "interrupted" });
+    return result("interrupted", stopped.card, "run interrupted");
+  }
+  return undefined;
 }
 
 interface DiscoverArtifact {
@@ -317,6 +437,57 @@ function readPlanPair(cardDir: string): PlanPairRead {
   return { kind: "valid", plan, markdown, hash: hashBytes(Buffer.from(markdown, "utf-8")) };
 }
 
+/**
+ * SPEC §8.3: every implementer/verifier/closing session and the external
+ * finalizer re-check the approved contract. SPEC is compared as exact bytes;
+ * PLAN.md and plan.json must still render the same plan and match the card hash.
+ * Mismatch is fail-closed: the caller blocks the card before spending a session.
+ */
+export function assertCardDocumentsUnchanged(card: CardCheckpoint, cardDir: string): void {
+  if (card.spec === undefined || card.approval === undefined) {
+    throw new CardCheckpointError(
+      "invalid_checkpoint",
+      "approved SPEC is missing from the checkpoint",
+    );
+  }
+  let bytes: Buffer;
+  try {
+    bytes = fs.readFileSync(specFile(cardDir));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new CardCheckpointError("invalid_checkpoint", "approved SPEC.md is missing");
+    }
+    throw error;
+  }
+  const specHash = hashBytes(bytes);
+  if (card.spec.hash !== specHash || card.approval.hash !== specHash) {
+    throw new CardCheckpointError(
+      "invalid_checkpoint",
+      "SPEC.md changed after approval; restore it or reset the stack",
+    );
+  }
+
+  if (card.plan === undefined) {
+    throw new CardCheckpointError(
+      "invalid_checkpoint",
+      "approved PLAN is missing from the checkpoint",
+    );
+  }
+  const pair = readPlanPair(cardDir);
+  if (pair.kind === "absent") {
+    throw new CardCheckpointError("invalid_checkpoint", "approved PLAN.md is missing");
+  }
+  if (pair.kind === "error") {
+    throw new CardCheckpointError("invalid_checkpoint", pair.message);
+  }
+  if (pair.hash !== card.plan.hash) {
+    throw new CardCheckpointError(
+      "invalid_checkpoint",
+      "PLAN.md changed after approval; restore it or reset the stack",
+    );
+  }
+}
+
 /** Reviewer input: the card's accepted plan hash must match the files on disk. */
 function readAcceptedPlan(
   cardDir: string,
@@ -424,12 +595,27 @@ async function execute(options: CardStackOptions, step: PipelineStepDef, index: 
   }
 }
 
+/**
+ * One caller hash, one lock section, one CAS write. `next` is derived from the
+ * snapshot the caller read; `expectedFileHash` proves the file still matches it
+ * inside the lock, so a second writer conflicts instead of overwriting.
+ */
 function persist(
   options: CardStackOptions,
   snapshot: CardSnapshot,
   next: CardCheckpoint,
 ): CardSnapshot {
-  return writeCard(options.projectDir, next, { expectFileHash: snapshot.fileHash });
+  const written = updateCard(
+    options.projectDir,
+    snapshot.card.stackRun,
+    snapshot.card.taskId,
+    () => next,
+    { expectedFileHash: snapshot.fileHash },
+  );
+  if (written === undefined) {
+    throw new CardCheckpointError("invalid_checkpoint", "card update did not write");
+  }
+  return written;
 }
 
 /** Retry normalizes a resumable phase back to running before any session. */
@@ -448,18 +634,40 @@ function appendSessionUsage(
   role: string,
 ): CardSnapshot {
   if (!isNonEmpty(execution.sessionID)) return snapshot;
-  const next = appendUsage(snapshot.card, {
-    role,
-    agent: isNonEmpty(execution.agent) ? execution.agent : step.agent,
-    model: stepModel(options, step, execution),
-    sessionId: execution.sessionID,
-    cost: execution.cost,
-    costKnown: isStepCostKnown(execution),
-    attempt: execution.attempt ?? snapshot.card.attempt,
-    phase: snapshot.card.phase,
-    state: "complete",
-  });
-  return persist(options, snapshot, next);
+  const mutate = (card: CardCheckpoint): CardCheckpoint =>
+    appendUsage(card, {
+      role,
+      agent: isNonEmpty(execution.agent) ? execution.agent : step.agent,
+      model: stepModel(options, step, execution),
+      sessionId: execution.sessionID,
+      cost: execution.cost,
+      costKnown: isStepCostKnown(execution),
+      attempt: execution.attempt ?? card.attempt,
+      phase: card.phase,
+      state: "complete",
+    });
+
+  // A cancel may commit while the session runs. Appending to the pre-session
+  // snapshot would conflict (or resurrect `running`); instead re-read the
+  // current card and append to it, so `cancelled` and its ledger survive.
+  let expectedFileHash = snapshot.fileHash;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const written = updateCard(
+        options.projectDir,
+        options.stackRun,
+        options.task.id,
+        mutate,
+        { expectedFileHash },
+      );
+      return written ?? snapshot;
+    } catch (error) {
+      if (!(error instanceof CardConflictError) || attempt >= 2) throw error;
+      const current = readCard(options.projectDir, options.stackRun, options.task.id);
+      if (current === undefined) throw error;
+      expectedFileHash = current.fileHash;
+    }
+  }
 }
 
 function architectStep(options: CardStackOptions): PipelineStepDef {
@@ -480,7 +688,7 @@ function finalizeDiscover(
   snapshot: CardSnapshot,
   specMarkdown: string,
   questions: string[],
-): CardStackResult {
+): PhaseOutcome {
   const bytes = fs.readFileSync(specFile(options.cardDir));
   const hash = hashBytes(bytes);
   if (bytes.toString("utf-8") !== specMarkdown) {
@@ -497,9 +705,11 @@ function finalizeDiscover(
   });
 
   if (withSpec.card.flow === "stack" && questions.length === 0) {
+    // Auto-approval continues in the same dispatch: planning is the next
+    // phase, not a terminal result.
     const approved = approveSpec(withSpec, options.cardDir, "auto");
     options.onProgress?.({ type: "phase-change", phase: "planning" });
-    return result("plan_accepted", approved.card);
+    return { advance: approved };
   }
 
   writeQuestions(options.cardDir, questions);
@@ -516,7 +726,7 @@ function adoptDiscover(
   options: CardStackOptions,
   snapshot: CardSnapshot,
   draft: { specMarkdown: string; questions: string[] },
-): CardStackResult {
+): PhaseOutcome {
   const existing = readSpecBytes(options.cardDir);
   if (existing !== undefined) {
     if (existing.toString("utf-8") !== draft.specMarkdown) {
@@ -534,7 +744,7 @@ function adoptDiscover(
 async function runDiscover(
   options: CardStackOptions,
   snapshot: CardSnapshot,
-): Promise<CardStackResult> {
+): Promise<PhaseOutcome> {
   const normalized = normalizeResumable(options, snapshot);
   const card = normalized.card;
   if (card.approval !== undefined) {
@@ -610,14 +820,6 @@ type PhaseOutcome = CardStackResult | { advance: CardSnapshot };
 
 function isAdvance(outcome: PhaseOutcome): outcome is { advance: CardSnapshot } {
   return "advance" in outcome;
-}
-
-function readCurrentSnapshot(options: CardStackOptions): CardSnapshot {
-  const snapshot = readCard(options.projectDir, options.stackRun, options.task.id);
-  if (snapshot === undefined) {
-    throw new CardCheckpointError("invalid_checkpoint", "card.json disappeared during the run");
-  }
-  return snapshot;
 }
 
 function runAwaitingSpec(
@@ -872,15 +1074,25 @@ async function runPlanReview(
   );
 
   if (verdict.verdict === "pass") {
-    // One card write: staging 2a parks implementing as blocked, never running.
+    // Continue in the same dispatch: implementing is the next phase, not a
+    // terminal result. The transition budget grows once the plan is durable.
     const acceptedCard = persist(options, withUsage, {
       ...withUsage.card,
       phase: "implementing",
-      status: "blocked",
+      status: "running",
       plan: planRef(accepted.hash),
+      currentCard: withUsage.card.currentCard ?? 0,
+      cardRework: 0,
+      cardPlanRework: 0,
+      gateAttempt: 0,
+      cardEscalated: false,
+      verifiedPlanHash: undefined,
+      reworkFeedback: undefined,
+      escalationFeedback: undefined,
+      gateFeedback: undefined,
     });
     options.onProgress?.({ type: "phase-change", phase: "implementing" });
-    return result("plan_accepted", acceptedCard.card);
+    return { advance: acceptedCard };
   }
 
   if (verdict.verdict === "blocked") {
@@ -919,45 +1131,1052 @@ async function runPlanReview(
   return { advance: reworking };
 }
 
+interface CardProgress {
+  currentCard: number;
+  cardRework: number;
+  cardPlanRework: number;
+  gateAttempt: number;
+  cardEscalated: boolean;
+  escalationFeedback?: string;
+  reworkFeedback?: string;
+  gateFeedback?: string;
+  verifiedPlanHash?: string;
+  preCardFingerprint?: string;
+}
+
+function progressOf(card: CardCheckpoint): CardProgress {
+  return {
+    currentCard: card.currentCard ?? 0,
+    cardRework: card.cardRework ?? 0,
+    cardPlanRework: card.cardPlanRework ?? 0,
+    gateAttempt: card.gateAttempt ?? 0,
+    cardEscalated: card.cardEscalated === true,
+    escalationFeedback: card.escalationFeedback,
+    reworkFeedback: card.reworkFeedback,
+    gateFeedback: card.gateFeedback,
+    verifiedPlanHash: card.verifiedPlanHash,
+    preCardFingerprint: card.preCardFingerprint,
+  };
+}
+
+/** Extra durable flags; they survive read-modify-write. */
+function extraFlag(card: CardCheckpoint, key: string): boolean {
+  return card[key] === true;
+}
+
+function readCardBaseline(card: CardCheckpoint): GateResult | undefined {
+  const raw = card.cardStackBaseline;
+  if (!isRecord(raw) || typeof raw.status !== "string") return undefined;
+  return raw as unknown as GateResult;
+}
+
+interface CardImplementationEvidence {
+  cardIndex: number;
+  cardId: string;
+  agent: string;
+  model?: string;
+  sessionID: string;
+  gate: GateResult;
+  diffArtifact: string;
+}
+
+function readImplementationEvidence(card: CardCheckpoint): CardImplementationEvidence | undefined {
+  const raw = card.cardImplementation;
+  if (!isRecord(raw)) return undefined;
+  if (!isRecord(raw.gate) || typeof raw.gate.status !== "string") return undefined;
+  if (
+    !Number.isInteger(raw.cardIndex) ||
+    typeof raw.cardId !== "string" ||
+    typeof raw.agent !== "string" ||
+    typeof raw.sessionID !== "string" ||
+    typeof raw.diffArtifact !== "string"
+  ) {
+    return undefined;
+  }
+  return {
+    cardIndex: raw.cardIndex as number,
+    cardId: raw.cardId,
+    agent: raw.agent,
+    model: typeof raw.model === "string" ? raw.model : undefined,
+    sessionID: raw.sessionID,
+    gate: raw.gate as unknown as GateResult,
+    diffArtifact: raw.diffArtifact,
+  };
+}
+
+function readClosingEvidence(card: CardCheckpoint): CardStackClosingEvidence | undefined {
+  const raw = card.closingEvidence;
+  if (!isRecord(raw) || !isRecord(raw.gate)) return undefined;
+  if (
+    typeof raw.gate.status !== "string" ||
+    typeof raw.sessionID !== "string" ||
+    typeof raw.agent !== "string" ||
+    typeof raw.model !== "string"
+  ) {
+    return undefined;
+  }
+  return {
+    gate: raw.gate as unknown as GateResult,
+    sessionID: raw.sessionID,
+    agent: raw.agent,
+    model: raw.model,
+  };
+}
+
+interface ImplementerRoute {
+  agent: string;
+  model?: string;
+  executor: "local" | "paid";
+}
+
+/**
+ * Q5: board assignee/model affect only the implementer. Without an override the
+ * stack rule decides local vs paid; an override always means the paid
+ * implementer (or the explicitly assigned agent).
+ */
+function routeImplementer(
+  options: CardStackOptions,
+  card: { id: string; kind?: "mechanical" | "exploratory" },
+  progress: CardProgress,
+): ImplementerRoute {
+  const agents = options.agents;
+  const assignee = (options.task.assignee ?? options.assignee)?.trim();
+  const cardModel = (options.task.model ?? options.model)?.trim();
+  const override =
+    (assignee !== undefined && assignee.length > 0) ||
+    (cardModel !== undefined && cardModel.length > 0);
+
+  let agent: string;
+  let executor: "local" | "paid";
+  if (override) {
+    agent = assignee !== undefined && assignee.length > 0 ? assignee : agents.implementer;
+    executor = "paid";
+  } else {
+    agent = cardAgent(card as never, progress, agents);
+    executor =
+      agents.implementerLocal !== undefined && agent === agents.implementerLocal
+        ? "local"
+        : "paid";
+  }
+
+  let model: string | undefined;
+  if (executor === "local") {
+    model = resolveImplementerModel({
+      modelExplicit: options.modelExplicit,
+      runModel: options.runModel,
+      agent,
+      local: true,
+      localModel: agents.implementerLocalModel,
+    });
+  } else {
+    model = resolveImplementerModel({
+      modelExplicit: options.modelExplicit,
+      runModel: options.runModel,
+      cardModel: override ? cardModel : undefined,
+      agent,
+      agentModels: options.agentModels,
+    });
+  }
+  return { agent, model, executor };
+}
+
+function implementerStep(
+  options: CardStackOptions,
+  card: { id: string },
+  index: number,
+  specMarkdown: string,
+  planMarkdown: string,
+  route: ImplementerRoute,
+  gateFeedback: string,
+  progress: CardProgress,
+): PipelineStepDef {
+  const prompt = buildStackImplementPrompt(
+    taskText(options),
+    specMarkdown,
+    planMarkdown,
+    card as never,
+    index,
+    progress.reworkFeedback,
+    route.executor,
+    progress.escalationFeedback,
+  );
+  const retry =
+    gateFeedback.trim().length > 0
+      ? `${prompt}\n\n## Gate retry feedback\n\n${gateFeedback}\n\nИсправь причину падения проверок, не отключай проверки.`
+      : prompt;
+  return {
+    id: `implement-${card.id}`,
+    agent: route.agent,
+    model: route.model,
+    task: retry,
+    permissions: stackPermissions("implementer"),
+    gate: true,
+    requireChanges: progress.cardPlanRework === 0 && progress.cardEscalated !== true,
+  };
+}
+
+async function runImplementing(
+  options: CardStackOptions,
+  snapshot: CardSnapshot,
+): Promise<PhaseOutcome> {
+  const normalized = normalizeResumable(options, snapshot);
+  let current = normalized;
+  let card = current.card;
+
+  const guarded = guardCardDocuments(options, current);
+  if (guarded !== undefined) return guarded;
+
+  const spec = readApprovedSpec(options.cardDir, card);
+  if (!spec.ok) return blocked(card, spec.message);
+  const accepted = readAcceptedPlan(options.cardDir, card);
+  if (!accepted.ok) return blocked(card, accepted.message);
+  const plan = accepted.plan;
+  const progress = progressOf(card);
+  if (progress.currentCard < 0 || progress.currentCard >= plan.cards.length) {
+    return blocked(card, "card checkpoint currentCard is outside the accepted PLAN");
+  }
+  const planCard = plan.cards[progress.currentCard];
+  try {
+    assertMechanicalAgents(plan, options.agents, options.modelExplicit === true, progress);
+  } catch (error) {
+    return blocked(card, errorMessage(error));
+  }
+  const route = routeImplementer(options, planCard, progress);
+
+  const checks = options.checks ?? [];
+  const useBaseline = options.baseline !== false;
+  if (checks.length > 0 && useBaseline && readCardBaseline(card) === undefined) {
+    const baseline = await runGate(checks, options.workDir, {
+      timeoutMs: options.checkTimeoutMs,
+      stopOnFirstFailure: false,
+      signal: options.signal,
+    });
+    if (baseline.aborted || options.signal?.aborted) {
+      const interrupted = persist(options, current, {
+        ...card,
+        status: "interrupted",
+      });
+      return result("interrupted", interrupted.card, "run interrupted");
+    }
+    current = persist(options, current, { ...card, cardStackBaseline: baseline });
+    card = current.card;
+  }
+
+  const maxAttempts = Math.max(1, options.maxAttempts ?? 2);
+  let attempt = progress.gateAttempt;
+  if (attempt >= maxAttempts) {
+    return blocked(card, "gate attempt limit reached; retry the task to resume");
+  }
+  let feedback = progress.gateFeedback ?? "";
+  let preSessionFingerprint = stackFingerprint(options.workDir);
+
+  for (;;) {
+    const cancelled = assertNotCancelled(options, current);
+    if (cancelled !== undefined) return cancelled;
+    const nextAttempt = attempt + 1;
+    preSessionFingerprint = stackFingerprint(options.workDir);
+    // Durable pending state before the paid call.
+    current = persist(options, current, {
+      ...card,
+      phase: "implementing",
+      status: "running",
+      gateAttempt: nextAttempt,
+      preCardFingerprint: preSessionFingerprint,
+      gateFeedback: feedback.trim().length > 0 ? feedback : undefined,
+      cardImplementation: undefined,
+    });
+    card = current.card;
+
+    const sessionGuard = guardCardDocuments(options, current);
+    if (sessionGuard !== undefined) return sessionGuard;
+
+    const step = implementerStep(
+      options,
+      planCard,
+      progress.currentCard,
+      spec.text,
+      accepted.markdown,
+      route,
+      feedback,
+      progress,
+    );
+    const execution = await execute(options, step, card.usage.length);
+    const withUsage = appendSessionUsage(options, current, step, execution, "implementer");
+    current = withUsage;
+    if (withUsage.card.status === "cancelled") {
+      return result("cancelled", withUsage.card);
+    }
+    if (options.signal?.aborted) {
+      const interrupted = persist(options, withUsage, {
+        ...withUsage.card,
+        status: "interrupted",
+      });
+      return result("interrupted", interrupted.card, "run interrupted");
+    }
+    if (execution.status !== "succeeded") {
+      const failed = persist(options, withUsage, {
+        ...withUsage.card,
+        status: "failed",
+      });
+      return result("failed", failed.card, execution.error ?? "implementer session failed");
+    }
+    card = withUsage.card;
+
+    let report;
+    try {
+      report = parseImplementerBlock(execution.text);
+    } catch (error) {
+      const stopped = persist(options, withUsage, {
+        ...card,
+        status: "blocked",
+      });
+      return blocked(stopped.card, `implementer response is invalid: ${errorMessage(error)}`);
+    }
+
+    if (report) {
+      if (route.executor === "local") {
+        if (progress.cardEscalated) {
+          const failed = persist(options, withUsage, {
+            ...card,
+            status: "failed",
+          });
+          return result(
+            "failed",
+            failed.card,
+            `agent "${options.agents.implementerLocal}" blocked an already escalated card`,
+          );
+        }
+        const escalated = persist(options, withUsage, {
+          ...card,
+          phase: "implementing",
+          status: "running",
+          cardEscalated: true,
+          escalationFeedback: formatImplementerBlock(report),
+          gateAttempt: 0,
+          cardImplementation: undefined,
+          preCardFingerprint: stackFingerprint(options.workDir),
+        });
+        options.onProgress?.({ type: "phase-change", phase: "implementing" });
+        return { advance: escalated };
+      }
+
+      const defect = report.defect === "needs-exploration" ? "plan" : report.defect;
+      if (defect === "spec") {
+        const stopped = persist(options, withUsage, {
+          ...card,
+          status: "blocked",
+        });
+        return blocked(stopped.card, formatImplementerBlock(report));
+      }
+      if (progress.cardPlanRework >= 1) {
+        const stopped = persist(options, withUsage, {
+          ...card,
+          status: "blocked",
+        });
+        return blocked(
+          stopped.card,
+          `card plan rework limit reached\n\n${formatImplementerBlock(report)}`,
+        );
+      }
+      const replanning = persist(options, withUsage, {
+        ...card,
+        phase: "planning",
+        status: "running",
+        currentCard: progress.currentCard,
+        cardPlanRework: 1,
+        cardReplan: true,
+        reworkFeedback: formatImplementerBlock(report),
+        cardImplementation: undefined,
+      });
+      options.onProgress?.({ type: "phase-change", phase: "planning" });
+      return { advance: replanning };
+    }
+
+    if (step.requireChanges) {
+      const after = stackFingerprint(options.workDir);
+      if (
+        preSessionFingerprint !== undefined &&
+        after !== undefined &&
+        preSessionFingerprint === after
+      ) {
+        const failed = persist(options, withUsage, {
+          ...card,
+          status: "failed",
+        });
+        return result("failed", failed.card, "step produced no changes");
+      }
+    }
+
+    options.onProgress?.({ type: "phase-change", phase: "implementing" });
+    const gate = await runGate(checks, options.workDir, {
+      timeoutMs: options.checkTimeoutMs,
+      stopOnFirstFailure: (useBaseline ? readCardBaseline(card)?.status : undefined) !== "failed",
+      signal: options.signal,
+    });
+    const applied = applyBaseline(useBaseline ? readCardBaseline(card) : undefined, gate);
+    if (options.signal?.aborted || applied.aborted) {
+      const interrupted = persist(options, withUsage, {
+        ...card,
+        status: "interrupted",
+      });
+      return result("interrupted", interrupted.card, "run interrupted");
+    }
+
+    if (applied.status !== "failed") {
+      const diff = collectStackDiff(options.workDir);
+      const diffArtifact = writeCardDiffArtifact(
+        options.cardDir,
+        progress.currentCard,
+        planCard,
+        execution,
+        applied,
+        diff,
+      );
+      const verifying = persist(options, withUsage, {
+        ...card,
+        phase: "verifying",
+        status: "running",
+        currentCard: progress.currentCard,
+        verifiedPlanHash: undefined,
+        cardImplementation: {
+          cardIndex: progress.currentCard,
+          cardId: planCard.id,
+          agent: execution.agent,
+          model: execution.model,
+          sessionID: execution.sessionID,
+          gate: applied,
+          diffArtifact,
+        },
+      });
+      options.onProgress?.({ type: "phase-change", phase: "verifying" });
+      return { advance: verifying };
+    }
+
+    if (nextAttempt >= maxAttempts) {
+      const stopped = persist(options, withUsage, {
+        ...card,
+        status: "blocked",
+      });
+      return blocked(
+        stopped.card,
+        `gate failed after ${nextAttempt} attempt(s)\n\n${applied.error ?? "checks failed"}`,
+      );
+    }
+    feedback = formatGateFeedback(applied);
+    attempt = nextAttempt;
+  }
+}
+
+async function runVerifying(
+  options: CardStackOptions,
+  snapshot: CardSnapshot,
+): Promise<PhaseOutcome> {
+  const normalized = normalizeResumable(options, snapshot);
+  let current = normalized;
+  let card = current.card;
+
+  const guarded = guardCardDocuments(options, current);
+  if (guarded !== undefined) return guarded;
+
+  const spec = readApprovedSpec(options.cardDir, card);
+  if (!spec.ok) return blocked(card, spec.message);
+  const accepted = readAcceptedPlan(options.cardDir, card);
+  if (!accepted.ok) return blocked(card, accepted.message);
+  const plan = accepted.plan;
+  const progress = progressOf(card);
+  if (progress.currentCard < 0 || progress.currentCard >= plan.cards.length) {
+    return blocked(card, "card checkpoint currentCard is outside the accepted PLAN");
+  }
+  const planCard = plan.cards[progress.currentCard];
+  const evidence = readImplementationEvidence(card);
+  if (evidence === undefined) {
+    return blocked(card, "card verification has no implementation gate evidence");
+  }
+
+  const diff = collectStackDiff(options.workDir);
+  const step: PipelineStepDef = {
+    id: `verify-${planCard.id}`,
+    agent: options.agents.verifier,
+    task: buildStackVerifierPrompt(
+      spec.text,
+      accepted.markdown,
+      planCard,
+      progress.currentCard,
+      diff,
+      evidence.gate,
+    ),
+    permissions: stackPermissions("verifier"),
+  };
+  const sessionGuard = guardCardDocuments(options, current);
+  if (sessionGuard !== undefined) return sessionGuard;
+  const cancelled = assertNotCancelled(options, current);
+  if (cancelled !== undefined) return cancelled;
+
+  const execution = await execute(options, step, card.usage.length);
+  const withUsage = appendSessionUsage(options, current, step, execution, "verifier");
+  current = withUsage;
+  if (withUsage.card.status === "cancelled") {
+    return result("cancelled", withUsage.card);
+  }
+  if (options.signal?.aborted) {
+    const interrupted = persist(options, withUsage, {
+      ...withUsage.card,
+      status: "interrupted",
+    });
+    return result("interrupted", interrupted.card, "run interrupted");
+  }
+  if (execution.status !== "succeeded") {
+    const failed = persist(options, withUsage, {
+      ...withUsage.card,
+      status: "failed",
+    });
+    return result("failed", failed.card, execution.error ?? "verifier session failed");
+  }
+  card = withUsage.card;
+
+  let verdict: Verdict;
+  try {
+    verdict = parseVerdict(execution.text);
+  } catch (error) {
+    const stopped = persist(options, withUsage, {
+      ...card,
+      status: "blocked",
+    });
+    return blocked(stopped.card, `verifier response is invalid: ${errorMessage(error)}`);
+  }
+
+  writeCardVerificationArtifact(
+    options.cardDir,
+    progress.currentCard,
+    planCard,
+    execution,
+    verdict,
+    evidence.gate,
+    evidence.diffArtifact,
+  );
+  const verified = persist(options, withUsage, {
+    ...card,
+    verifiedPlanHash: card.plan?.hash,
+  });
+
+  if (verdict.verdict === "blocked") {
+    const stopped = persist(options, verified, {
+      ...verified.card,
+      status: "blocked",
+    });
+    return result("blocked", stopped.card, formatVerdict(verdict));
+  }
+  if (verdict.defect === "spec" || verdict.defect === "environment") {
+    const stopped = persist(options, verified, {
+      ...verified.card,
+      status: "blocked",
+    });
+    return blocked(stopped.card, `card verify defect: ${verdict.defect}\n\n${formatVerdict(verdict)}`);
+  }
+  if (verdict.defect === "plan") {
+    if (progress.cardPlanRework >= 1) {
+      const stopped = persist(options, verified, {
+        ...verified.card,
+        status: "blocked",
+      });
+      return blocked(stopped.card, `card plan rework limit reached\n\n${formatVerdict(verdict)}`);
+    }
+    const replanning = persist(options, verified, {
+      ...verified.card,
+      phase: "planning",
+      status: "running",
+      currentCard: progress.currentCard,
+      cardPlanRework: 1,
+      cardReplan: true,
+      reworkFeedback: formatVerdict(verdict),
+      verifiedPlanHash: undefined,
+      cardImplementation: undefined,
+    });
+    options.onProgress?.({ type: "phase-change", phase: "planning" });
+    return { advance: replanning };
+  }
+
+  if (verdict.verdict === "changes_requested") {
+    if (progress.cardRework === 1) {
+      const stopped = persist(options, verified, {
+        ...verified.card,
+        status: "blocked",
+      });
+      return blocked(stopped.card, `card rework limit reached\n\n${formatVerdict(verdict)}`);
+    }
+    const reworking = persist(options, verified, {
+      ...verified.card,
+      phase: "implementing",
+      status: "running",
+      cardRework: 1,
+      cardPlanRework: progress.cardPlanRework,
+      verifiedPlanHash: undefined,
+      gateAttempt: 0,
+      cardImplementation: undefined,
+      reworkFeedback: formatVerdict(verdict),
+      escalationFeedback: undefined,
+      gateFeedback: undefined,
+      preCardFingerprint: stackFingerprint(options.workDir),
+    });
+    options.onProgress?.({ type: "phase-change", phase: "implementing" });
+    return { advance: reworking };
+  }
+
+  const lastCard = progress.currentCard === plan.cards.length - 1;
+  const next = persist(options, verified, {
+    ...verified.card,
+    phase: lastCard ? "closing" : "implementing",
+    status: "running",
+    currentCard: lastCard ? progress.currentCard : progress.currentCard + 1,
+    cardRework: 0,
+    cardPlanRework: 0,
+    cardEscalated: false,
+    verifiedPlanHash: undefined,
+    gateAttempt: 0,
+    cardImplementation: undefined,
+    reworkFeedback: undefined,
+    escalationFeedback: undefined,
+    gateFeedback: undefined,
+    preCardFingerprint: stackFingerprint(options.workDir),
+  });
+  options.onProgress?.({ type: "phase-change", phase: lastCard ? "closing" : "implementing" });
+  return { advance: next };
+}
+
+async function runCardReplan(
+  options: CardStackOptions,
+  snapshot: CardSnapshot,
+): Promise<PhaseOutcome> {
+  const normalized = normalizeResumable(options, snapshot);
+  let current = normalized;
+  let card = current.card;
+
+  const spec = readApprovedSpec(options.cardDir, card);
+  if (!spec.ok) return blocked(card, spec.message);
+  const accepted = readAcceptedPlan(options.cardDir, card);
+  if (!accepted.ok) return blocked(card, accepted.message);
+  const plan = accepted.plan;
+  const progress = progressOf(card);
+  if (progress.currentCard < 0 || progress.currentCard >= plan.cards.length) {
+    return blocked(card, "card checkpoint currentCard is outside the accepted PLAN");
+  }
+  const planCard = plan.cards[progress.currentCard];
+  const feedback = progress.reworkFeedback ?? "";
+
+  const planStep: PipelineStepDef = {
+    id: `card-plan-${planCard.id}`,
+    agent: options.agents.planner,
+    task: buildStackCardPlanPrompt(
+      taskText(options),
+      spec.text,
+      accepted.markdown,
+      planCard,
+      progress.currentCard,
+      feedback,
+    ),
+    permissions: stackPermissions("planner"),
+  };
+  const planExecution = await execute(options, planStep, card.usage.length);
+  const withPlanUsage = appendSessionUsage(options, current, planStep, planExecution, "planner");
+  current = withPlanUsage;
+  if (withPlanUsage.card.status === "cancelled") {
+    return result("cancelled", withPlanUsage.card);
+  }
+  if (options.signal?.aborted) {
+    const interrupted = persist(options, withPlanUsage, {
+      ...withPlanUsage.card,
+      status: "interrupted",
+    });
+    return result("interrupted", interrupted.card, "run interrupted");
+  }
+  if (planExecution.status !== "succeeded") {
+    const failed = persist(options, withPlanUsage, {
+      ...withPlanUsage.card,
+      status: "failed",
+    });
+    return result("failed", failed.card, planExecution.error ?? "card planner failed");
+  }
+  current = withPlanUsage;
+
+  let revised;
+  try {
+    const parsed = parseCardPlanResponse(planExecution.text);
+    if (parsed.kind === "spec") {
+      const stopped = persist(options, current, {
+        ...current.card,
+        status: "blocked",
+      });
+      return blocked(
+        stopped.card,
+        `card planner reported a SPEC conflict\n\n${parsed.reason}`,
+      );
+    }
+    revised = parsed.plan;
+  } catch (error) {
+    const stopped = persist(options, current, {
+      ...current.card,
+      status: "blocked",
+    });
+    return blocked(
+      stopped.card,
+      `card planner response is invalid: ${errorMessage(error)}`,
+    );
+  }
+
+  try {
+    assertSingleCardRevision(plan, revised, progress.currentCard);
+    revised = mergeSingleCardRevision(plan, revised, progress.currentCard);
+    assertMechanicalAgents(revised, options.agents, options.modelExplicit === true);
+  } catch (error) {
+    const stopped = persist(options, current, {
+      ...current.card,
+      status: "blocked",
+    });
+    return blocked(stopped.card, `card plan rework rejected: ${errorMessage(error)}`);
+  }
+
+  const revisedMarkdown = renderStackPlanMarkdown(revised);
+  const reviewStep: PipelineStepDef = {
+    id: `card-plan-review-${planCard.id}`,
+    agent: options.agents.reviewer,
+    task: buildStackCardReviewPrompt(
+      spec.text,
+      revisedMarkdown,
+      revised.cards[progress.currentCard],
+      progress.currentCard,
+      feedback,
+    ),
+    permissions: stackPermissions("reviewer"),
+  };
+  const reviewExecution = await execute(options, reviewStep, current.card.usage.length);
+  const withReviewUsage = appendSessionUsage(
+    options,
+    current,
+    reviewStep,
+    reviewExecution,
+    "reviewer",
+  );
+  current = withReviewUsage;
+  if (withReviewUsage.card.status === "cancelled") {
+    return result("cancelled", withReviewUsage.card);
+  }
+  if (options.signal?.aborted) {
+    const interrupted = persist(options, withReviewUsage, {
+      ...withReviewUsage.card,
+      status: "interrupted",
+    });
+    return result("interrupted", interrupted.card, "run interrupted");
+  }
+  if (reviewExecution.status !== "succeeded") {
+    const failed = persist(options, withReviewUsage, {
+      ...withReviewUsage.card,
+      status: "failed",
+    });
+    return result("failed", failed.card, reviewExecution.error ?? "card plan reviewer failed");
+  }
+
+  let verdict: Verdict;
+  try {
+    verdict = parseVerdict(reviewExecution.text);
+  } catch (error) {
+    const stopped = persist(options, withReviewUsage, {
+      ...withReviewUsage.card,
+      status: "blocked",
+    });
+    return blocked(
+      stopped.card,
+      `card plan reviewer response is invalid: ${errorMessage(error)}`,
+    );
+  }
+  if (verdict.verdict !== "pass") {
+    const stopped = persist(options, withReviewUsage, {
+      ...withReviewUsage.card,
+      status: "blocked",
+    });
+    return blocked(
+      stopped.card,
+      `card plan rework limit reached\n\n${formatVerdict(verdict)}`,
+    );
+  }
+
+  const files = writePlanFiles(options.cardDir, revised);
+  const implementing = persist(options, withReviewUsage, {
+    ...withReviewUsage.card,
+    phase: "implementing",
+    status: "running",
+    currentCard: progress.currentCard,
+    plan: planRef(files.hash),
+    cardRework: 0,
+    cardPlanRework: 1,
+    cardEscalated: false,
+    cardReplan: undefined,
+    verifiedPlanHash: undefined,
+    gateAttempt: 0,
+    reworkFeedback: undefined,
+    escalationFeedback: undefined,
+    gateFeedback: undefined,
+    cardImplementation: undefined,
+    preCardFingerprint: stackFingerprint(options.workDir),
+  });
+  options.onProgress?.({ type: "phase-change", phase: "implementing" });
+  return { advance: implementing };
+}
+
+function acceptedCardsSummary(plan: StackPlan): string {
+  return plan.cards
+    .map(
+      (card, index) =>
+        `### ${index + 1}. ${card.id} — ${card.title}\nAccepted by the verifier.`,
+    )
+    .join("\n\n");
+}
+
+function writeCardCloseReport(
+  options: CardStackOptions,
+  plan: StackPlan,
+  result: StepExecution,
+  gate: GateResult,
+  diff: string,
+): void {
+  const rows = plan.cards.map((card, index) => {
+    return `| ${index + 1} | ${card.id} | ${card.title} | passed |`;
+  });
+  const text = [
+    "# Card stack close report",
+    "",
+    `- Task: \`${options.task.id}\``,
+    `- Run: \`${options.runId}\``,
+    `- Closed at: ${new Date().toISOString()}`,
+    `- SPEC hash: \`${options.task ? "" : ""}\``,
+    `- Close agent: \`${result.agent}\``,
+    `- Close model: \`${result.model ?? "unknown"}\``,
+    `- Close session: \`${result.sessionID || "none"}\``,
+    `- Close gate: **${gate.status}**`,
+    "",
+    "## Accepted cards",
+    "",
+    "| # | Card | Title | Verdict |",
+    "|---|---|---|---|",
+    ...rows,
+    "",
+    "## Close output",
+    "",
+    result.text || "(empty)",
+    "",
+    "## Final diff evidence",
+    "",
+    diff,
+  ].join("\n");
+  writeAtomic(path.join(options.cardDir, "close-report.md"), `${text}\n`);
+}
+
+async function runClosing(
+  options: CardStackOptions,
+  snapshot: CardSnapshot,
+): Promise<PhaseOutcome> {
+  const normalized = normalizeResumable(options, snapshot);
+  let current = normalized;
+  let card = current.card;
+
+  if (card.status === "succeeded") {
+    return result("succeeded", card, undefined, readClosingEvidence(card));
+  }
+
+  const guarded = guardCardDocuments(options, current);
+  if (guarded !== undefined) return guarded;
+
+  const spec = readApprovedSpec(options.cardDir, card);
+  if (!spec.ok) return blocked(card, spec.message);
+  const accepted = readAcceptedPlan(options.cardDir, card);
+  if (!accepted.ok) return blocked(card, accepted.message);
+  const plan = accepted.plan;
+  const progress = progressOf(card);
+  const checks = options.checks ?? [];
+  const useBaseline = options.baseline !== false;
+  const maxAttempts = Math.max(1, options.maxAttempts ?? 2);
+  let attempt = progress.gateAttempt;
+  if (attempt >= maxAttempts) {
+    return blocked(card, "closing gate attempt limit reached; retry the task to resume");
+  }
+  let feedback = progress.gateFeedback ?? "";
+
+  for (;;) {
+    const cancelled = assertNotCancelled(options, current);
+    if (cancelled !== undefined) return cancelled;
+    const nextAttempt = attempt + 1;
+    current = persist(options, current, {
+      ...card,
+      phase: "closing",
+      status: "running",
+      gateAttempt: nextAttempt,
+      preCardFingerprint: stackFingerprint(options.workDir),
+      gateFeedback: feedback.trim().length > 0 ? feedback : undefined,
+    });
+    card = current.card;
+
+    const prompt = buildStackClosePrompt(
+      taskText(options),
+      spec.text,
+      accepted.markdown,
+      acceptedCardsSummary(plan),
+      collectStackDiff(options.workDir),
+    );
+    const step: PipelineStepDef = {
+      id: "close",
+      agent: options.agents.implementer,
+      model: resolveImplementerModel({
+        modelExplicit: options.modelExplicit,
+        runModel: options.runModel,
+        agent: options.agents.implementer,
+        agentModels: options.agentModels,
+      }),
+      task:
+        feedback.trim().length > 0
+          ? `${prompt}\n\n## Gate retry feedback\n\n${feedback}\n\nИсправь причину падения проверок, не отключай проверки.`
+          : prompt,
+      permissions: stackPermissions("implementer"),
+      gate: true,
+    };
+    const sessionGuard = guardCardDocuments(options, current);
+    if (sessionGuard !== undefined) return sessionGuard;
+
+    const execution = await execute(options, step, card.usage.length);
+    const withUsage = appendSessionUsage(options, current, step, execution, "implementer");
+    current = withUsage;
+    if (withUsage.card.status === "cancelled") {
+      return result("cancelled", withUsage.card);
+    }
+    if (options.signal?.aborted) {
+      const interrupted = persist(options, withUsage, {
+        ...withUsage.card,
+        status: "interrupted",
+      });
+      return result("interrupted", interrupted.card, "run interrupted");
+    }
+    if (execution.status !== "succeeded") {
+      const failed = persist(options, withUsage, {
+        ...withUsage.card,
+        status: "failed",
+      });
+      return result("failed", failed.card, execution.error ?? "close session failed");
+    }
+    card = withUsage.card;
+
+    let report;
+    try {
+      report = parseImplementerBlock(execution.text);
+    } catch (error) {
+      const stopped = persist(options, withUsage, {
+        ...card,
+        status: "blocked",
+      });
+      return blocked(stopped.card, `close response is invalid: ${errorMessage(error)}`);
+    }
+    if (report) {
+      const stopped = persist(options, withUsage, {
+        ...card,
+        status: "blocked",
+      });
+      return blocked(stopped.card, formatImplementerBlock(report));
+    }
+
+    const gate = await runGate(checks, options.workDir, {
+      timeoutMs: options.checkTimeoutMs,
+      stopOnFirstFailure: (useBaseline ? readCardBaseline(card)?.status : undefined) !== "failed",
+      signal: options.signal,
+    });
+    const applied = applyBaseline(useBaseline ? readCardBaseline(card) : undefined, gate);
+    if (options.signal?.aborted || applied.aborted) {
+      const interrupted = persist(options, withUsage, {
+        ...card,
+        status: "interrupted",
+      });
+      return result("interrupted", interrupted.card, "run interrupted");
+    }
+    if (applied.status === "failed") {
+      if (nextAttempt >= maxAttempts) {
+        const stopped = persist(options, withUsage, {
+          ...card,
+          status: "blocked",
+        });
+        return blocked(
+          stopped.card,
+          `closing gate failed after ${nextAttempt} attempt(s)\n\n${applied.error ?? "checks failed"}`,
+        );
+      }
+      feedback = formatGateFeedback(applied);
+      attempt = nextAttempt;
+      continue;
+    }
+
+    writeCardCloseReport(options, plan, execution, applied, collectStackDiff(options.workDir));
+    const closing: CardStackClosingEvidence = {
+      gate: applied,
+      sessionID: execution.sessionID,
+      agent: execution.agent,
+      model: execution.model ?? step.model ?? "unknown",
+    };
+    const succeeded = persist(options, withUsage, {
+      ...card,
+      phase: "closing",
+      status: "succeeded",
+      closingEvidence: closing,
+    });
+    options.onProgress?.({ type: "phase-change", phase: "closing" });
+    return result("succeeded", succeeded.card, undefined, closing);
+  }
+}
+
 async function dispatch(
   options: CardStackOptions,
   snapshot: CardSnapshot,
+  initialBudget = MIN_PHASE_TRANSITIONS,
 ): Promise<CardStackResult> {
   let current = snapshot;
+  let budget =
+    options.maxPhaseTransitions !== undefined
+      ? Math.max(1, Math.floor(options.maxPhaseTransitions))
+      : Math.max(1, initialBudget);
+  let budgetExpanded = options.maxPhaseTransitions !== undefined;
 
-  for (let transition = 0; transition < MAX_PHASE_TRANSITIONS; transition++) {
+  for (let transition = 0; transition < budget; transition++) {
     const card = current.card;
     if (card.status === "cancelled") {
       return result("cancelled", card);
-    }
-    if (card.phase === "implementing") {
-      const normalized = card.status === "running"
-        ? persist(options, current, { ...card, status: "blocked" })
-        : current;
-      return result("plan_accepted", normalized.card);
-    }
-    if (card.phase === "verifying" || card.phase === "closing") {
-      return result("plan_accepted", card);
     }
 
     let outcome: PhaseOutcome;
     if (card.phase === "awaiting_spec") {
       outcome = runAwaitingSpec(options, current);
     } else if (card.phase === "planning") {
-      outcome = await runPlanning(options, current);
+      outcome =
+        card.cardPlanRework === 1 && extraFlag(card, "cardReplan")
+          ? await runCardReplan(options, current)
+          : await runPlanning(options, current);
     } else if (card.phase === "plan_review") {
       outcome = await runPlanReview(options, current);
+    } else if (card.phase === "implementing") {
+      outcome = await runImplementing(options, current);
+    } else if (card.phase === "verifying") {
+      outcome = await runVerifying(options, current);
+    } else if (card.phase === "closing") {
+      outcome = await runClosing(options, current);
     } else {
-      const discovered = await runDiscover(options, current);
-      if (discovered.status === "plan_accepted" && discovered.card?.phase === "planning") {
-        current = readCurrentSnapshot(options);
-        continue;
-      }
-      return discovered;
+      outcome = await runDiscover(options, current);
     }
 
     if (isAdvance(outcome)) {
       current = outcome.advance;
+      if (!budgetExpanded) {
+        const nextCard = current.card;
+        if (nextCard.phase === "implementing" && nextCard.plan !== undefined) {
+          const pair = readPlanPair(options.cardDir);
+          if (pair.kind === "valid") {
+            budget = phaseTransitionBudget(pair.plan.cards.length);
+            budgetExpanded = true;
+          }
+        }
+      }
       continue;
     }
     return outcome;
@@ -970,7 +2189,7 @@ async function dispatch(
 }
 
 /**
- * Run one phase-2a step of a stack card. Never touches the board; the caller
+ * Run one phase-2b step of a stack card. Never touches the board; the caller
  * (team/C8) translates the returned status into board transitions.
  */
 export async function runCardStack(options: CardStackOptions): Promise<CardStackResult> {
@@ -1025,7 +2244,14 @@ export async function runCardStack(options: CardStackOptions): Promise<CardStack
   }
 
   try {
-    return await dispatch(options, snapshot);
+    let initialBudget = MIN_PHASE_TRANSITIONS;
+    if (snapshot.card.plan !== undefined) {
+      const pair = readPlanPair(options.cardDir);
+      if (pair.kind === "valid") {
+        initialBudget = phaseTransitionBudget(pair.plan.cards.length);
+      }
+    }
+    return await dispatch(options, snapshot, initialBudget);
   } catch (error) {
     if (error instanceof CardCheckpointError) {
       let card: CardCheckpoint | undefined = snapshot.card;

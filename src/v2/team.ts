@@ -16,10 +16,11 @@ import {
   cardDirFor,
   initCard,
   readCard,
-  writeCard,
+  updateCard,
+  type CardCheckpoint,
   type CardSnapshot,
 } from "./card-checkpoint.ts";
-import { runCardStack } from "./card-stack.ts";
+import { assertCardDocumentsUnchanged, runCardStack } from "./card-stack.ts";
 import type { OpenCodeClient } from "./client.ts";
 import { SessionExecutor, type SessionExecutorOptions } from "./executor.ts";
 import { applyBaseline, runGate } from "./gate.ts";
@@ -33,6 +34,7 @@ import {
   deleteBranch,
   mergeBranch,
   isAncestor,
+  listFiles,
   resetKeeping,
   revParse,
   worktreeStatus,
@@ -68,6 +70,7 @@ import {
   type TeamTaskRecord,
 } from "./team-state.ts";
 import type { StackAgents } from "./roles.ts";
+import { resolveImplementerModel } from "./stack-card.ts";
 import type {
   CheckCommand,
   Executor,
@@ -291,6 +294,104 @@ function taskSettings(
       "invalid_input",
       error instanceof Error ? error.message : String(error),
     );
+  }
+}
+
+/**
+ * Availability preflight for a stack card: all stack roles and the effective
+ * implementer model must be known before the board is claimed. This is not a
+ * cost preflight; it never mutates the board, worktree or card.
+ */
+function assertStackAvailability(
+  task: BoardTask,
+  options: Pick<CodingTeamOptions, "agents" | "model" | "modelExplicit">,
+  agents: StackAgents,
+): void {
+  const roleAgents = [
+    agents.architect,
+    agents.planner,
+    agents.reviewer,
+    agents.implementer,
+    agents.verifier,
+  ];
+  if (agents.implementerLocal !== undefined) roleAgents.push(agents.implementerLocal);
+
+  const assignee = task.assignee?.trim();
+  const cardModel = task.model?.trim();
+  if (cardModel !== undefined && cardModel.length > 0) {
+    try {
+      assertModelRef(cardModel, "task model");
+    } catch (error) {
+      throw new TeamError(
+        "invalid_input",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+
+  if (options.agents === undefined) return;
+
+  const knownAgents = new Set(options.agents.map((agent) => agent.id));
+  const knownModels = new Set<string>([options.model]);
+  for (const agent of options.agents) {
+    if (agent.model !== undefined) knownModels.add(agent.model);
+  }
+
+  for (const id of roleAgents) {
+    if (!knownAgents.has(id)) {
+      throw new TeamError(
+        "invalid_input",
+        `stack role agent "${id}" is not available; available agents: ${[...knownAgents].sort().join(", ")}`,
+      );
+    }
+  }
+  if (
+    assignee !== undefined &&
+    assignee.length > 0 &&
+    !knownAgents.has(assignee)
+  ) {
+    throw new TeamError(
+      "invalid_input",
+      `task ${task.boardTaskId} is assigned to unknown agent "${assignee}"; available agents: ${[...knownAgents].sort().join(", ")}`,
+    );
+  }
+
+  const agentModels: Record<string, string | undefined> = {};
+  for (const agent of options.agents) {
+    if (agent.model !== undefined) agentModels[agent.id] = agent.model;
+  }
+  const routeAgent =
+    assignee !== undefined && assignee.length > 0 ? assignee : agents.implementer;
+  const effective = resolveImplementerModel({
+    modelExplicit: options.modelExplicit,
+    runModel: options.model,
+    cardModel: cardModel !== undefined && cardModel.length > 0 ? cardModel : undefined,
+    agent: routeAgent,
+    agentModels,
+  });
+  if (effective === undefined || !knownModels.has(effective)) {
+    throw new TeamError(
+      "invalid_input",
+      `effective implementer model "${effective ?? "unknown"}" is not known; known models: ${[...knownModels].sort().join(", ")}`,
+    );
+  }
+  if (
+    !options.modelExplicit &&
+    (cardModel === undefined || cardModel.length === 0) &&
+    agents.implementerLocalModel !== undefined
+  ) {
+    const localModel = resolveImplementerModel({
+      runModel: options.model,
+      agent: agents.implementerLocal ?? "implementer-local",
+      local: true,
+      localModel: agents.implementerLocalModel,
+    });
+    if (localModel !== undefined && !knownModels.has(localModel)) {
+      throw new TeamError(
+        "invalid_input",
+        `local implementer model "${localModel}" is not known; known models: ${[...knownModels].sort().join(", ")}`,
+      );
+    }
   }
 }
 
@@ -573,6 +674,179 @@ function verificationOf(status: Verification["status"], checks: unknown): Verifi
   return { status, checks };
 }
 
+interface ExternalFinalizeInput {
+  task: BoardTask;
+  deps: Deps;
+  claimToken: string;
+  workDir: string;
+  branch: string;
+  baseCommit: string;
+  baseBranch: string;
+  /** Gate of the work itself (session gate or the stack's closing gate). */
+  gate: GateResult | undefined;
+  /** Run-level baseline the post-merge gate is judged against. */
+  baseline: GateResult | undefined;
+  message: string;
+  /** `stack` never turns "no changes" into a skipped submit + review. */
+  noChanges: "session" | "stack";
+  sessionID?: string;
+  /** C6/C10 contract re-check. Called immediately before commit and merge. */
+  guard?: () => void;
+  /** Cancellation read at the same two points. */
+  cancelled?: () => boolean;
+}
+
+type ExternalFinalizeOutcome =
+  | { kind: "merged"; commit?: string; post: GateResult }
+  | { kind: "no-changes" }
+  | { kind: "review"; reason: string }
+  | { kind: "blocked"; reason: string }
+  | { kind: "cancelled"; reason: string };
+
+/**
+ * The one external path shared by session and stack cards: commit, merge,
+ * post-merge gate, submit, accept and cleanup. The internal stack produces the
+ * work; this function is the only place that lands it on the project branch.
+ * Callers supply their own baseline so a check that failed before the run is
+ * not mistaken for a new failure after the merge.
+ */
+async function completeExternalTask(
+  input: ExternalFinalizeInput,
+): Promise<ExternalFinalizeOutcome> {
+  const { deps, task } = input;
+  const { options, board, actor } = deps;
+  const cancelled = input.cancelled ?? (() => options.signal?.aborted === true);
+
+  input.guard?.();
+  if (cancelled()) return { kind: "cancelled", reason: "run interrupted" };
+
+  const committed = commitWorktree({
+    projectDir: options.projectDir,
+    workDir: input.workDir,
+    branch: input.branch,
+    message: input.message,
+  });
+
+  if (committed.status === "no-changes") {
+    if (input.noChanges === "session") {
+      board.submit(
+        task.boardTaskId,
+        input.claimToken,
+        verificationOf("skipped", { gate: input.gate }),
+        {
+          summary: "the worktree has no changes",
+          artifacts: input.sessionID ? [input.sessionID] : [],
+        },
+      );
+    }
+    return { kind: "no-changes" };
+  }
+
+  if (committed.status === "skipped") {
+    return { kind: "blocked", reason: committed.reason ?? "commit failed" };
+  }
+
+  return await deps.mergeLock(async () => {
+    input.guard?.();
+    if (cancelled()) return { kind: "cancelled", reason: "run interrupted" };
+    if (options.signal?.aborted) return { kind: "cancelled", reason: "run interrupted" };
+    // The exact commit this task merges into. `ORIG_HEAD` is shared mutable
+    // state: another git command may have moved it, so it must not decide a
+    // rollback.
+    const headBeforeMerge = revParse(options.projectDir, "HEAD");
+    const merge = mergeBranch({
+      projectDir: options.projectDir,
+      branch: input.branch,
+      baseCommit: input.baseCommit,
+      baseBranch: input.baseBranch,
+      runId: options.runId,
+      title: task.title,
+    });
+
+    if (merge.status === "merged" || merge.status === "already-merged") {
+      let post: GateResult;
+      try {
+        post = await gateAtHead(deps, input.baseline);
+      } catch (error) {
+        post = {
+          status: "failed",
+          checks: [],
+          durationMs: 0,
+          error: `post-merge gate crashed: ${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+      if (merge.commit === undefined) {
+        return { kind: "blocked", reason: "the merge commit is unknown; nothing was accepted" };
+      }
+      if (!isAncestor(options.projectDir, merge.commit, "HEAD")) {
+        return { kind: "blocked", reason: "HEAD no longer contains the merge; nothing was accepted" };
+      }
+
+      const interrupted = cancelled() || post.aborted === true;
+      if (interrupted || post.status !== "passed") {
+        // Only undo a merge this run created, and only to the commit we saw.
+        // `already-merged` means the project moved some other way: resetting
+        // there would throw away someone else's work.
+        const moved = merge.commit !== undefined && !headIs(options.projectDir, merge.commit);
+        const rolledBack =
+          merge.status === "merged" &&
+          merge.commit !== undefined &&
+          !moved &&
+          headBeforeMerge !== undefined &&
+          resetKeeping(options.projectDir, headBeforeMerge);
+        const suffix =
+          merge.status === "already-merged"
+            ? " (the branch was already merged; the project was left as is)"
+            : moved
+              ? " (HEAD moved after the merge; the project was not rolled back)"
+              : rolledBack
+                ? " (merge rolled back)"
+                : " (rollback failed: check the project by hand)";
+        return {
+          kind: "blocked",
+          reason: interrupted
+            ? `run interrupted after merge${suffix}`
+            : `post-merge gate failed: ${post.error ?? "checks failed"}${suffix}`,
+        };
+      }
+
+      board.submit(
+        task.boardTaskId,
+        input.claimToken,
+        verificationOf("passed", { gate: input.gate, merge: merge.status, post }),
+        {
+          summary: `merged ${input.branch}`,
+          artifacts: [input.branch, ...(input.sessionID ? [input.sessionID] : [])],
+        },
+      );
+      board.accept(task.boardTaskId, actor);
+
+      if (!options.keepWorktrees) {
+        removeWorkdir(options.projectDir, input.workDir);
+        deleteBranch(options.projectDir, input.branch);
+      }
+
+      return { kind: "merged", commit: merge.commit ?? committed.commit, post };
+    }
+
+    board.submit(
+      task.boardTaskId,
+      input.claimToken,
+      verificationOf("failed", { gate: input.gate, merge }),
+      {
+        summary: `merge ${merge.status}: ${merge.reason ?? "not merged"}`,
+        artifacts: [input.branch, ...(input.sessionID ? [input.sessionID] : [])],
+      },
+    );
+    board.addMessage(
+      task.boardTaskId,
+      actor,
+      `branch ${input.branch} was not merged: ${merge.reason ?? merge.status}`,
+    );
+    return { kind: "review", reason: merge.reason ?? merge.status };
+  });
+}
+
 /**
  * An agent that ignored the rule and committed leaves a clean tree whose HEAD
  * moved. Attach the branch to that commit so the work is not lost.
@@ -590,13 +864,134 @@ function attachAgentCommit(
   return createBranch(workDir, branch);
 }
 
+/**
+ * The per-card lock lives in the card directory and is created before
+ * `card.json`. A stale `card.lock` (or its `.tmp`/`.stale.*` siblings) is
+ * taken over by `withCardLock`; it is not a durable artifact and must not turn
+ * a missing checkpoint into a manual `blocked`/`reset-stack` detour.
+ */
+function isCardLockArtifact(name: string): boolean {
+  return name === "card.lock" || name.startsWith("card.lock.");
+}
+
 /** `false` for a missing directory: nothing was left behind. */
 function cardDirHasFiles(cardDir: string): boolean {
   try {
-    return fs.readdirSync(cardDir).length > 0;
+    return fs.readdirSync(cardDir).some((name) => !isCardLockArtifact(name));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;
+  }
+}
+
+interface StackWorktreeIdentity {
+  worktree: string;
+  attempt: number;
+  branch: string;
+  baseCommit: string;
+  baseBranch?: string;
+}
+
+function realPathOf(file: string): string | undefined {
+  try {
+    return fs.realpathSync(file);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A durable `card.worktree` is reusable only when it still belongs to this
+ * project, sits under `.deus/worktrees`, and its name carries the card's
+ * attempt. Anything else is a lost or foreign tree: a fresh worktree is the
+ * deterministic answer, and the card restarts from card 1.
+ */
+function reusableStackWorktree(
+  projectDir: string,
+  taskId: string,
+  attempt: number,
+  card: CardCheckpoint,
+): boolean {
+  if (typeof card.worktree !== "string") return false;
+  if (card.attempt !== attempt) return false;
+  const name = path.basename(card.worktree);
+  const prefix = `t-${taskId}-a${card.attempt}-`;
+  if (!name.startsWith(prefix) || name.length === prefix.length) return false;
+  if (typeof card.worktreeBranch !== "string" || card.worktreeBranch.length === 0) {
+    return false;
+  }
+  if (typeof card.worktreeBaseCommit !== "string" || card.worktreeBaseCommit.length === 0) {
+    return false;
+  }
+
+  const target = realPathOf(card.worktree);
+  const root = realPathOf(path.join(projectDir, ".deus", "worktrees"));
+  if (target === undefined || root === undefined) return false;
+  if (!target.startsWith(`${root}${path.sep}`)) return false;
+
+  return listFiles(projectDir, ["worktree", "list", "--porcelain"]).some(
+    (line) => line.startsWith("worktree ") && realPathOf(line.slice(9).trim()) === target,
+  );
+}
+
+/**
+ * Persist the worktree identity (C4 optional fields) used by the external
+ * finalizer after a cross-run retry. A new worktree also resets per-card
+ * progress; approval, PLAN and the ledger are preserved.
+ */
+function persistStackWorktree(
+  projectDir: string,
+  snapshot: CardSnapshot,
+  identity: StackWorktreeIdentity,
+  options: { reset: boolean; restart: boolean },
+): CardSnapshot {
+  let expected = snapshot.fileHash;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const written = updateCard(
+        projectDir,
+        snapshot.card.stackRun,
+        snapshot.card.taskId,
+        (card) => {
+          const next: CardCheckpoint = {
+            ...card,
+            worktree: identity.worktree,
+            attempt: identity.attempt,
+            worktreeBranch: identity.branch,
+            worktreeBaseCommit: identity.baseCommit,
+            worktreeBaseBranch: identity.baseBranch,
+          };
+          if (options.reset) {
+            next.currentCard = 0;
+            next.cardRework = 0;
+            next.cardPlanRework = 0;
+            next.gateAttempt = 0;
+            next.cardEscalated = false;
+            next.cardReplan = undefined;
+            next.verifiedPlanHash = undefined;
+            next.reworkFeedback = undefined;
+            next.escalationFeedback = undefined;
+            next.gateFeedback = undefined;
+            next.preCardFingerprint = undefined;
+            next.cardStackBaseline = undefined;
+            next.cardImplementation = undefined;
+          }
+          if (options.restart) {
+            next.phase = "implementing";
+            if (card.status === "succeeded") next.status = "running";
+          }
+          return next;
+        },
+        { expectedFileHash: expected },
+      );
+      return written ?? snapshot;
+    } catch (error) {
+      if (!(error instanceof CardConflictError) || attempt >= 2) throw error;
+      const current = readCard(projectDir, snapshot.card.stackRun, snapshot.card.taskId);
+      if (current === undefined) throw error;
+      snapshot = current;
+      expected = current.fileHash;
+    }
   }
 }
 
@@ -608,9 +1003,13 @@ function markCardBlocked(
 ): void {
   if (snapshot.card.status !== "running") return;
   try {
-    writeCard(projectDir, { ...snapshot.card, status: "blocked" }, {
-      expectFileHash: snapshot.fileHash,
-    });
+    updateCard(
+      projectDir,
+      snapshot.card.stackRun,
+      snapshot.card.taskId,
+      (card) => (card.status === "running" ? { ...card, status: "blocked" } : undefined),
+      { expectedFileHash: snapshot.fileHash },
+    );
   } catch (error) {
     // The board block below is still the important write; a lost CAS means
     // another writer moved the card and its status already reflects reality.
@@ -646,9 +1045,13 @@ function blockRunningCard(
     // contradict the board block.
     if (snapshot.card.status !== "running") return undefined;
     try {
-      writeCard(projectDir, { ...snapshot.card, status: "blocked" }, {
-        expectFileHash: snapshot.fileHash,
-      });
+      updateCard(
+        projectDir,
+        stackRun,
+        taskId,
+        (card) => (card.status === "running" ? { ...card, status: "blocked" } : undefined),
+        { expectedFileHash: snapshot.fileHash },
+      );
       return undefined;
     } catch (error) {
       if (!(error instanceof CardConflictError) || attempt === 2) {
@@ -661,11 +1064,95 @@ function blockRunningCard(
 }
 
 /**
+ * A succeeded card whose contract drifted before the external finalizer must
+ * not stay succeeded: one CAS write to `blocked`, so a later retry resumes.
+ */
+function blockSucceededCard(
+  projectDir: string,
+  stackRun: string,
+  taskId: string,
+  onProgress?: (message: string) => void,
+): string | undefined {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    let snapshot: CardSnapshot | undefined;
+    try {
+      snapshot = readCard(projectDir, stackRun, taskId);
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+    if (snapshot === undefined) return "card.json is missing";
+    if (snapshot.card.status !== "succeeded") return undefined;
+    try {
+      updateCard(
+        projectDir,
+        stackRun,
+        taskId,
+        (card) => (card.status === "succeeded" ? { ...card, status: "blocked" } : undefined),
+        { expectedFileHash: snapshot.fileHash },
+      );
+      return undefined;
+    } catch (error) {
+      if (!(error instanceof CardConflictError) || attempt === 2) {
+        return error instanceof Error ? error.message : String(error);
+      }
+      onProgress?.(`warn: card ${taskId} changed while being blocked; re-reading`);
+    }
+  }
+  return "card did not settle after a conflict";
+}
+
+interface StackFinalIdentity {
+  branch: string;
+  baseCommit: string;
+  baseBranch: string;
+}
+
+/**
+ * C10: the external finalizer reads branch/base from the durable card, never
+ * from a fresh guess. A missing field or a worktree that does not match the
+ * card is fail-closed: the merge must not run on an unverified identity.
+ */
+function stackFinalIdentity(
+  card: CardCheckpoint,
+  workDir: string,
+): StackFinalIdentity | string {
+  const branch = card.worktreeBranch;
+  const baseCommit = card.worktreeBaseCommit;
+  const baseBranch = card.worktreeBaseBranch;
+  if (card.worktree !== workDir) {
+    return "the card worktree does not match the runner worktree";
+  }
+  if (!fs.existsSync(workDir)) {
+    return "the card worktree is missing";
+  }
+  if (branch === undefined || baseCommit === undefined || baseBranch === undefined) {
+    return "the card is missing its durable worktree branch/base";
+  }
+  if (branch !== `deus/${path.basename(workDir)}`) {
+    return "the card branch does not match the worktree";
+  }
+  return { branch, baseCommit, baseBranch };
+}
+
+/**
+ * C9/C10 boundary: a cancelled board card must never reach the external
+ * finalizer, commit or merge. C10 must call this immediately before each git
+ * operation; the runner already checks it before the finalizer block.
+ */
+function boardCancelled(board: Board, taskId: string): boolean {
+  return board.getTask(taskId)?.status === "cancelled";
+}
+
+/**
  * Phase 2a stack path: claim, worktree, start, attach, checkpoint, then let
  * `runCardStack` execute discover/planning. The board is translated only at the
  * end of the call; card-checkpoint stays the only writer of `card.json`.
  */
-async function runStackTask(task: BoardTask, deps: Deps): Promise<TaskRunResult> {
+async function runStackTask(
+  task: BoardTask,
+  deps: Deps,
+  baseline: { value: GateResult },
+): Promise<TaskRunResult> {
   const { board, options, actor } = deps;
   const base = {
     boardTaskId: task.boardTaskId,
@@ -683,6 +1170,15 @@ async function runStackTask(task: BoardTask, deps: Deps): Promise<TaskRunResult>
     return { ...base, status: "error", reason: "flow=stack disabled in this build" };
   }
 
+  // Availability preflight before claim: an unknown role, assignee or model
+  // must leave the board, worktree and card untouched and spend nothing.
+  assertStackAvailability(task, options, cardStack.agents);
+
+  const agentModels: Record<string, string | undefined> = {};
+  for (const agent of options.agents ?? []) {
+    if (agent.model !== undefined) agentModels[agent.id] = agent.model;
+  }
+
   let claim: ReturnType<Board["claim"]>;
   try {
     claim = board.claim(task.boardTaskId, actor);
@@ -697,7 +1193,6 @@ async function runStackTask(task: BoardTask, deps: Deps): Promise<TaskRunResult>
     return { ...base, status: "skipped", reason: "another runner holds the task" };
   }
 
-  const worktreeId = `t-${task.boardTaskId}-a${claim.attempt}-${shortRun(options.runId)}`;
   let started = false;
   let workDir: string | undefined;
 
@@ -737,43 +1232,73 @@ async function runStackTask(task: BoardTask, deps: Deps): Promise<TaskRunResult>
     };
   };
 
+  const stackRun = task.stackRun ?? options.runId;
+  const cardDir = cardDirFor(options.projectDir, stackRun, task.boardTaskId);
+
+  // Read the checkpoint before any worktree: a broken/foreign card or a
+  // cancelled card must not create a new tree or open a session.
+  let snapshot: CardSnapshot | undefined;
   try {
-    const prepared = prepareWorkdir(options.projectDir, worktreeId, true);
-    workDir = prepared.workDir;
-    if (!prepared.worktree) {
-      throw new TeamError("not_git", "--team-run needs a git repository with a checked-out branch");
+    snapshot = readCard(options.projectDir, stackRun, task.boardTaskId);
+  } catch (error) {
+    if (error instanceof CardCheckpointError) {
+      return fail(`invalid_checkpoint: ${error.message}`, "blocked");
     }
+    throw error;
+  }
+  if (snapshot?.card.status === "cancelled") {
+    return fail("card is cancelled; resume is forbidden", "skipped");
+  }
+  if (snapshot === undefined && cardDirHasFiles(cardDir)) {
+    return fail(
+      "card.json is missing but the card directory has artifacts; use reset-stack",
+      "blocked",
+    );
+  }
+
+  try {
+    const reuse =
+      snapshot !== undefined &&
+      reusableStackWorktree(
+        options.projectDir,
+        task.boardTaskId,
+        claim.attempt,
+        snapshot.card,
+      );
+    let preparedBaseCommit: string | undefined;
+    let preparedBaseBranch: string | undefined;
+    if (reuse) {
+      workDir = snapshot?.card.worktree as string;
+    } else {
+      const prepared = prepareWorkdir(
+        options.projectDir,
+        `t-${task.boardTaskId}-a${claim.attempt}-${shortRun(options.runId)}`,
+        true,
+      );
+      workDir = prepared.workDir;
+      if (!prepared.worktree) {
+        throw new TeamError("not_git", "--team-run needs a git repository with a checked-out branch");
+      }
+      preparedBaseCommit = prepared.baseCommit;
+      preparedBaseBranch = prepared.baseBranch;
+    }
+    // A stack worktree is evidence until accept: the per-run sweep must never
+    // delete it, even when the run stops on blocked/failed/interrupted.
+    deps.preserveWorktrees.add(path.basename(workDir as string));
 
     board.start(task.boardTaskId, claim.claimToken, `${options.runId}/${task.boardTaskId}`);
     started = true;
 
     // Cross-run B continues the run A directory: only a card that never had a
     // stack run gets a fresh one attached.
-    const stackRun = task.stackRun ?? options.runId;
     if (task.stackRun === undefined) {
       board.attachStackRun(task.boardTaskId, stackRun, claim.claimToken);
     }
 
-    const cardDir = cardDirFor(options.projectDir, stackRun, task.boardTaskId);
-    let snapshot: CardSnapshot | undefined;
-    try {
-      snapshot = readCard(options.projectDir, stackRun, task.boardTaskId);
-    } catch (error) {
-      if (error instanceof CardCheckpointError) {
-        return fail(`invalid_checkpoint: ${error.message}`, "blocked");
-      }
-      throw error;
-    }
     if (snapshot === undefined) {
-      if (cardDirHasFiles(cardDir)) {
-        return fail(
-          "card.json is missing but the card directory has artifacts; use reset-stack",
-          "blocked",
-        );
-      }
       // The initial durable checkpoint exists before the first paid session.
       try {
-        initCard(options.projectDir, {
+        snapshot = initCard(options.projectDir, {
           taskId: task.boardTaskId,
           stackRun,
           flow: task.flow,
@@ -786,6 +1311,37 @@ async function runStackTask(task: BoardTask, deps: Deps): Promise<TaskRunResult>
       }
     }
 
+    const resumeRestart = snapshot.card.phase === "implementing" ||
+      snapshot.card.phase === "verifying" ||
+      snapshot.card.phase === "closing" ||
+      snapshot.card.status === "succeeded";
+    const identity: StackWorktreeIdentity = reuse
+      ? {
+          worktree: workDir as string,
+          attempt: snapshot.card.attempt,
+          branch: snapshot.card.worktreeBranch as string,
+          baseCommit: snapshot.card.worktreeBaseCommit as string,
+          baseBranch: snapshot.card.worktreeBaseBranch,
+        }
+      : {
+          worktree: workDir as string,
+          attempt: claim.attempt,
+          branch: `deus/${path.basename(workDir as string)}`,
+          baseCommit:
+            preparedBaseCommit ?? revParse(workDir as string, "HEAD") ??
+            revParse(options.projectDir, "HEAD") ?? "",
+          baseBranch: preparedBaseBranch,
+        };
+    try {
+      snapshot = persistStackWorktree(options.projectDir, snapshot, identity, {
+        reset: !reuse,
+        restart: !reuse && resumeRestart,
+      });
+    } catch (error) {
+      const code = error instanceof CardCheckpointError ? error.code : "invalid_checkpoint";
+      return fail(`${code}: ${error instanceof Error ? error.message : String(error)}`, "blocked");
+    }
+
     const result = await runCardStack({
       projectDir: options.projectDir,
       task: {
@@ -794,6 +1350,8 @@ async function runStackTask(task: BoardTask, deps: Deps): Promise<TaskRunResult>
         attempt: claim.attempt,
         title: task.title,
         goal: task.goal,
+        assignee: task.assignee,
+        model: task.model,
       },
       stackRun,
       runId: options.runId,
@@ -802,8 +1360,15 @@ async function runStackTask(task: BoardTask, deps: Deps): Promise<TaskRunResult>
       agents: cardStack.agents,
       executor: cardStack.executor,
       modelFor: cardStack.modelFor,
+      runModel: options.model,
+      modelExplicit: options.modelExplicit,
+      agentModels,
+      assignee: task.assignee,
+      model: task.model,
+      checks: options.checks,
       timeoutMs: options.timeoutMs,
       signal: options.signal,
+      isCancelled: () => boardCancelled(board, task.boardTaskId),
       onProgress: (event) => {
         if (event.type === "phase-change") {
           options.onProgress?.(`task ${task.boardTaskId}: card phase ${event.phase}`);
@@ -875,34 +1440,154 @@ async function runStackTask(task: BoardTask, deps: Deps): Promise<TaskRunResult>
           boardStatus: board.getTask(task.boardTaskId)?.status,
           reason: "card cancelled",
         };
-      case "plan_accepted": {
-        // C7 already wrote `phase=implementing, status=blocked`; 2a only parks
-        // the board. 2b replaces this staging stop with the first implementing
-        // session. Do not write the card a second time here.
-        const reason = "plan accepted; implementing is stage 2b";
+      case "succeeded": {
+        // C6/C10: the external finalizer boundary. A contract edited before
+        // commit or merge must not reach git. Re-read the card so the guard
+        // sees the durable state.
+        let closingSnapshot: CardSnapshot | undefined;
         try {
-          board.block(task.boardTaskId, actor, reason, claim.claimToken);
+          closingSnapshot = readCard(options.projectDir, stackRun, task.boardTaskId);
         } catch (error) {
-          const current = board.getTask(task.boardTaskId)?.status;
-          // A board that already left `running` on its own is not ours to
-          // rewrite; anything else is a real failure and must surface as such.
-          if (current !== "blocked" && current !== "done" && current !== "cancelled") {
+          const message = error instanceof Error ? error.message : String(error);
+          return fail(`invalid_checkpoint: ${message}`, "blocked");
+        }
+        if (closingSnapshot === undefined) {
+          return fail("invalid_checkpoint: the succeeded card is missing", "blocked");
+        }
+
+        const blockedAfterSuccess = (reason: string, blockCard: boolean): TaskRunResult => {
+          const cardError = blockCard
+            ? blockSucceededCard(
+                options.projectDir,
+                stackRun,
+                task.boardTaskId,
+                options.onProgress,
+              )
+            : undefined;
+          try {
+            board.block(task.boardTaskId, actor, reason.slice(0, 500), claim.claimToken);
+          } catch {
+            // The card already records the mismatch; the board write is best effort.
+          }
+          return {
+            ...base,
+            status: "blocked",
+            boardStatus: board.getTask(task.boardTaskId)?.status,
+            reason: cardError === undefined ? reason : `${reason}; card: ${cardError}`,
+            gate: result.closing?.gate,
+            sessionID: result.closing?.sessionID,
+            model: result.closing?.model ?? base.model,
+          };
+        };
+
+        try {
+          assertCardDocumentsUnchanged(closingSnapshot.card, cardDir);
+        } catch (error) {
+          if (!(error instanceof CardCheckpointError)) throw error;
+          return blockedAfterSuccess(`invalid_checkpoint: ${error.message}`, true);
+        }
+
+        // C9 safe boundary: the same check must precede each git operation.
+        if (boardCancelled(board, task.boardTaskId) || options.signal?.aborted) {
+          return {
+            ...base,
+            status: "skipped",
+            boardStatus: board.getTask(task.boardTaskId)?.status,
+            reason: boardCancelled(board, task.boardTaskId)
+              ? "card cancelled before the external finalizer"
+              : "run aborted before the external finalizer",
+          };
+        }
+
+        const identity = stackFinalIdentity(closingSnapshot.card, workDir as string);
+        if (typeof identity === "string") {
+          return blockedAfterSuccess(`invalid_checkpoint: ${identity}`, true);
+        }
+
+        let outcome: ExternalFinalizeOutcome;
+        try {
+          outcome = await completeExternalTask({
+            task,
+            deps,
+            claimToken: claim.claimToken,
+            workDir: workDir as string,
+            branch: identity.branch,
+            baseCommit: identity.baseCommit,
+            baseBranch: identity.baseBranch,
+            gate: result.closing?.gate,
+            baseline: baseline.value,
+            message:
+              `deus: ${task.title}\n\nRun: ${options.runId}\n` +
+              `Task: ${task.boardTaskId}\nAttempt: ${claim.attempt}`,
+            noChanges: "stack",
+            sessionID: result.closing?.sessionID,
+            guard: () => assertCardDocumentsUnchanged(closingSnapshot!.card, cardDir),
+            cancelled: () =>
+              boardCancelled(board, task.boardTaskId) || options.signal?.aborted === true,
+          });
+        } catch (error) {
+          if (!(error instanceof CardCheckpointError)) throw error;
+          return blockedAfterSuccess(`invalid_checkpoint: ${error.message}`, true);
+        }
+
+        switch (outcome.kind) {
+          case "merged":
+            baseline.value = outcome.post;
             return {
               ...base,
-              status: "error",
-              boardStatus: current,
-              reason: `cannot block the accepted plan: ${
-                error instanceof Error ? error.message : String(error)
-              }`,
+              status: "merged",
+              boardStatus: "done",
+              branch: identity.branch,
+              workDir: options.keepWorktrees ? workDir : undefined,
+              commit: outcome.commit,
+              gate: result.closing?.gate,
+              sessionID: result.closing?.sessionID,
+              model: result.closing?.model ?? base.model,
+            };
+          case "no-changes": {
+            // Session parity would submit(skipped)+review; a stack card that
+            // produced no changes needs a human decision instead.
+            const reason = "stack produced no changes; a human must retry or reset";
+            try {
+              board.block(task.boardTaskId, actor, reason, claim.claimToken);
+            } catch {
+              // The card still records success; the board write is best effort.
+            }
+            return {
+              ...base,
+              status: "blocked",
+              boardStatus: board.getTask(task.boardTaskId)?.status,
+              reason,
+              gate: result.closing?.gate,
+              sessionID: result.closing?.sessionID,
+              model: result.closing?.model ?? base.model,
             };
           }
+          case "review":
+            return {
+              ...base,
+              status: "review",
+              boardStatus: board.getTask(task.boardTaskId)?.status,
+              branch: identity.branch,
+              workDir,
+              gate: result.closing?.gate,
+              sessionID: result.closing?.sessionID,
+              model: result.closing?.model ?? base.model,
+              reason: outcome.reason,
+            };
+          case "blocked":
+            return blockedAfterSuccess(outcome.reason, false);
+          case "cancelled":
+            return {
+              ...base,
+              status: "skipped",
+              boardStatus: board.getTask(task.boardTaskId)?.status,
+              reason: outcome.reason,
+              gate: result.closing?.gate,
+              sessionID: result.closing?.sessionID,
+              model: result.closing?.model ?? base.model,
+            };
         }
-        return {
-          ...base,
-          status: "blocked",
-          boardStatus: board.getTask(task.boardTaskId)?.status,
-          reason,
-        };
       }
       default:
         return {
@@ -914,12 +1599,6 @@ async function runStackTask(task: BoardTask, deps: Deps): Promise<TaskRunResult>
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     return fail(reason, "error");
-  } finally {
-    // Phase 2a only writes the card directory: the planning worktree is
-    // disposable, and its branch never reached the project.
-    if (!options.keepWorktrees && workDir !== undefined) {
-      removeWorkdir(options.projectDir, workDir);
-    }
   }
 }
 
@@ -928,7 +1607,7 @@ async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResul
   // A stack card never runs a worker session: the card-stack owns its phases.
   // It is routed before assignee/model resolution so an unknown assignee on a
   // stack task cannot fail the run in 2a.
-  if (task.flow !== "session") return runStackTask(task, deps);
+  if (task.flow !== "session") return runStackTask(task, deps, baseline);
   let settings: TaskSettings;
   try {
     // A task added to the board after the preflight is resolved here, so its
@@ -1263,159 +1942,66 @@ async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResul
       return fail("cannot attach a branch to the agent's commit", "blocked");
     }
 
-    const committed = commitWorktree({
-      projectDir: options.projectDir,
+    const outcome = await completeExternalTask({
+      task,
+      deps,
+      claimToken: claim.claimToken,
       workDir,
       branch,
+      baseCommit: prepared.baseCommit,
+      baseBranch: prepared.baseBranch,
+      gate,
+      baseline: taskBaseline,
       message: `deus: ${task.title}\n\nRun: ${options.runId}\nTask: ${task.boardTaskId}\nAttempt: ${claim.attempt}`,
+      noChanges: "session",
+      sessionID,
     });
 
-    if (committed.status === "no-changes") {
-      board.submit(
-        task.boardTaskId,
-        claim.claimToken,
-        verificationOf("skipped", { gate }),
-        { summary: "the worktree has no changes", artifacts: sessionID ? [sessionID] : [] },
-      );
-      return {
-        ...base,
-        status: "review",
-        boardStatus: "review",
-        workDir,
-        sessionID,
-        gate,
-        cost,
-        costKnown,
-        reason: "no changes",
-      };
-    }
-
-    if (committed.status === "skipped") {
-      return fail(committed.reason ?? "commit failed", "blocked");
-    }
-
-    return await deps.mergeLock(async () => {
-      if (options.signal?.aborted) {
-        return fail("run interrupted", "skipped");
-      }
-      // The exact commit this task merges into. `ORIG_HEAD` is shared mutable
-      // state: another git command may have moved it, so it must not decide a
-      // rollback.
-      const headBeforeMerge = revParse(options.projectDir, "HEAD");
-      const merge = mergeBranch({
-        projectDir: options.projectDir,
-        branch,
-        baseCommit: prepared.baseCommit as string,
-        baseBranch: prepared.baseBranch as string,
-        runId: options.runId,
-        title: task.title,
-      });
-
-      if (merge.status === "merged" || merge.status === "already-merged") {
-        let post: GateResult;
-        try {
-          post = await gateAtHead(deps, taskBaseline);
-        } catch (error) {
-          post = {
-            status: "failed",
-            checks: [],
-            durationMs: 0,
-            error: `post-merge gate crashed: ${error instanceof Error ? error.message : String(error)}`,
-          };
-        }
-        if (merge.commit === undefined) {
-          return fail("the merge commit is unknown; nothing was accepted", "blocked");
-        }
-        if (!isAncestor(options.projectDir, merge.commit, "HEAD")) {
-          return fail("HEAD no longer contains the merge; nothing was accepted", "blocked");
-        }
-
-        const interrupted = options.signal?.aborted === true || post.aborted === true;
-        if (interrupted || post.status !== "passed") {
-          // Only undo a merge this run created, and only to the commit we saw.
-          // `already-merged` means the project moved some other way: resetting
-          // there would throw away someone else's work.
-          const moved = merge.commit !== undefined && !headIs(options.projectDir, merge.commit);
-          const rolledBack =
-            merge.status === "merged" &&
-            merge.commit !== undefined &&
-            !moved &&
-            headBeforeMerge !== undefined &&
-            resetKeeping(options.projectDir, headBeforeMerge);
-          const suffix =
-            merge.status === "already-merged"
-              ? " (the branch was already merged; the project was left as is)"
-              : moved
-                ? " (HEAD moved after the merge; the project was not rolled back)"
-                : rolledBack
-                  ? " (merge rolled back)"
-                  : " (rollback failed: check the project by hand)";
-          return fail(
-            interrupted
-              ? `run interrupted after merge${suffix}`
-              : `post-merge gate failed: ${post.error ?? "checks failed"}${suffix}`,
-            "blocked",
-          );
-        }
-        baseline.value = post;
-
-        board.submit(
-          task.boardTaskId,
-          claim.claimToken,
-          verificationOf("passed", { gate, merge: merge.status, post }),
-          {
-            summary: `merged ${branch}`,
-            artifacts: [branch, ...(sessionID ? [sessionID] : [])],
-          },
-        );
-        board.accept(task.boardTaskId, actor);
-
-        if (!options.keepWorktrees) {
-          removeWorkdir(options.projectDir, prepared.workDir);
-          deleteBranch(options.projectDir, branch);
-        }
-
+    switch (outcome.kind) {
+      case "merged":
+        baseline.value = outcome.post;
         return {
           ...base,
           status: "merged",
           boardStatus: "done",
           branch,
           workDir: options.keepWorktrees ? workDir : undefined,
-          commit: merge.commit ?? committed.commit,
+          commit: outcome.commit,
           sessionID,
           gate,
           cost,
           costKnown,
         };
-      }
-
-      board.submit(
-        task.boardTaskId,
-        claim.claimToken,
-        verificationOf("failed", { gate, merge }),
-        {
-          summary: `merge ${merge.status}: ${merge.reason ?? "not merged"}`,
-          artifacts: [branch, ...(sessionID ? [sessionID] : [])],
-        },
-      );
-      board.addMessage(
-        task.boardTaskId,
-        actor,
-        `branch ${branch} was not merged: ${merge.reason ?? merge.status}`,
-      );
-      return {
-        ...base,
-        status: "review",
-        boardStatus: "review",
-        branch,
-        workDir,
-        sessionID,
-        gate,
-        cost,
-        costKnown,
-        reason: merge.reason ?? merge.status,
-      };
-    });
+      case "no-changes":
+        return {
+          ...base,
+          status: "review",
+          boardStatus: "review",
+          workDir,
+          sessionID,
+          gate,
+          cost,
+          costKnown,
+          reason: "no changes",
+        };
+      case "review":
+        return {
+          ...base,
+          status: "review",
+          boardStatus: "review",
+          branch,
+          workDir,
+          sessionID,
+          gate,
+          cost,
+          costKnown,
+          reason: outcome.reason,
+        };
+      case "blocked":
+        return fail(outcome.reason, "blocked");
+      case "cancelled":
+        return fail(outcome.reason, "skipped");
+    }
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     return fail(reason, "error");
@@ -1504,8 +2090,8 @@ function recoverRunningTasks(
 
 /**
  * Stack recovery runs on every locked run, before task selection:
- *  - `running` with a valid card is parked (awaiting_spec, staging, or a human
- *    retry) instead of being resumed blindly;
+ *  - `running` with a valid card is parked (awaiting_spec or a human retry)
+ *    instead of being resumed blindly;
  *  - a missing card with an empty/absent directory is recovered in place with
  *    one `Board.recoverStack` call, preserving `stack_run`/`attempt`;
  *  - a missing card with artifacts, or an unreadable/foreign card, is blocked;
@@ -1628,18 +2214,12 @@ function recoverStackTasks(
     }
 
     // A valid blocked card is the human retry path; nothing to recover. This
-    // must come before the implementing branch: `board.block` from `blocked`
+    // must come before the incomplete-phase tail: `board.block` from `blocked`
     // is an invalid transition and would fail every run that sees the pair.
     if (task.status === "blocked") continue;
 
-    if (card.phase === "implementing") {
-      markCardBlocked(projectDir, snapshot, onProgress);
-      block("plan accepted; implementing is stage 2b");
-      continue;
-    }
-
-    // Any other running phase with no live session needs a human retry rather
-    // than a silent re-run (a paid session may already have happened).
+    // A running card with no live session is an unfinished phase: block it with
+    // a retry reason. Implementing is no different from any other phase.
     if (card.phase !== "awaiting_spec") markCardBlocked(projectDir, snapshot, onProgress);
     const run = task.executionRef?.split("/")[0];
     block(
