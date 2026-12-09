@@ -26,6 +26,16 @@ export function assertStackRole(value: string, agentId = value): StackRole {
   return value;
 }
 
+/**
+ * Required stack roles absent from a live agent list (case-insensitive). The
+ * optional `implementer-local` is deliberately excluded: its absence must not
+ * trigger a re-discovery.
+ */
+export function missingStackRoles(plan: ReadonlyArray<Pick<PlanAgent, "name">>): string[] {
+  const names = new Set(plan.map((agent) => agent.name.toLowerCase()));
+  return STACK_ROLES.filter((role) => !names.has(role));
+}
+
 /** Stack documents are written by the runner; only implementation may edit. */
 export function stackPermissions(role: StackRole): PermissionRule[] | undefined {
   return role === "implementer" ? undefined : READ_ONLY_RULES;

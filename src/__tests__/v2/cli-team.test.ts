@@ -6,7 +6,14 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { formatCost, teamResumeCommand, teamRunFlags, teamRunIdFor, teamSummaryLine } from "../../v2/cli.ts";
+import {
+  discoverTeamAgentsWithRetry,
+  formatCost,
+  teamResumeCommand,
+  teamRunFlags,
+  teamRunIdFor,
+  teamSummaryLine,
+} from "../../v2/cli.ts";
 import { openBoard } from "../../v2/board.ts";
 import { teamExitCode, type TeamRunResult } from "../../v2/team.ts";
 
@@ -516,5 +523,110 @@ void describe("team resume flags", () => {
     const result = cli(["--team-run", "--team-name", "coding", "--resume", "run-owned", "--cwd", dir]);
     assert.equal(result.code, 1);
     assert.match(result.stderr, /error: invalid_input: run run-owned belongs to team "other"/);
+  });
+});
+
+void describe("team-run stack stepModels validation", () => {
+  void it("rejects an unknown stepModels key on the team-stack path before claim", () => {
+    const dir = makeRepo();
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      `${JSON.stringify({
+        checks: { readme: "test -f readme.md" },
+        stepModels: { implement: "opencode-go/hy4-flash#high" },
+      })}\n`,
+      "utf-8",
+    );
+    git(dir, "add", "-A");
+    git(dir, "commit", "-qm", "config");
+    assert.equal(cli(["--team-add", "--team-name", "coding", "--team-goal", "g", "--cwd", dir]).code, 0);
+
+    const board = openBoard(dir);
+    const team = board.getTeamByName("coding");
+    assert.ok(team);
+    const task = board.createTask({
+      teamId: team.teamId,
+      title: "stack stepModels",
+      goal: "g",
+      actor: "lead",
+      flow: "stack",
+    });
+    board.close();
+
+    const result = cli(["--team-run", "--team-name", "coding", "--cwd", dir]);
+    assert.equal(result.code, 1);
+    assert.match(
+      result.stderr,
+      /error: invalid_input: stepModels refers to unknown step "implement" for pipeline "stack"/,
+    );
+
+    const after = openBoard(dir);
+    assert.equal(after.getTask(task.boardTaskId)?.status, "backlog");
+    assert.equal(after.getTask(task.boardTaskId)?.stackRun, undefined);
+    assert.equal(after.events({ taskId: task.boardTaskId }).length, 1, "only task/created");
+    after.close();
+    assert.equal(fs.existsSync(path.join(dir, ".deus", "runs")), false);
+  });
+});
+
+void describe("cold-start discovery retry", () => {
+  const ROLES = ["architect", "planner", "reviewer", "implementer", "verifier"];
+
+  function plan(names: string[]) {
+    return names.map((name) => ({ name, description: `${name} agent` }));
+  }
+  function refs(names: string[]) {
+    return names.map((id) => ({ id, model: "opencode-go/hy4-flash" }));
+  }
+
+  void it("retries discovery exactly once when a required stack role is missing", async () => {
+    let calls = 0;
+    const result = await discoverTeamAgentsWithRetry(async () => {
+      calls += 1;
+      const names = calls === 1
+        ? ROLES.filter((role) => role !== "architect")
+        : [...ROLES];
+      return { agents: refs(names), plan: plan(names) };
+    }, true);
+
+    assert.equal(calls, 2, "exactly one retry");
+    assert.equal(result.discoveries, 2);
+    assert.equal(result.agents.some((agent) => agent.id === "architect"), true, "agents refreshed");
+    assert.equal(result.plan.some((agent) => agent.name === "architect"), true, "plan refreshed");
+  });
+
+  void it("keeps the same error after one retry when the role is truly absent", async () => {
+    let calls = 0;
+    await assert.rejects(
+      discoverTeamAgentsWithRetry(async () => {
+        calls += 1;
+        const names = ROLES.filter((role) => role !== "architect");
+        return { agents: refs(names), plan: plan(names) };
+      }, true),
+      (error: unknown) =>
+        error instanceof Error &&
+        error.message === 'stack role agent "architect" is not available',
+    );
+    assert.equal(calls, 2, "still exactly one retry");
+  });
+
+  void it("does not retry when only implementer-local is missing", async () => {
+    let calls = 0;
+    const result = await discoverTeamAgentsWithRetry(async () => {
+      calls += 1;
+      return { agents: refs([...ROLES]), plan: plan([...ROLES]) };
+    }, true);
+    assert.equal(calls, 1);
+    assert.equal(result.discoveries, 1);
+  });
+
+  void it("does not retry for a session-only selection", async () => {
+    let calls = 0;
+    await discoverTeamAgentsWithRetry(async () => {
+      calls += 1;
+      const names = ROLES.filter((role) => role !== "architect");
+      return { agents: refs(names), plan: plan(names) };
+    }, false);
+    assert.equal(calls, 1, "needStack=false never retries");
   });
 });

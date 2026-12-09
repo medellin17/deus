@@ -618,7 +618,7 @@ void describe("C4 card→team runs", () => {
     const calls: string[] = [];
     const first = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls), modelFor: defaultStackModelFor },
     });
     assert.equal(calls.length, 0, "the prior ledger raises without a new session");
     assert.equal(readCard(repo, runId, taskId)?.card.usage.length, 6);
@@ -634,7 +634,7 @@ void describe("C4 card→team runs", () => {
     await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => { throw new Error("no session"); } }).executor),
       resume: true,
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor([]) },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor([]), modelFor: defaultStackModelFor },
     });
     const after = loadTeamRun(repo, runId);
     assert.equal(after?.summary.cost, before);
@@ -661,7 +661,7 @@ void describe("C4 card→team runs", () => {
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, executor),
       resume: true,
-      cardStack: { agents: STACK_AGENTS, executor },
+      cardStack: { agents: STACK_AGENTS, executor, modelFor: defaultStackModelFor },
     });
 
     assert.equal(calls.length, 0);
@@ -746,7 +746,7 @@ void describe("C4 card→team runs", () => {
 
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls), modelFor: defaultStackModelFor },
     });
 
     const record = loadTeamRun(repo, runId);
@@ -772,7 +772,7 @@ void describe("C4 card→team runs", () => {
         runCodingTeam({} as OpenCodeClient, board, {
           ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
           maxParallel: 1,
-          cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+          cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls), modelFor: defaultStackModelFor },
         }),
       (error: unknown) =>
         error instanceof TeamError &&
@@ -783,6 +783,71 @@ void describe("C4 card→team runs", () => {
     assert.equal(calls.length, 0, "no session opened on top of an unwritable checkpoint");
     assert.equal(board.getTask(first)?.status, "backlog", "the first card never started");
     assert.equal(board.getTask(second)?.status, "backlog", "the second task never started");
+  });
+
+  void it("fails closed after a session when team.json becomes unwritable", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const first = createStackTask(board, teamId, "first card");
+    const second = createStackTask(board, teamId, "second card");
+    const runId = "run-c5midfail";
+    const teamFile = path.join(repo, ".deus", "runs", runId, "team.json");
+    const calls: string[] = [];
+    const inner = stackFullExecutor(calls);
+
+    // Bootstrap must succeed; the checkpoint only breaks after the first
+    // session started. Replacing team.json with a directory makes the atomic
+    // rename fail on Linux (file permissions would be ignored by rename).
+    let sabotaged = false;
+    const executor: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        if (!sabotaged && input.step.id === "discover") {
+          sabotaged = true;
+          assert.ok(fs.statSync(teamFile).isFile(), "team.json is a file before the session");
+          fs.rmSync(teamFile, { force: true });
+          fs.mkdirSync(teamFile, { recursive: true });
+        }
+        return inner.run(input);
+      },
+    };
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      maxParallel: 1,
+      cardStack: { agents: STACK_AGENTS, executor, modelFor: defaultStackModelFor },
+    });
+
+    assert.equal(calls.length, 1, "exactly one session runs before the checkpoint fails");
+    const firstResult = result.tasks.find((task) => task.boardTaskId === first);
+    assert.equal(firstResult?.status, "error", "the card result is a fail-closed error");
+    assert.match(
+      firstResult?.reason ?? "",
+      /cannot persist cost reconciliation/,
+      "the reason names the unwritable reconciliation checkpoint",
+    );
+
+    const secondStatus = board.getTask(second)?.status;
+    assert.notEqual(secondStatus, "done", "the second card never finished");
+    assert.notEqual(secondStatus, "claimed", "the second card is never claimed");
+    assert.notEqual(secondStatus, "running", "the second card never starts");
+    assert.equal(
+      fs.existsSync(cardFile(repo, runId, second)),
+      false,
+      "the second card has no checkpoint or session",
+    );
+
+    const firstCard = readCard(repo, runId, first)?.card;
+    assert.ok(firstCard, "the first card checkpoint exists");
+    assert.ok(
+      firstCard.usage.some((entry) => entry.state === "complete"),
+      "the completed session ledger survives in card.json",
+    );
+    assert.notEqual(firstCard.status, "done", "the first card is not marked done");
+
+    assert.ok(fs.statSync(teamFile).isDirectory(), "team.json is not a partial record");
+
+    const done = board.list({ teamId }).filter((task) => task.status === "done");
+    assert.equal(done.length, 0, "no card is done after a fail-closed stop");
   });
 });
 
@@ -885,7 +950,7 @@ void describe("C5 prior ledger and cap", () => {
     const calls: string[] = [];
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-c5new", fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls), modelFor: defaultStackModelFor },
     });
     assert.equal(calls.length, 0, "the prior ledger raises without a session");
     const record = loadTeamRun(repo, "run-c5new");
@@ -897,7 +962,7 @@ void describe("C5 prior ledger and cap", () => {
     // ledger into its own file, not a doubled total.
     await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-c5new2", fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor([]) },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor([]), modelFor: defaultStackModelFor },
     });
     const second = loadTeamRun(repo, "run-c5new2");
     assert.ok(Math.abs((second?.summary.cost ?? 0) - 0.003) < 1e-9);
@@ -917,7 +982,7 @@ void describe("C5 prior ledger and cap", () => {
     const runId = "run-c5resumenew";
     await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor([]) },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor([]), modelFor: defaultStackModelFor },
     });
     const before = loadTeamRun(repo, runId)?.summary.cost;
     assert.ok(Math.abs((before ?? 0) - 0.004) < 1e-9);
@@ -925,7 +990,7 @@ void describe("C5 prior ledger and cap", () => {
     await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
       resume: true,
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor([]) },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor([]), modelFor: defaultStackModelFor },
     });
     const after = loadTeamRun(repo, runId);
     assert.equal(after?.summary.cost, before, "resume reads the persisted summary, not a second import");
@@ -3368,6 +3433,11 @@ const STACK_AGENTS: StackAgents = {
   implementerLocalModel: "test/local-model",
 };
 
+/** Matches the run-model fallback `stackModelFor` used before C2 made it explicit. */
+function defaultStackModelFor(step: PipelineStepDef): string {
+  return step.model ?? "opencode-go/deepseek-v4.1-flash";
+}
+
 function stackDraft(questions: string[] = ["Which target should the change touch?"]): string {
   return JSON.stringify({
     spec_markdown: "# SPEC: stack card\n\nShip the smallest safe change.",
@@ -3583,7 +3653,7 @@ async function failedCard2Run(
   const calls: string[] = [];
   const first = await runCodingTeam({} as OpenCodeClient, board, {
     ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
-    cardStack: { agents: STACK_AGENTS, executor: stackResumeExecutor(2, calls, { failCard2Once: true }) },
+    cardStack: { agents: STACK_AGENTS, executor: stackResumeExecutor(2, calls, { failCard2Once: true }), modelFor: defaultStackModelFor },
   });
   assert.equal(first.blocked, 1);
   const snapshot = readCard(repo, runId, taskId);
@@ -3618,6 +3688,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
       cardStack: {
         agents: STACK_AGENTS,
         executor: stackExecutorFor(stackDraft(), stackCalls),
+        modelFor: defaultStackModelFor,
       },
     });
 
@@ -3675,6 +3746,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
       cardStack: {
         agents: { ...STACK_AGENTS, implementerLocalModel: "opencode-go/hy4-flash" },
         executor: stackFullExecutor(stackCalls),
+        modelFor: defaultStackModelFor,
       },
     });
     assert.ok(stackCalls.length > 0, "the capped stack run opens sessions");
@@ -3695,6 +3767,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
       cardStack: {
         agents: STACK_AGENTS,
         executor: stackExecutorFor(stackDraft(), stackCalls),
+        modelFor: defaultStackModelFor,
       },
     });
 
@@ -3729,7 +3802,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
 
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor },
+      cardStack: { agents: STACK_AGENTS, executor, modelFor: defaultStackModelFor },
     });
 
     assert.equal(stackCalls.length, 1);
@@ -3761,6 +3834,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
       cardStack: {
         agents: STACK_AGENTS,
         executor: stackExecutorFor(stackDraft(), stackCalls),
+        modelFor: defaultStackModelFor,
       },
     });
 
@@ -3797,6 +3871,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
       cardStack: {
         agents: STACK_AGENTS,
         executor: stackExecutorFor(stackDraft(), stackCalls),
+        modelFor: defaultStackModelFor,
       },
     });
 
@@ -3826,6 +3901,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
       cardStack: {
         agents: STACK_AGENTS,
         executor: stackExecutorFor(stackDraft(), stackCalls),
+        modelFor: defaultStackModelFor,
       },
     });
 
@@ -3881,6 +3957,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
       cardStack: {
         agents: STACK_AGENTS,
         executor: stackExecutorFor(stackDraft(), stackCalls),
+        modelFor: defaultStackModelFor,
       },
     });
 
@@ -3905,6 +3982,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
       cardStack: {
         agents: STACK_AGENTS,
         executor: stackExecutorFor(stackDraft(), stackCalls),
+        modelFor: defaultStackModelFor,
       },
     });
 
@@ -3927,7 +4005,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const artifactCalls: string[] = [];
     await runCodingTeam({} as OpenCodeClient, first.board, {
       ...teamOptions(artifactRepo, first.teamId, "run-artifactsnext", fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackExecutorFor(stackDraft(), artifactCalls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackExecutorFor(stackDraft(), artifactCalls), modelFor: defaultStackModelFor },
     });
     assert.equal(artifactCalls.length, 0);
     assert.equal(first.board.getTask(artifactTask)?.status, "blocked");
@@ -3943,7 +4021,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const brokenCalls: string[] = [];
     await runCodingTeam({} as OpenCodeClient, second.board, {
       ...teamOptions(brokenRepo, second.teamId, "run-brokennext", fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackExecutorFor(stackDraft(), brokenCalls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackExecutorFor(stackDraft(), brokenCalls), modelFor: defaultStackModelFor },
     });
     assert.equal(brokenCalls.length, 0);
     assert.equal(second.board.getTask(brokenTask)?.status, "blocked");
@@ -3976,7 +4054,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const calls: string[] = [];
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-stalelocknext", fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls), modelFor: defaultStackModelFor },
     });
 
     assert.notEqual(
@@ -4011,7 +4089,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const calls: string[] = [];
     await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-stalelockartifactnext", fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls), modelFor: defaultStackModelFor },
     });
 
     assert.equal(calls.length, 0);
@@ -4043,7 +4121,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const stackCalls: string[] = [];
     await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-implementingrecoverynext", fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackExecutorFor(stackDraft(), stackCalls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackExecutorFor(stackDraft(), stackCalls), modelFor: defaultStackModelFor },
     });
 
     assert.equal(stackCalls.length, 0);
@@ -4079,7 +4157,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const stackCalls: string[] = [];
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-blockedstagenext", fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackExecutorFor(stackDraft(), stackCalls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackExecutorFor(stackDraft(), stackCalls), modelFor: defaultStackModelFor },
     });
 
     assert.equal(stackCalls.length, 0);
@@ -4117,7 +4195,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const stackCalls: string[] = [];
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-specdriftnext", fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackExecutorFor(stackDraft(), stackCalls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackExecutorFor(stackDraft(), stackCalls), modelFor: defaultStackModelFor },
     });
 
     assert.equal(stackCalls.length, 0, "the guard stops before any session");
@@ -4174,7 +4252,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
 
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls), modelFor: defaultStackModelFor },
     });
 
     assert.deepEqual(calls.slice(0, 3), ["discover", "plan", "plan-review"]);
@@ -4228,7 +4306,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const againCalls: string[] = [];
     const again = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-c9fullagain", fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(againCalls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(againCalls), modelFor: defaultStackModelFor },
     });
     assert.equal(againCalls.length, 0);
     assert.equal(again.blocked, 0, "a blocked card is not selected again");
@@ -4262,7 +4340,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
 
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor },
+      cardStack: { agents: STACK_AGENTS, executor, modelFor: defaultStackModelFor },
     });
 
     // Auto-approval (`questions=[]`) and plan-review pass both continue in this
@@ -4300,7 +4378,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
 
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: drifting },
+      cardStack: { agents: STACK_AGENTS, executor: drifting, modelFor: defaultStackModelFor },
     });
 
     assert.equal(board.getTask(taskId)?.status, "blocked");
@@ -4336,7 +4414,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const calls: string[] = [];
     const first = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-c9crashnext", fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls), modelFor: defaultStackModelFor },
     });
 
     assert.equal(calls.length, 0);
@@ -4350,7 +4428,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const replay: string[] = [];
     const second = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-c9crashreplay", fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(replay) },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(replay), modelFor: defaultStackModelFor },
     });
 
     assert.equal(replay.length, 0, "no session runs without a readable SPEC");
@@ -4374,7 +4452,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const calls: string[] = [];
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-c9rediscovernext", fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls), modelFor: defaultStackModelFor },
     });
 
     assert.deepEqual(calls.slice(0, 3), ["discover", "plan", "plan-review"]);
@@ -4406,7 +4484,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const calls: string[] = [];
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-c9replannext", fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls), modelFor: defaultStackModelFor },
     });
 
     assert.deepEqual(calls.slice(0, 2), ["plan", "plan-review"], "discover is not replayed");
@@ -4438,7 +4516,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runA, fakeExecutor({ run: () => undefined }).executor),
       resume: true,
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls), modelFor: defaultStackModelFor },
     });
 
     assert.equal(calls.length, 0, "no session runs without a readable SPEC");
@@ -4466,7 +4544,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
 
     await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runA, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: failing },
+      cardStack: { agents: STACK_AGENTS, executor: failing, modelFor: defaultStackModelFor },
     });
     assert.equal(board.getTask(taskId)?.status, "blocked");
     assert.equal(board.getTask(taskId)?.stackRun, runA);
@@ -4481,7 +4559,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const runB = "run-c9resetB";
     await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runB, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: failing },
+      cardStack: { agents: STACK_AGENTS, executor: failing, modelFor: defaultStackModelFor },
     });
 
     assert.equal(board.getTask(taskId)?.status, "blocked");
@@ -4511,7 +4589,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const calls: string[] = [];
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-c9cancelnext", fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls), modelFor: defaultStackModelFor },
     });
 
     assert.equal(calls.length, 0);
@@ -4546,7 +4624,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
 
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: cancelling },
+      cardStack: { agents: STACK_AGENTS, executor: cancelling, modelFor: defaultStackModelFor },
     });
 
     assert.ok(calls.includes("implement-card-1"));
@@ -4586,7 +4664,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
 
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: cancelling },
+      cardStack: { agents: STACK_AGENTS, executor: cancelling, modelFor: defaultStackModelFor },
     });
 
     assert.ok(calls.includes("plan-review"));
@@ -4619,7 +4697,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
 
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: cancelling },
+      cardStack: { agents: STACK_AGENTS, executor: cancelling, modelFor: defaultStackModelFor },
     });
 
     assert.ok(calls.includes("close"));
@@ -4648,7 +4726,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
       runCodingTeam({} as OpenCodeClient, board, {
         ...teamOptions(repo, teamId, "run-unknownagent", executor),
         agents: agentRefs,
-        cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor() },
+        cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(), modelFor: defaultStackModelFor },
       }),
       (error: unknown) =>
         error instanceof TeamError &&
@@ -4710,7 +4788,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-agentmodel", fakeExecutor({ run: () => undefined }).executor),
       agents: agentRefs,
-      cardStack: { agents: STACK_AGENTS, executor },
+      cardStack: { agents: STACK_AGENTS, executor, modelFor: defaultStackModelFor },
     });
 
     assert.equal(result.merged, 1);
@@ -4733,7 +4811,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const second = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
       resume: true,
-      cardStack: { agents: STACK_AGENTS, executor: stackResumeExecutor(2, calls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackResumeExecutor(2, calls), modelFor: defaultStackModelFor },
     });
 
     assert.equal(calls[0], "implement-card-2", "resume continues from currentCard");
@@ -4762,7 +4840,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const second = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
       resume: true,
-      cardStack: { agents: STACK_AGENTS, executor: stackResumeExecutor(2, calls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackResumeExecutor(2, calls), modelFor: defaultStackModelFor },
     });
 
     assert.equal(calls[0], "implement-card-1", "a lost worktree starts at card 1");
@@ -4799,7 +4877,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const calls: string[] = [];
     const second = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-c8attempt2", fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackResumeExecutor(2, calls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackResumeExecutor(2, calls), modelFor: defaultStackModelFor },
     });
 
     assert.equal(calls[0], "implement-card-1", "another attempt restarts at card 1");
@@ -4824,7 +4902,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const first = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runIdA, fakeExecutor({ run: () => undefined }).executor),
       checks: postGateFails,
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(firstCalls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(firstCalls), modelFor: defaultStackModelFor },
     });
     assert.equal(first.blocked, 1);
     assert.match(
@@ -4853,7 +4931,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const runIdB = "run-c8succnext";
     const cross = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runIdB, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(crossCalls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(crossCalls), modelFor: defaultStackModelFor },
     });
     assert.equal(crossCalls.length, 0, "a succeeded card opens no session");
     assert.equal(cross.merged, 1);
@@ -4895,7 +4973,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     };
     const blockedRun = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-c8blocked", fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: blocking },
+      cardStack: { agents: STACK_AGENTS, executor: blocking, modelFor: defaultStackModelFor },
     });
     assert.equal(blockedRun.blocked, 1);
     const blockedCard = readCard(repo, "run-c8blocked", blockedTask)?.card;
@@ -4916,7 +4994,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const interruptedRun = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-c8interrupted", fakeExecutor({ run: () => undefined }).executor),
       signal: controller.signal,
-      cardStack: { agents: STACK_AGENTS, executor: aborting },
+      cardStack: { agents: STACK_AGENTS, executor: aborting, modelFor: defaultStackModelFor },
     });
     assert.equal(interruptedRun.blocked, 1);
     const interruptedCard = readCard(repo, "run-c8interrupted", interruptedTask)?.card;
@@ -4942,7 +5020,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
       resume: true,
-      cardStack: { agents: STACK_AGENTS, executor: stackResumeExecutor(2, calls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackResumeExecutor(2, calls), modelFor: defaultStackModelFor },
     });
 
     assert.equal(calls.length, 0, "a cancelled card opens no session");
@@ -4979,7 +5057,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
       runCodingTeam({} as OpenCodeClient, board, {
         ...teamOptions(repo, teamId, "run-unknownmodel", executor),
         agents: agentRefs,
-        cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor() },
+        cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(), modelFor: defaultStackModelFor },
       }),
       (error: unknown) =>
         error instanceof TeamError &&
@@ -5016,7 +5094,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
 
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: conflicting },
+      cardStack: { agents: STACK_AGENTS, executor: conflicting, modelFor: defaultStackModelFor },
     });
 
     assert.equal(board.getTask(taskId)?.status, "review");
@@ -5042,7 +5120,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const cleanResult = await runCodingTeam({} as OpenCodeClient, cleanBoard.board, {
       ...teamOptions(clean, cleanBoard.teamId, "run-c10baseline", fakeExecutor({ run: () => undefined }).executor),
       checks: alwaysRed,
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor() },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(), modelFor: defaultStackModelFor },
     });
     assert.equal(cleanResult.merged, 1, cleanResult.tasks[0]?.reason ?? "");
     assert.equal(cleanBoard.board.getTask(cleanTask)?.status, "done");
@@ -5060,7 +5138,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
       // The new check runs first: the post-merge gate stops on the first
       // failure, so it must be the one that fails after the merge.
       checks: [newRed, ...alwaysRed],
-      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor() },
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(), modelFor: defaultStackModelFor },
     });
     assert.equal(blocked.merged, 0);
     assert.equal(blocked.blocked, 1);
@@ -5094,7 +5172,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
 
       const result = await runCodingTeam({} as OpenCodeClient, board, {
         ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
-        cardStack: { agents: STACK_AGENTS, executor: drifting },
+        cardStack: { agents: STACK_AGENTS, executor: drifting, modelFor: defaultStackModelFor },
       });
 
       assert.equal(board.getTask(taskId)?.status, "blocked");
@@ -5134,7 +5212,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
 
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: cleanExecutor },
+      cardStack: { agents: STACK_AGENTS, executor: cleanExecutor, modelFor: defaultStackModelFor },
     });
 
     assert.equal(board.getTask(taskId)?.status, "blocked");
@@ -5171,7 +5249,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
 
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: STACK_AGENTS, executor: split },
+      cardStack: { agents: STACK_AGENTS, executor: split, modelFor: defaultStackModelFor },
     });
 
     assert.equal(board.getTask(failingTask)?.status, "blocked");
@@ -5204,7 +5282,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
       agents.implementerLocal as string,
     ].map((id) => ({ id, model: "opencode-go/hy4-flash" }));
     const modelFor = (step: PipelineStepDef): string =>
-      step.id === "architect" ? roleModel : (step.model ?? runModel);
+      step.id === "discover" ? roleModel : (step.model ?? runModel);
 
     assert.doesNotThrow(() =>
       assertStackAvailability(
@@ -5236,7 +5314,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     ].map((id) => ({ id, model: "opencode-go/hy4-flash" }));
     const eventsBefore = board.events({ taskId }).length;
     const modelFor = (step: PipelineStepDef): string =>
-      step.id === "architect" ? "acme/role-secret#high" : (step.model ?? runModel);
+      step.id === "discover" ? "acme/role-secret#high" : (step.model ?? runModel);
 
     assert.throws(
       () =>
@@ -5314,7 +5392,7 @@ void describe("C6 stack per-agent budget seam", () => {
       policies: agentPolicies({
         budgetFor: (agent) => (agent === "verifier" ? { maxSteps: 1 } : undefined),
       }),
-      cardStack: { agents: STACK_AGENTS, executor: stackResumeExecutor(2, calls) },
+      cardStack: { agents: STACK_AGENTS, executor: stackResumeExecutor(2, calls), modelFor: defaultStackModelFor },
     });
 
     assert.equal(calls.includes("verify-card-1"), true, "the first verifier session runs");
@@ -5474,7 +5552,7 @@ void describe("C6 stack per-agent budget seam", () => {
       runCodingTeam({} as OpenCodeClient, board, {
         ...teamOptions(repo, teamId, "run-noagents", fakeExecutor({ run: () => undefined }).executor),
         maxCost: 0.5,
-        cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+        cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls), modelFor: defaultStackModelFor },
       }),
       (error: unknown) =>
         error instanceof TeamError &&
@@ -5522,7 +5600,7 @@ void describe("C7 end-to-end aggregate cost", () => {
     const calls: string[] = [];
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-c7unknownnew", fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: PRICED, executor: stackFullExecutor(calls) },
+      cardStack: { agents: PRICED, executor: stackFullExecutor(calls), modelFor: defaultStackModelFor },
     });
 
     assert.equal(result.costKnown, false, "unknown is not reported as known $0");
@@ -5538,7 +5616,7 @@ void describe("C7 end-to-end aggregate cost", () => {
 
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: PRICED, executor: stackFullExecutor(calls) },
+      cardStack: { agents: PRICED, executor: stackFullExecutor(calls), modelFor: defaultStackModelFor },
     });
 
     assert.ok(calls.length > 0);
@@ -5568,7 +5646,7 @@ void describe("C7 aggregate cap e2e", () => {
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-c7cap", fakeExecutor({ run: () => undefined }).executor),
       maxCost: 0.1,
-      cardStack: { agents: PRICED, executor },
+      cardStack: { agents: PRICED, executor, modelFor: defaultStackModelFor },
     });
 
     assert.deepEqual(calls, ["discover"], "the second session is denied before running");
@@ -5595,7 +5673,7 @@ void describe("C7 aggregate cap e2e", () => {
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-c7m1alow", fakeExecutor({ run: () => undefined }).executor),
       maxCost: 0.5,
-      cardStack: { agents: PRICED, executor: stackFullExecutor(calls) },
+      cardStack: { agents: PRICED, executor: stackFullExecutor(calls), modelFor: defaultStackModelFor },
     });
 
     assert.ok(calls.includes("discover"), "the session runs under the cap");
@@ -5621,7 +5699,7 @@ void describe("C7 aggregate cap e2e", () => {
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-c7m1bover", fakeExecutor({ run: () => undefined }).executor),
       maxCost: 0.5,
-      cardStack: { agents: PRICED, executor: stackFullExecutor(calls) },
+      cardStack: { agents: PRICED, executor: stackFullExecutor(calls), modelFor: defaultStackModelFor },
     });
 
     assert.equal(calls.length, 0, "no session runs over the cap");
@@ -5648,7 +5726,7 @@ void describe("C7 aggregate cap e2e", () => {
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, "run-c7m5new", executor),
       maxCost: 0.5,
-      cardStack: { agents: PRICED, executor: stackFullExecutor([]) },
+      cardStack: { agents: PRICED, executor: stackFullExecutor([]), modelFor: defaultStackModelFor },
     });
 
     assert.equal(calls.length, 0, "the session task never starts");
@@ -5671,7 +5749,7 @@ void describe("C7 aggregate cap e2e", () => {
 
     const first = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: PRICED, executor: stackFullExecutor([]) },
+      cardStack: { agents: PRICED, executor: stackFullExecutor([]), modelFor: defaultStackModelFor },
     });
     assert.equal(first.costKnown, true);
     assert.equal(loadTeamRun(repo, runId)?.summary.costKnown, true);
@@ -5679,7 +5757,7 @@ void describe("C7 aggregate cap e2e", () => {
     const resumed = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
       resume: true,
-      cardStack: { agents: PRICED, executor: stackFullExecutor([]) },
+      cardStack: { agents: PRICED, executor: stackFullExecutor([]), modelFor: defaultStackModelFor },
     });
     assert.equal(resumed.costKnown, true, "a known complete ledger recomputes known");
     assert.equal(loadTeamRun(repo, runId)?.summary.costKnown, true);
@@ -5698,14 +5776,14 @@ void describe("C7 aggregate cap e2e", () => {
 
     const first = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
-      cardStack: { agents: PRICED, executor: stackFullExecutor([]) },
+      cardStack: { agents: PRICED, executor: stackFullExecutor([]), modelFor: defaultStackModelFor },
     });
     assert.equal(first.costKnown, false);
 
     const resumed = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
       resume: true,
-      cardStack: { agents: PRICED, executor: stackFullExecutor([]) },
+      cardStack: { agents: PRICED, executor: stackFullExecutor([]), modelFor: defaultStackModelFor },
     });
     assert.equal(resumed.costKnown, false, "genuine unknown must survive resume");
     assert.equal(loadTeamRun(repo, runId)?.summary.costKnown, false);
@@ -5732,7 +5810,7 @@ void describe("C7 aggregate cap e2e", () => {
     const first = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, unknownSession),
       maxParallel: 1,
-      cardStack: { agents: PRICED, executor: stackFullExecutor([]) },
+      cardStack: { agents: PRICED, executor: stackFullExecutor([]), modelFor: defaultStackModelFor },
     });
     assert.equal(first.costKnown, false, "the session unknown makes the run unknown");
 
@@ -5740,7 +5818,7 @@ void describe("C7 aggregate cap e2e", () => {
       ...teamOptions(repo, teamId, runId, unknownSession),
       resume: true,
       maxParallel: 1,
-      cardStack: { agents: PRICED, executor: stackFullExecutor([]) },
+      cardStack: { agents: PRICED, executor: stackFullExecutor([]), modelFor: defaultStackModelFor },
     });
     assert.equal(
       resumed.costKnown,
@@ -5791,7 +5869,7 @@ void describe("C8 selected task set", () => {
         taskIds: [stackTask],
         maxCost: 0.5,
         agents: [{ id: "build", model: RUN_MODEL }],
-        cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+        cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls), modelFor: defaultStackModelFor },
       }),
       (error: unknown) =>
         error instanceof TeamError &&
@@ -5922,7 +6000,7 @@ void describe("C9b claim-holder assignee", () => {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
       actor: "main",
       agents: agentRefs,
-      cardStack: { agents: STACK_AGENTS, executor },
+      cardStack: { agents: STACK_AGENTS, executor, modelFor: defaultStackModelFor },
     });
 
     assert.equal(result.errors, 0, "the claim-holder is not an unknown agent");
@@ -5974,7 +6052,7 @@ void describe("C9b claim-holder assignee", () => {
     const result = await runCodingTeam({} as OpenCodeClient, board, {
       ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
       agents: agentRefs,
-      cardStack: { agents: STACK_AGENTS, executor },
+      cardStack: { agents: STACK_AGENTS, executor, modelFor: defaultStackModelFor },
     });
 
     assert.equal(result.errors, 0);
@@ -5990,5 +6068,101 @@ void describe("C9b claim-holder assignee", () => {
     assert.equal(workerAssignee("   ", "main"), undefined);
     assert.equal(workerAssignee("main", "main"), undefined);
     assert.equal(workerAssignee("custom-worker", "main"), "custom-worker");
+  });
+});
+
+void describe("C1 stepModels on the real step id", () => {
+  const PRICED = { ...STACK_AGENTS, implementerLocalModel: "opencode-go/hy4-flash" };
+
+  void it("preflights stepModels override by the real discover step", async () => {
+    // Unknown override price: the real discover def must reach the cost preflight.
+    const badRepo = makeRepo();
+    const bad = makeBoard(badRepo);
+    const badTask = createStackTask(bad.board, bad.teamId, "stepModels unknown");
+    const badCalls: string[] = [];
+    const badModelFor = stackModelFor({
+      projectDir: badRepo,
+      model: "opencode-go/deepseek-v4.1-flash",
+      stepModels: { discover: "acme/step-override#high" },
+    });
+
+    await assert.rejects(
+      runCodingTeam({} as OpenCodeClient, bad.board, {
+        ...teamOptions(badRepo, bad.teamId, "run-c1bad", fakeExecutor({ run: () => undefined }).executor),
+        maxCost: 0.5,
+        cardStack: { agents: PRICED, executor: stackFullExecutor(badCalls), modelFor: badModelFor },
+      }),
+      (error: unknown) =>
+        error instanceof TeamError &&
+        error.code === "invalid_input" &&
+        /cost is unknown for model acme\/step-override#high/.test(error.message),
+    );
+    assert.equal(bad.board.getTask(badTask)?.status, "backlog");
+    assert.equal(badCalls.length, 0);
+
+    // Known override: preflight, executor and ledger all see the same model.
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "stepModels known");
+    const runId = "run-c1good";
+    const override = "opencode-go/hy4-flash#high";
+    const modelFor = stackModelFor({
+      projectDir: repo,
+      model: "opencode-go/deepseek-v4.1-flash",
+      stepModels: { discover: override },
+    });
+    const seen: Array<{ id: string; model: string }> = [];
+    const inner = stackFullExecutor([]);
+    const executor: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        seen.push({ id: input.step.id, model: modelFor(input.step) });
+        return inner.run(input);
+      },
+    };
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      maxCost: 0.5,
+      cardStack: { agents: PRICED, executor, modelFor },
+    });
+
+    assert.equal(result.errors, 0);
+    const discover = readCard(repo, runId, taskId)?.card.usage.find(
+      (entry) => entry.role === "architect",
+    );
+    assert.ok(discover);
+    assert.equal(discover.model, override);
+    assert.equal(
+      seen.find((step) => step.id === "discover")?.model,
+      discover.model,
+      "preflight/executor/ledger share the real discover model",
+    );
+  });
+});
+
+void describe("C2 required cardStack.modelFor", () => {
+  void it("fails before claim when cardStack.modelFor is missing", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "missing modelFor");
+    const calls: string[] = [];
+    const eventsBefore = board.events({ taskId }).length;
+
+    await assert.rejects(
+      runCodingTeam({} as OpenCodeClient, board, {
+        ...teamOptions(repo, teamId, "run-c2missing", fakeExecutor({ run: () => undefined }).executor),
+        cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) } as never,
+      }),
+      (error: unknown) =>
+        error instanceof TeamError &&
+        error.code === "invalid_input" &&
+        /requires cardStack\.modelFor before claim/.test(error.message),
+    );
+
+    assert.equal(board.getTask(taskId)?.status, "backlog", "no claim without a resolver");
+    assert.equal(board.getTask(taskId)?.stackRun, undefined);
+    assert.equal(board.events({ taskId }).length, eventsBefore, "no board mutation");
+    assert.equal(calls.length, 0, "no session starts");
+    assert.equal(fs.existsSync(cardDirFor(repo, "run-c2missing", taskId)), false);
   });
 });

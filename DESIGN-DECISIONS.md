@@ -656,3 +656,8 @@ find (только workspace; без -exec/-delete/-ok/-fprintf/-fls)
 3. **[fix/docs] Холодный старт `--team-run`.** Первый запуск на новом каталоге может упасть `agent is not available` (неполный scoped `agent.list`); повтор помогает. Кандидат: один ретрай/прогрев или документирование.
 4. **[fix/docs] README (2 minor).** Формулировка «hard cap» и двусмысленность «отсутствие/дубликат ключей».
 5. **[won't-fix] Cross-actor resume.** Escape §8.3 п.8 покрывает только `assignee === actor` текущего прогона; claim чужим actor → `invalid_input`. Известное ограничение, не чиним.
+
+**Post-build кандидаты (2026-12-09, не блокеры):**
+
+- **C1 (post-build).** Локальный role→step-id маппинг в `assertStackAvailability` (`discover`→architect, `plan`→planner, `plan-review`→reviewer, `close`→implementer, `verify`→verifier) дублирует id, определённые в `card-stack.ts`. Вынести в общий экспорт (например, рядом с `STACK_STEP_MODELS_IDS`), чтобы снизить drift-risk при добавлении/переименовании шагов.
+- **C4 (post-build).** README перечисляет malformed/duplicate `appliedUsageKeys` как `invalid_checkpoint`, но не упоминает третий случай — applied-ключ без matching complete-записи в ledger (тоже `invalid_checkpoint`). Уточнить формулировку.

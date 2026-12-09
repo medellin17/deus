@@ -150,7 +150,7 @@ export interface CodingTeamOptions {
   cardStack?: {
     agents: StackAgents;
     executor: Executor;
-    modelFor?: (step: PipelineStepDef) => string;
+    modelFor: (step: PipelineStepDef) => string;
   };
   signal?: AbortSignal;
   onProgress?: (message: string) => void;
@@ -690,7 +690,20 @@ export function assertStackAvailability(
       ["verifier", agents.verifier],
     ];
     for (const [role, agent] of roleSteps) {
+      // Synthetic role ids keep dynamic `card-plan-<id>`/`card-plan-review-<id>`
+      // covered: those steps have no static stepModels key.
       models.push(modelFor({ id: role, agent, task: "" }));
+    }
+    const realSteps: Array<[string, string]> = [
+      ["discover", agents.architect],
+      ["plan", agents.planner],
+      ["plan-review", agents.reviewer],
+      ["close", agents.implementer],
+      ["verify", agents.verifier],
+    ];
+    for (const [id, agent] of realSteps) {
+      // The real ids executor/ledger use, so a stepModels override is priced.
+      models.push(modelFor({ id, agent, task: "" }));
     }
     if (localSelectable) {
       models.push(
@@ -752,8 +765,8 @@ function planTeamTasks(
 /**
  * The single stack model resolver: profile/stepModels/registry are resolved by
  * `resolveStepModel`, so preflight, `SessionExecutor`, card-stack and the ledger
- * all see the same model. `cardStack.modelFor` is the test/C8 seam; when absent
- * this is the canonical constructor.
+ * all see the same model. The CLI/C8 path injects this as the required
+ * `cardStack.modelFor`; there is no implicit fallback.
  */
 export function stackModelFor(
   options: Pick<CodingTeamOptions, "projectDir" | "model" | "modelExplicit"> & {
@@ -1551,7 +1564,13 @@ async function runStackTask(
 
   // Availability preflight before claim: an unknown role, assignee or model
   // must leave the board, worktree and card untouched and spend nothing.
-  const modelFor = cardStack.modelFor ?? stackModelFor(options);
+  if (typeof cardStack.modelFor !== "function") {
+    throw new TeamError(
+      "invalid_input",
+      `stack card ${task.boardTaskId} requires cardStack.modelFor before claim`,
+    );
+  }
+  const modelFor = cardStack.modelFor;
   assertStackAvailability(task, options, cardStack.agents, modelFor, deps.actor);
 
   const agentModels: Record<string, string | undefined> = {};

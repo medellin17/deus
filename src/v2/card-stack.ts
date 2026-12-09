@@ -178,6 +178,12 @@ const RESUMABLE_STATUSES = new Set(["blocked", "failed", "interrupted"]);
 const CARD_STACK_FLOWS: readonly TaskFlow[] = ["stack", "stack_strict"];
 /** Emergency absolute cap; the normal budget is computed per accepted plan. */
 export const MAX_PHASE_TRANSITIONS = 128;
+/**
+ * Step ids a `stepModels` override can statically address on the stack path.
+ * `implement-<id>`/`verify-<id>` depend on the accepted plan, so they are
+ * rejected as unknown keys before claim.
+ */
+export const STACK_STEP_MODELS_IDS = ["discover", "plan", "plan-review", "close"] as const;
 /** Below the accepted plan the run can only discover/plan/review. */
 const MIN_PHASE_TRANSITIONS = 16;
 

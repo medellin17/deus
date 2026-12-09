@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { listAgentRefs, loadAgents } from "./agents.ts";
+import { listAgentRefs, loadAgents, type AgentRef } from "./agents.ts";
 import { applyRun } from "./apply.ts";
 import {
   BoardError,
@@ -33,6 +33,7 @@ import {
 } from "./board-graph.ts";
 import { listTeamTasks } from "./board-ready.ts";
 import { createOpenCodeClient } from "./client.ts";
+import { STACK_STEP_MODELS_IDS } from "./card-stack.ts";
 import { loadConfig, resolveChecks, type DeusConfig } from "./config.ts";
 import { SessionExecutor } from "./executor.ts";
 import { DEFAULT_HTTP_TIMEOUT_MS, withRequestDeadline } from "./http.ts";
@@ -55,14 +56,14 @@ import {
   validateRunId,
   type PipelineProgress,
 } from "./pipeline.ts";
-import { generatePlan, planToSteps, validatePlan } from "./planner.ts";
+import { generatePlan, planToSteps, validatePlan, type PlanAgent } from "./planner.ts";
 import {
   applyPipelineAgents,
   assertPipelineAgentsAvailable,
   getPipeline,
   validatePipelineAgents,
 } from "./pipelines.ts";
-import { resolveStackAgents, STACK_ROLES } from "./roles.ts";
+import { missingStackRoles, resolveStackAgents, STACK_ROLES } from "./roles.ts";
 import { assertStackDocumentsUnchanged, runStack, type StackProgress } from "./stack.ts";
 import { runSwarm, swarmExitCode, SwarmError, type SwarmLimits } from "./swarm.ts";
 import {
@@ -2209,6 +2210,31 @@ export function teamSummaryLine(result: TeamRunResult): string {
   );
 }
 
+/**
+ * Cold start on a fresh directory can answer with an incomplete scoped
+ * `agent.list`. When a stack card is selected and a required role is missing,
+ * re-query both sources exactly once. The returned `agents`/`plan` always come
+ * from the same attempt, so `assertStackAvailability` sees the same list.
+ * After one retry a still-missing role throws the same factual error as
+ * `resolveStackAgents` (no session, claim or board mutation).
+ */
+export async function discoverTeamAgentsWithRetry(
+  discover: () => Promise<{ agents: AgentRef[]; plan: PlanAgent[] }>,
+  needStack: boolean,
+): Promise<{ agents: AgentRef[]; plan: PlanAgent[]; discoveries: number }> {
+  const first = await discover();
+  if (!needStack) return { ...first, discoveries: 1 };
+  const missing = missingStackRoles(first.plan);
+  if (missing.length === 0) return { ...first, discoveries: 1 };
+
+  const second = await discover();
+  const stillMissing = missingStackRoles(second.plan);
+  if (stillMissing.length > 0) {
+    throw new Error(`stack role agent "${stillMissing[0]}" is not available`);
+  }
+  return { ...second, discoveries: 2 };
+}
+
 async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number> {
   const projectDir = path.resolve(options.cwd);
   const teamName = options.teamName as string;
@@ -2260,18 +2286,36 @@ async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number
     // The stack runtime decision is board-only and validated before the live
     // client: a bad selection must cost nothing and never reach a session.
     const stackTasks = selectedStackTasks(board, team.teamId, flags.taskIds);
+    if (stackTasks.length > 0) {
+      // The stack id set is static, so validate before the service discovery:
+      // an unknown key must cost no client call, claim or session.
+      try {
+        validateStepModels(
+          config.stepModels,
+          STACK_STEP_MODELS_IDS.map((id) => ({ id, agent: "", task: "" })),
+          "stack",
+        );
+      } catch (error) {
+        throw new TeamError(
+          "invalid_input",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
     const client = await createOpenCodeClient(signal);
+    const needStack = stackTasks.length > 0;
+    const discovery = await discoverTeamAgentsWithRetry(async () => ({
+      agents: await listAgentRefs(client, projectDir, { signal }),
+      plan: await loadAgents(client, projectDir, { signal }),
+    }), needStack);
     // Assignees are agent ids: the live list validates them and supplies the
     // agent's own model before any task session is opened.
-    const agents = await listAgentRefs(client, projectDir, { signal });
+    const agents = discovery.agents;
     // The stack runtime exists only when a selected card actually uses a stack
     // flow: an unselected stack card in the team never demands roles/models.
     let cardStack: Parameters<typeof runCodingTeam>[2]["cardStack"];
-    if (stackTasks.length > 0) {
-      const stackAgents = resolveStackAgents(
-        await loadAgents(client, projectDir, { signal }),
-        registry,
-      );
+    if (needStack) {
+      const stackAgents = resolveStackAgents(discovery.plan, registry);
       const modelFor = stackModelFor({
         projectDir,
         model: options.model,
