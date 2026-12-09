@@ -33,6 +33,7 @@
 | [DESIGN-LONG-HORIZON.md](DESIGN-LONG-HORIZON.md) | Дизайн задач на часы и сотни часов | Планируешь long-horizon режим |
 | [DESIGN-BOARD-IDEAS.md](DESIGN-BOARD-IDEAS.md) | Идеи на доску → спека → параллельная реализация; зазор board↔stack, место DAG, порядок шагов | Планируешь поток задач или вид графа доски |
 | [DESIGN-CONDUCTOR-MODE.md](DESIGN-CONDUCTOR-MODE.md) | Conductor-режим внутри V2: LLM-дирижёр с живыми сессиями, надзор человека, control endpoint/изоляция; варианты A/B/C, сравнение и развилки (дизайн, без реализации) | Обсуждаешь conductor, надзор или владение процессом |
+| [DESIGN-FANOUT.md](DESIGN-FANOUT.md) | Параллельный fan-out: A — read-only review/verify ×N, B — best-of-N план, C — параллельная реализация (C1 карточки, C2 шарды); fan-in, миксование режимов, инварианты (дизайн, без реализации) | Проектируешь параллельный прогон, best-of-N план или ускорение реализации |
 | [PILOT-LONG-HORIZON.md](PILOT-LONG-HORIZON.md) | Пилот `--prune`, гипотезы и контракт | Проверяешь гипотезы long-horizon |
 | [REPAIR-PLAN.md](REPAIR-PLAN.md) | Исторический план ремонта V1 | Только как история, не руководство |
 | [SCALING-PLAN.md](SCALING-PLAN.md) | Исторический план масштабирования | Только как история, не руководство |
