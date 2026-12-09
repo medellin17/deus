@@ -12,6 +12,7 @@ import {
   readCard,
   writeCard,
   type CardCheckpoint,
+  type CardUsage,
 } from "../../v2/card-checkpoint.ts";
 import {
   MAX_PHASE_TRANSITIONS,
@@ -123,6 +124,7 @@ function options(
     cardDir: cardDir(dir),
     agents,
     executor,
+    modelFor: (step) => step.model ?? "test/model#high",
     timeoutMs: 5_000,
     ...overrides,
   };
@@ -201,7 +203,11 @@ function ok(input: ExecutorInput, text: string, options: OkOptions = {}): StepEx
     status: "succeeded",
     text,
     transcript: text,
-    ...(options.costKnown === false ? { costKnown: false } : { cost: options.cost ?? 0.01 }),
+    ...(options.costKnown === false
+      ? { costKnown: false }
+      : options.costKnown === true
+        ? { cost: options.cost ?? 0, costKnown: true }
+        : { cost: options.cost ?? 0.01 }),
     startedAt: now,
     endedAt: now,
     durationMs: 5,
@@ -302,13 +308,14 @@ void describe("runCardStack preflight", () => {
     }
   });
 
-  void it("refuses maxCost before reading or calling the executor", async () => {
+  void it("refuses maxCost without a beforeSession gate before reading or calling the executor", async () => {
     const dir = project();
     init(dir);
     const executor = new FakeExecutor();
     const result = await runCardStack(options(dir, executor, { maxCost: 0.5 }));
-    assert.strictEqual(result.status, "failed");
-    assert.strictEqual(result.error, "cost_not_ready");
+    assert.strictEqual(result.status, "blocked");
+    assert.match(result.error ?? "", /invalid_input/);
+    assert.match(result.error ?? "", /beforeSession/);
     assert.strictEqual(executor.calls.length, 0);
   });
 
@@ -1143,6 +1150,24 @@ void describe("runCardStack plan_review", () => {
   });
 });
 
+function usageEntry(overrides: Partial<CardUsage> = {}): CardUsage {
+  const at = new Date(0).toISOString();
+  return {
+    usageKey: `${STACK_RUN}/${TASK_ID}/1`,
+    role: "architect",
+    agent: "architect",
+    model: "test/model",
+    attempt: 1,
+    phase: "discover",
+    state: "complete",
+    cost: 0.5,
+    costKnown: true,
+    sessionId: "ses-prior",
+    recordedAt: at,
+    ...overrides,
+  };
+}
+
 void describe("CardStackResult shape", () => {
   void it("always returns a status and the last readable card", async () => {
     const dir = project();
@@ -1153,6 +1178,112 @@ void describe("CardStackResult shape", () => {
     assert.strictEqual(result.card?.phase, "closing");
     assert.strictEqual(result.card?.status, "succeeded");
     assert.strictEqual(result.closing?.gate.status, "skipped");
+  });
+});
+
+void describe("runCardStack result cost", () => {
+  void it("reports only the new cost of this invocation", async () => {
+    const dir = project();
+    init(dir);
+    const executor = new FakeExecutor();
+
+    const result = await runCardStack(options(dir, executor));
+    const card = readSnapshot(dir);
+
+    assert.strictEqual(result.status, "succeeded");
+    assert.ok(card.usage.length > 0);
+    const expected = card.usage.reduce((sum, entry) => sum + (entry.cost ?? 0), 0);
+    assert.strictEqual(result.cost, expected);
+    assert.strictEqual(result.costKnown, true);
+  });
+
+  void it("does not count a prior complete entry in result.cost", async () => {
+    const dir = project();
+    init(dir);
+    setCard(dir, { usage: [usageEntry({ usageKey: `${STACK_RUN}/${TASK_ID}/1` })] });
+    const executor = new FakeExecutor();
+
+    const result = await runCardStack(options(dir, executor));
+    const card = readSnapshot(dir);
+
+    assert.strictEqual(result.status, "succeeded");
+    assert.strictEqual(card.usage[0]?.cost, 0.5, "the prior entry stays in the ledger");
+    const newEntries = card.usage.slice(1);
+    const expected = newEntries.reduce((sum, entry) => sum + (entry.cost ?? 0), 0);
+    assert.strictEqual(result.cost, expected);
+    assert.strictEqual(result.costKnown, true);
+  });
+
+  void it("reports unknown when the ledger has a pending entry", async () => {
+    const dir = project();
+    const pending = usageEntry({
+      state: "pending",
+      costKnown: false,
+      sessionId: undefined,
+      usageKey: `${STACK_RUN}/${TASK_ID}/1`,
+    });
+    delete pending.cost;
+    writeRawCard(
+      dir,
+      baseCard({ phase: "awaiting_spec", status: "waiting", usage: [pending] }),
+    );
+    const executor = new FakeExecutor();
+
+    const result = await runCardStack(options(dir, executor));
+
+    assert.strictEqual(result.status, "awaiting_spec");
+    assert.strictEqual(result.cost, 0);
+    assert.strictEqual(result.costKnown, false);
+    assert.strictEqual(executor.calls.length, 0);
+  });
+
+  void it("reports unknown when a new session cost is unknown", async () => {
+    const dir = project();
+    init(dir);
+    const executor = new FakeExecutor((input) =>
+      input.step.id === "plan"
+        ? ok(input, planText(), { costKnown: false })
+        : ok(input, defaultText(input)),
+    );
+
+    const result = await runCardStack(options(dir, executor));
+    const card = readSnapshot(dir);
+
+    assert.strictEqual(result.status, "succeeded");
+    assert.strictEqual(result.costKnown, false);
+    assert.strictEqual(typeof result.cost, "number");
+    assert.ok(
+      card.usage.some((entry) => entry.state === "complete" && entry.costKnown === false),
+      "the unknown entry is not turned into zero",
+    );
+  });
+
+  void it("reports known zero for a free model", async () => {
+    const dir = project();
+    init(dir);
+    const executor = new FakeExecutor((input) =>
+      ok(input, defaultText(input), { cost: 0, costKnown: true }),
+    );
+
+    const result = await runCardStack(options(dir, executor));
+
+    assert.strictEqual(result.status, "succeeded");
+    assert.strictEqual(result.cost, 0);
+    assert.strictEqual(result.costKnown, true);
+  });
+
+  void it("returns unknown when the ledger is unreadable", async () => {
+    const dir = project();
+    writeFile(cardFile(dir, STACK_RUN, TASK_ID), "{ nope");
+    const executor = new FakeExecutor();
+
+    const result = await runCardStack(options(dir, executor));
+
+    assert.strictEqual(result.status, "blocked");
+    assert.strictEqual(result.card, undefined);
+    assert.strictEqual(result.cost, 0);
+    assert.strictEqual(result.costKnown, false);
+    assert.strictEqual(executor.calls.length, 0);
   });
 });
 
@@ -1535,5 +1666,339 @@ void describe("runCardStack implementer model routing (N4)", () => {
     assert.strictEqual(implement?.model, "local/model#high");
     // Closing is always the stack implementer, never the local executor.
     assert.strictEqual(seen.find((step) => step.id === "close")?.model, "impl/model#high");
+  });
+
+  void it("records the executor model in the ledger", async () => {
+    const dir = project();
+    reviewCard(dir, 1, "exploratory");
+    const seen: string[] = [];
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") seen.push(input.step.model ?? "missing");
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(
+      options(dir, executor, {
+        runModel: "run/model#high",
+        agentModels: { implementer: "impl/model#high", verifier: "verify/model#high" },
+      }),
+    );
+
+    assert.strictEqual(result.status, "succeeded");
+    const entry = readSnapshot(dir).usage.find(
+      (usage) => usage.role === "implementer" && usage.phase === "implementing",
+    );
+    assert.ok(entry);
+    assert.strictEqual(entry.model, "impl/model#high");
+    assert.deepStrictEqual(seen, ["impl/model#high"]);
+  });
+
+  void it("routes a card override to paid and local only without override", async () => {
+    const localDir = project();
+    reviewCard(localDir, 1, "mechanical");
+    const localSeen: Array<{ id: string; agent: string }> = [];
+    await runCardStack(
+      options(
+        localDir,
+        new FakeExecutor((input) => {
+          localSeen.push({ id: input.step.id, agent: input.step.agent });
+          return ok(input, defaultText(input));
+        }),
+        {
+          runModel: "run/model#high",
+          agents: { ...agents, implementerLocalModel: "local/model#high" },
+          agentModels: { implementer: "impl/model#high", "implementer-local": "local/model#high" },
+        },
+      ),
+    );
+    assert.strictEqual(
+      localSeen.find((step) => step.id === "implement-card-1")?.agent,
+      "implementer-local",
+      "no override: the local implementer is selected",
+    );
+
+    const paidDir = project();
+    reviewCard(paidDir, 1, "mechanical");
+    const paidSeen: Array<{ id: string; agent: string }> = [];
+    await runCardStack(
+      options(
+        paidDir,
+        new FakeExecutor((input) => {
+          paidSeen.push({ id: input.step.id, agent: input.step.agent });
+          return ok(input, defaultText(input));
+        }),
+        {
+          runModel: "run/model#high",
+          agents: { ...agents, implementerLocalModel: "local/model#high" },
+          agentModels: { implementer: "impl/model#high", "implementer-local": "local/model#high" },
+          task: { ...options(paidDir, new FakeExecutor()).task, model: "card/model#high" },
+        },
+      ),
+    );
+    assert.strictEqual(
+      paidSeen.find((step) => step.id === "implement-card-1")?.agent,
+      "implementer",
+      "card override: the paid implementer is selected",
+    );
+  });
+
+  void it("uses the local implementer model when local can be selected", async () => {
+    const dir = project();
+    reviewCard(dir, 1, "mechanical");
+    const seen: string[] = [];
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") seen.push(input.step.model ?? "missing");
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(
+      options(dir, executor, {
+        runModel: "run/model#high",
+        agents: { ...agents, implementerLocalModel: "local/model#high" },
+        agentModels: { implementer: "impl/model#high", "implementer-local": "local/model#high" },
+      }),
+    );
+
+    assert.strictEqual(result.status, "succeeded");
+    assert.deepStrictEqual(seen, ["local/model#high"]);
+    const entry = readSnapshot(dir).usage.find(
+      (usage) => usage.role === "implementer" && usage.phase === "implementing",
+    );
+    assert.ok(entry);
+    assert.strictEqual(entry.model, "local/model#high");
+  });
+});
+
+void describe("runCardStack reserve/complete usage", () => {
+  void it("reserves a pending usage key before the session and completes it", async () => {
+    const dir = project();
+    init(dir);
+    let atSession: { state: string; cost: unknown; costKnown: boolean; key: string } | undefined;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "discover") {
+        const pending = readSnapshot(dir).usage[0];
+        assert.ok(pending);
+        atSession = {
+          state: pending.state,
+          cost: pending.cost,
+          costKnown: pending.costKnown,
+          key: pending.usageKey,
+        };
+      }
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(options(dir, executor));
+    const card = readSnapshot(dir);
+
+    assert.strictEqual(result.status, "succeeded");
+    assert.deepStrictEqual(atSession, {
+      state: "pending",
+      cost: undefined,
+      costKnown: false,
+      key: `${STACK_RUN}/${TASK_ID}/1`,
+    });
+    const entry = card.usage[0];
+    assert.ok(entry);
+    assert.strictEqual(entry.state, "complete");
+    assert.strictEqual(entry.sessionId, "ses-discover");
+    assert.strictEqual(entry.cost, 0.01);
+    assert.strictEqual(entry.costKnown, true);
+  });
+
+  void it("leaves a pending entry when the executor dies before a session", async () => {
+    const dir = project();
+    init(dir);
+    const executor = new FakeExecutor(() => {
+      throw new Error("executor died before a session");
+    });
+
+    const result = await runCardStack(options(dir, executor));
+    const card = readSnapshot(dir);
+
+    assert.strictEqual(result.status, "failed");
+    assert.strictEqual(card.usage.length, 1);
+    const pending = card.usage[0];
+    assert.ok(pending);
+    assert.strictEqual(pending.state, "pending");
+    assert.strictEqual(pending.costKnown, false);
+    assert.strictEqual(pending.sessionId, undefined);
+    assert.ok(!("cost" in (pending as object)));
+  });
+
+  void it("does not reuse a pending key on retry", async () => {
+    const dir = project();
+    init(dir);
+    let calls = 0;
+    const executor = new FakeExecutor((input) => {
+      calls += 1;
+      if (calls === 1) throw new Error("first attempt has no session");
+      return ok(input, defaultText(input));
+    });
+    const runOptions = options(dir, executor);
+
+    const first = await runCardStack(runOptions);
+    assert.strictEqual(first.status, "failed");
+    assert.strictEqual(readSnapshot(dir).usage[0]?.usageKey, `${STACK_RUN}/${TASK_ID}/1`);
+
+    const second = await runCardStack(runOptions);
+    const card = readSnapshot(dir);
+
+    assert.strictEqual(second.status, "succeeded");
+    assert.strictEqual(card.usage[0]?.usageKey, `${STACK_RUN}/${TASK_ID}/1`);
+    assert.strictEqual(card.usage[0]?.state, "pending");
+    assert.strictEqual(card.usage[1]?.usageKey, `${STACK_RUN}/${TASK_ID}/2`);
+    assert.strictEqual(card.usage[1]?.state, "complete");
+    assert.strictEqual(
+      card.usage.filter((entry) => entry.usageKey === `${STACK_RUN}/${TASK_ID}/1`).length,
+      1,
+      "the retry never reuses the pending key",
+    );
+  });
+
+  void it("keeps cancelled status while completing an in-flight session", async () => {
+    const dir = project();
+    init(dir);
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "discover") {
+        const current = readCard(dir, STACK_RUN, TASK_ID);
+        assert.ok(current);
+        writeCard(dir, { ...current.card, status: "cancelled" }, {
+          expectFileHash: current.fileHash,
+        });
+      }
+      return ok(input, defaultText(input));
+    });
+
+    await runCardStack(options(dir, executor));
+    const card = readSnapshot(dir);
+
+    assert.strictEqual(card.status, "cancelled");
+    assert.strictEqual(card.usage[0]?.state, "complete");
+    assert.strictEqual(card.usage[0]?.sessionId, "ses-discover");
+  });
+
+  void it("covers all eight stack session call-sites", async () => {
+    const dir = project();
+    init(dir);
+    let verifications = 0;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "card-plan-card-1") return ok(input, revisedPlanText());
+      if (input.step.id === "card-plan-review-card-1") return ok(input, verdictText("pass"));
+      if (input.step.id === "verify-card-1") {
+        verifications += 1;
+        return ok(
+          input,
+          verifications === 1 ? verdictText("changes_requested") : verdictText("pass"),
+        );
+      }
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(options(dir, executor));
+
+    assert.strictEqual(result.status, "succeeded");
+    for (const stepId of [
+      "discover",
+      "plan",
+      "plan-review",
+      "implement-card-1",
+      "verify-card-1",
+      "card-plan-card-1",
+      "card-plan-review-card-1",
+      "close",
+    ]) {
+      assert.ok(executor.calls.includes(stepId), `missing session ${stepId}`);
+    }
+    const source = fs.readFileSync(
+      path.join(process.cwd(), "src/v2/card-stack.ts"),
+      "utf-8",
+    );
+    assert.strictEqual(
+      source.match(/await sessionWithUsage\(/g)?.length,
+      8,
+      "every stack session goes through sessionWithUsage",
+    );
+  });
+
+  void it("calls the pre-session gate before reserve and executor.run", async () => {
+    const dir = project();
+    init(dir);
+    const events: string[] = [];
+    let pendingAtGate: number | undefined;
+    let pendingAtSession: number | undefined;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "discover") {
+        events.push("executor");
+        pendingAtSession = readSnapshot(dir).usage.length;
+      }
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(
+      options(dir, executor, {
+        beforeSession: () => {
+          if (events.length === 0) {
+            events.push("gate");
+            pendingAtGate = readSnapshot(dir).usage.length;
+          }
+          return { ok: true };
+        },
+      }),
+    );
+
+    assert.strictEqual(result.status, "succeeded");
+    assert.deepStrictEqual(events.slice(0, 2), ["gate", "executor"]);
+    assert.strictEqual(pendingAtGate, 0);
+    assert.strictEqual(pendingAtSession, 1);
+  });
+
+  void it("leaves no pending when the gate denies a session", async () => {
+    const dir = project();
+    init(dir);
+    const executor = new FakeExecutor();
+    const result = await runCardStack(
+      options(dir, executor, {
+        beforeSession: () => ({ ok: false, reason: "budget exhausted" }),
+      }),
+    );
+    const card = readSnapshot(dir);
+
+    assert.strictEqual(result.status, "failed");
+    assert.match(result.error ?? "", /budget exhausted/);
+    assert.strictEqual(card.usage.length, 0);
+    assert.strictEqual(executor.calls.length, 0);
+  });
+
+  void it("fails before the first executor.run when --max-cost has no beforeSession hook", async () => {
+    const dir = project();
+    init(dir);
+    const executor = new FakeExecutor();
+    const result = await runCardStack(options(dir, executor, { maxCost: 0.5 }));
+
+    assert.strictEqual(result.status, "blocked");
+    assert.match(result.error ?? "", /invalid_input/);
+    assert.strictEqual(readSnapshot(dir).usage.length, 0);
+    assert.strictEqual(executor.calls.length, 0);
+  });
+
+  void it("does not append usage without a reservation", async () => {
+    const dir = project();
+    init(dir);
+    const executor = new FakeExecutor((input) => ok(input, defaultText(input)));
+
+    await runCardStack(options(dir, executor));
+    const card = readSnapshot(dir);
+
+    // Each complete entry keeps the key reserved before its session.
+    for (const [index, entry] of card.usage.entries()) {
+      assert.strictEqual(entry.usageKey, `${STACK_RUN}/${TASK_ID}/${index + 1}`);
+      assert.strictEqual(entry.state, "complete");
+    }
+    const source = fs.readFileSync(
+      path.join(process.cwd(), "src/v2/card-checkpoint.ts"),
+      "utf-8",
+    );
+    assert.ok(!source.includes("appendUsage("), "the append-only ledger API is gone");
   });
 });

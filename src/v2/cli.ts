@@ -65,7 +65,14 @@ import {
 import { resolveStackAgents, STACK_ROLES } from "./roles.ts";
 import { assertStackDocumentsUnchanged, runStack, type StackProgress } from "./stack.ts";
 import { runSwarm, swarmExitCode, SwarmError, type SwarmLimits } from "./swarm.ts";
-import { runCodingTeam, teamExitCode, TeamError, type TeamRunResult } from "./team.ts";
+import {
+  runCodingTeam,
+  selectedStackTasks,
+  stackModelFor,
+  teamExitCode,
+  TeamError,
+  type TeamRunResult,
+} from "./team.ts";
 import { loadTeamRun, TeamRecordError, type TeamRunRecord } from "./team-state.ts";
 import {
   isWakeDisabled,
@@ -208,7 +215,8 @@ Options:
   --swarm-node-timeout <s> Per-agent deadline (default: 120)
   --board-task <act>   Board mutation: add|set-flow|claim|start|submit|accept|rework|retry|block|cancel|await-spec|spec-ready|reset-stack
   --board-task cancel  Stack card in claimed/running/review; running needs owner claim or lead and stops at the next safe boundary
-  --board-flow <flow>  Task flow for add|set-flow: session (stack/stack_strict: phase 2c)
+  --board-flow <flow>  Task flow for add|set-flow: session|stack|stack_strict
+                       Stack flow reconciles card cost; maxCost is a stop threshold, not a hard cap
   --board-id <id>      Task id for --board-task
   --board-actor <name> Who performs the mutation (default: main)
   --board-assignee <name> Optional assignee for "add" (default: unassigned)
@@ -652,11 +660,6 @@ function parseArgs(argv: string[]): CliOptions {
     }
     if (!["session", "stack", "stack_strict"].includes(options.boardFlow)) {
       throw new CliInputError("--board-flow must be session, stack or stack_strict");
-    }
-    // Live stack runs stay off until the phase 2c cost gate; internal callers
-    // can still create stack tasks through the Board API.
-    if (options.boardFlow !== "session") {
-      throw new CliInputError(`--board-flow ${options.boardFlow} is not enabled until phase 2c`);
     }
   }
   if (options.teamRun) {
@@ -2252,11 +2255,40 @@ async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number
     const policy = loadPolicy(resolvePolicyPath(options, config, projectDir));
     // Team sessions run in per-task worktrees, but the agent header lives in
     // the project: that is where workspace and budget are declared.
-    const policies = agentPolicies(loadRegistry(projectDir));
+    const registry = loadRegistry(projectDir);
+    const policies = agentPolicies(registry);
+    // The stack runtime decision is board-only and validated before the live
+    // client: a bad selection must cost nothing and never reach a session.
+    const stackTasks = selectedStackTasks(board, team.teamId, flags.taskIds);
     const client = await createOpenCodeClient(signal);
     // Assignees are agent ids: the live list validates them and supplies the
     // agent's own model before any task session is opened.
     const agents = await listAgentRefs(client, projectDir, { signal });
+    // The stack runtime exists only when a selected card actually uses a stack
+    // flow: an unselected stack card in the team never demands roles/models.
+    let cardStack: Parameters<typeof runCodingTeam>[2]["cardStack"];
+    if (stackTasks.length > 0) {
+      const stackAgents = resolveStackAgents(
+        await loadAgents(client, projectDir, { signal }),
+        registry,
+      );
+      const modelFor = stackModelFor({
+        projectDir,
+        model: options.model,
+        modelExplicit: options.modelExplicit,
+        stepModels: config.stepModels,
+        profile: config.modelProfile ?? DEFAULT_MODEL_PROFILE,
+      });
+      const stackExecutor = new SessionExecutor(client, {
+        model: options.model,
+        modelFor,
+        policy,
+        keepSessions: true,
+        onLog: (line) => log(`team: ${line}`),
+        workspaceFor: policies.workspaceFor,
+      });
+      cardStack = { agents: stackAgents, executor: stackExecutor, modelFor };
+    }
     const runId = teamRunIdFor(projectDir, options.resume);
     if (options.resume !== undefined && resumeRecord === undefined) {
       log(`team: resume ${runId} has no team checkpoint; continuing from the board`);
@@ -2271,6 +2303,7 @@ async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number
       agents,
       policy,
       policies,
+      ...(cardStack !== undefined ? { cardStack } : {}),
       timeoutMs: options.timeoutSeconds * 1_000,
       signal,
       onProgress: (line) => log(`team: ${line}`),

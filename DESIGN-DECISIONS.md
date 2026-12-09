@@ -644,3 +644,15 @@ find (только workspace; без -exec/-delete/-ok/-fprintf/-fls)
 | E7 addendum integration | баннер в `DESIGN-LONG-HORIZON.md` |
 | E8 pilot team/contract | `PILOT-LONG-HORIZON.md`: `--team-add`, contract injection |
 | E9 recon baseline | `PILOT-LONG-HORIZON.md`: H2 переформулирован, без ложного A/B |
+
+---
+
+## Board phase 2c — follow-ups (2026-12-09)
+
+Не блокируют закрытие 2c, вынесены отдельными кандидатами:
+
+1. **[fix] Preflight ↔ `stepModels`.** `assertStackAvailability` резолвит роль синтетическим `step.id`, поэтому `stepModels` по реальному id шага не виден cap-preflight; на team-stack пути `stepModels` не проходит `validateStepModels`. Кандидат: отдельная карточка, попутно закрыть mid-run fail-closed e2e-тест C4.
+2. **[fix/tidy] `CardStackOptions.modelFor` optional с fallback.** Оставить `?? stackModelFor(options)` как fallback неявно — источник расхождения с team-stack. Сделать обязательным на team-stack пути или убрать fallback.
+3. **[fix/docs] Холодный старт `--team-run`.** Первый запуск на новом каталоге может упасть `agent is not available` (неполный scoped `agent.list`); повтор помогает. Кандидат: один ретрай/прогрев или документирование.
+4. **[fix/docs] README (2 minor).** Формулировка «hard cap» и двусмысленность «отсутствие/дубликат ключей».
+5. **[won't-fix] Cross-actor resume.** Escape §8.3 п.8 покрывает только `assignee === actor` текущего прогона; claim чужим actor → `invalid_input`. Известное ограничение, не чиним.

@@ -16,21 +16,42 @@ import {
   initCard,
   readCard,
   writeCard,
+  type CardUsage,
 } from "../../v2/card-checkpoint.ts";
 import type { StackAgents } from "../../v2/roles.ts";
 import type { OpenCodeClient } from "../../v2/client.ts";
 import { RunBusyError } from "../../v2/lock.ts";
+import { resolveStepModel, PROFILE_MODELS } from "../../v2/model.ts";
+import { preflightCostCap } from "../../v2/pricing.ts";
 import {
+  applyPriorLedgers,
+  assertStackAvailability,
+  capDecision,
   humanNotes,
+  parseAppliedUsageKey,
+  persistedAgentUsageKnown,
+  reconcileLedger,
+  recomputeCardKnown,
   runCodingTeam,
   resolveTaskAgent,
   resolveTaskModel,
   selectReadyTasks,
+  stackModelFor,
   teamExitCode,
   teamSessionOptions,
   TeamError,
+  usageForAgent,
+  workerAssignee,
+  type LedgerReconcileState,
 } from "../../v2/team.ts";
-import type { AgentPolicies } from "../../v2/registry.ts";
+import {
+  agentBudgetError,
+  clampBudget,
+  emptyAgentUsage,
+  loadRegistry,
+  type AgentPolicies,
+  type AgentUsage,
+} from "../../v2/registry.ts";
 import {
   loadTeamRun,
   writeTeamRecord,
@@ -38,7 +59,7 @@ import {
   type TeamRunSummary,
 } from "../../v2/team-state.ts";
 import type { LeadAdvisor, LeadDecision, LeadEvidence } from "../../v2/lead.ts";
-import type { Executor, ExecutorInput, StepExecution } from "../../v2/types.ts";
+import type { Executor, ExecutorInput, PipelineStepDef, StepExecution } from "../../v2/types.ts";
 
 const tempDirs: string[] = [];
 
@@ -184,6 +205,7 @@ function seedTeamRun(
   teamId: string,
   runId: string,
   summary: Partial<TeamRunSummary> = {},
+  agentUsage?: Record<string, AgentUsage>,
 ): void {
   const now = new Date().toISOString();
   writeTeamRecord(repo, {
@@ -198,8 +220,718 @@ function seedTeamRun(
     status: "waiting",
     tasks: [],
     summary: { ...EMPTY_SUMMARY, ...summary },
+    ...(agentUsage !== undefined ? { agentUsage } : {}),
   });
 }
+
+function cardUsage(
+  key: string,
+  overrides: Partial<CardUsage> & { state: "pending" | "complete"; costKnown: boolean },
+): CardUsage {
+  const base: CardUsage = {
+    usageKey: key,
+    role: "implementer",
+    agent: "build",
+    model: "m",
+    attempt: 1,
+    phase: "implementing",
+    costKnown: overrides.costKnown,
+    state: overrides.state,
+    recordedAt: new Date(0).toISOString(),
+  };
+  if (overrides.state === "complete") base.sessionId = `ses-${key}`;
+  if (overrides.costKnown) base.cost = 0;
+  return { ...base, ...overrides };
+}
+
+function emptyReconcileState(
+  overrides: Partial<LedgerReconcileState> = {},
+): LedgerReconcileState {
+  return {
+    appliedKeys: new Set(),
+    workCost: 0,
+    workCostKnown: true,
+    agentUsage: emptyAgentUsage(),
+    pendingByAgent: new Map(),
+    ...overrides,
+  };
+}
+
+void describe("card ledger reconciliation helpers", () => {
+  void it("applies a completed known entry exactly once", () => {
+    const entry = cardUsage("run-r/bt-1/1", { state: "complete", costKnown: true, cost: 0.25 });
+    const first = reconcileLedger(emptyReconcileState(), [entry]);
+
+    assert.equal(first.workCost, 0.25);
+    assert.equal(first.workCostKnown, true);
+    assert.deepEqual([...first.appliedKeys], ["run-r/bt-1/1"]);
+    assert.equal(first.agentUsage.build.cost, 0.25);
+    assert.equal(first.agentUsage.build.sessions, 1);
+
+    // The second pass sees the key already applied and must not add it again.
+    const second = reconcileLedger({ ...first }, [entry]);
+    assert.equal(second.workCost, 0.25);
+    assert.equal(second.agentUsage.build.cost, 0.25);
+    assert.equal(second.agentUsage.build.sessions, 1);
+  });
+
+  void it("does not apply or count a pending key", () => {
+    const entry = cardUsage("run-r/bt-1/1", { state: "pending", costKnown: false });
+    const next = reconcileLedger(emptyReconcileState(), [entry]);
+
+    assert.equal(next.appliedKeys.size, 0);
+    assert.equal(next.workCost, 0);
+    assert.equal(next.agentUsage.build?.sessions ?? 0, 0, "pending is not a session");
+    assert.equal(next.unresolvedPending, 1);
+    assert.equal(usageForAgent(next.agentUsage, next.pendingByAgent, "build")?.costKnown, false);
+  });
+
+  void it("clears the pending marker when the same key completes known", () => {
+    const pending = cardUsage("run-r/bt-1/1", { state: "pending", costKnown: false });
+    const afterPending = reconcileLedger(emptyReconcileState(), [pending]);
+    assert.equal(afterPending.unresolvedPending, 1);
+
+    const complete = cardUsage("run-r/bt-1/1", { state: "complete", costKnown: true, cost: 0.1 });
+    const afterComplete = reconcileLedger(afterPending, [complete]);
+    assert.equal(afterComplete.appliedKeys.size, 1);
+    assert.equal(afterComplete.unresolvedPending, 0);
+    assert.equal(afterComplete.workCost, 0.1);
+    assert.equal(usageForAgent(afterComplete.agentUsage, afterComplete.pendingByAgent, "build")?.costKnown, true);
+  });
+
+  void it("keeps a genuine unknown unknown after later known sessions", () => {
+    const unknown = cardUsage("run-r/bt-1/1", { state: "complete", costKnown: false });
+    const afterUnknown = reconcileLedger(emptyReconcileState(), [unknown]);
+    assert.equal(afterUnknown.workCostKnown, false);
+    assert.equal(afterUnknown.agentUsage.build.costKnown, false);
+
+    const known = cardUsage("run-r/bt-1/2", { state: "complete", costKnown: true, cost: 0.2 });
+    const afterKnown = reconcileLedger(afterUnknown, [known]);
+    assert.equal(afterKnown.workCostKnown, false, "unknown is not healed by a later session");
+    assert.equal(afterKnown.agentUsage.build.costKnown, false);
+  });
+
+  void it("rejects a pending entry that is already applied", () => {
+    assert.throws(
+      () =>
+        reconcileLedger(
+          emptyReconcileState({ appliedKeys: new Set(["run-r/bt-1/1"]) }),
+          [cardUsage("run-r/bt-1/1", { state: "pending", costKnown: false })],
+        ),
+      (error: unknown) =>
+        error instanceof TeamError ||
+        (error instanceof Error && /already applied/.test(error.message)),
+    );
+  });
+
+  void it("validates applied keys against the card entries", () => {
+    assert.equal(
+      recomputeCardKnown(
+        ["run-r/bt-1/1"],
+        [[cardUsage("run-r/bt-1/1", { state: "complete", costKnown: true })]],
+      ),
+      true,
+    );
+    assert.equal(
+      recomputeCardKnown(
+        ["run-r/bt-1/1"],
+        [[cardUsage("run-r/bt-1/1", { state: "complete", costKnown: false })]],
+      ),
+      false,
+    );
+    assert.throws(
+      () =>
+        recomputeCardKnown(
+          ["run-r/bt-1/1"],
+          [[cardUsage("run-r/bt-1/2", { state: "complete", costKnown: true })]],
+        ),
+      /no matching complete card entry/,
+    );
+    assert.throws(
+      () =>
+        recomputeCardKnown(
+          ["run-r/bt-1/1"],
+          [[cardUsage("run-r/bt-1/1", { state: "pending", costKnown: false })]],
+        ),
+      /no matching complete card entry/,
+    );
+  });
+
+  void it("treats a pending entry as unknown card knownness", () => {
+    assert.equal(
+      recomputeCardKnown(
+        [],
+        [[cardUsage("run-r/bt-1/1", { state: "pending", costKnown: false })]],
+      ),
+      false,
+    );
+  });
+
+  void it("reads persisted agent knownness only from agentUsage", () => {
+    const usage: Record<string, AgentUsage> = {
+      build: { cost: 0.1, costKnown: true, sessions: 1 },
+      reviewer: { cost: 0, costKnown: false, sessions: 1 },
+    };
+    assert.equal(persistedAgentUsageKnown({}), true);
+    assert.equal(persistedAgentUsageKnown({ build: usage.build }), true);
+    assert.equal(persistedAgentUsageKnown(usage), false);
+  });
+
+  void it("parses a card usage key or rejects it", () => {
+    assert.deepEqual(parseAppliedUsageKey("run-abc/bt-123/4"), {
+      stackRun: "run-abc",
+      taskId: "bt-123",
+    });
+    assert.throws(() => parseAppliedUsageKey("bt-123/4"), /not a valid card usage key/);
+  });
+
+  void it("decides a cost cap from aggregate spend and knownness", () => {
+    assert.deepEqual(capDecision({ spent: 0.3, costKnown: true, cap: 0.5 }), {
+      allowed: true,
+    });
+    assert.equal(capDecision({ spent: 0.5, costKnown: true, cap: 0.5 }).allowed, false);
+    assert.equal(capDecision({ spent: 0.6, costKnown: true, cap: 0.5 }).allowed, false);
+    assert.match(
+      capDecision({ spent: 0.6, costKnown: true, cap: 0.5 }).stopReason ?? "",
+      /cost cap reached/,
+    );
+    const unknown = capDecision({ spent: 0.1, costKnown: false, cap: 0.5 });
+    assert.equal(unknown.allowed, false);
+    assert.match(unknown.stopReason ?? "", /cost is unknown/);
+    assert.deepEqual(capDecision({ spent: 9, costKnown: false, cap: undefined }), {
+      allowed: true,
+    });
+  });
+
+  void it("imports a prior ledger once and skips an applied key", () => {
+    const card = {
+      taskId: "bt-1",
+      stackRun: "run-prior",
+      usage: [cardUsage("run-prior/bt-1/1", { state: "complete", costKnown: true, cost: 0.3 })],
+    };
+    const tasks = [{ taskId: "bt-1", stackRun: "run-prior" }];
+
+    const first = applyPriorLedgers(tasks, [card], emptyReconcileState());
+    assert.equal(first.workCost, 0.3);
+    assert.deepEqual([...first.appliedKeys], ["run-prior/bt-1/1"]);
+    assert.equal(first.agentUsage.build.cost, 0.3);
+
+    // A resume/new pass sees the key applied and must not add it again.
+    const second = applyPriorLedgers(tasks, [card], first);
+    assert.equal(second.workCost, 0.3);
+    assert.equal(second.agentUsage.build.cost, 0.3);
+  });
+
+  void it("sums the ledgers of two selected tasks", () => {
+    const cards = [
+      {
+        taskId: "bt-1",
+        stackRun: "run-prior",
+        usage: [cardUsage("run-prior/bt-1/1", { state: "complete", costKnown: true, cost: 0.2 })],
+      },
+      {
+        taskId: "bt-2",
+        stackRun: "run-prior",
+        usage: [cardUsage("run-prior/bt-2/1", { state: "complete", costKnown: true, cost: 0.4 })],
+      },
+    ];
+    const tasks = [
+      { taskId: "bt-1", stackRun: "run-prior" },
+      { taskId: "bt-2", stackRun: "run-prior" },
+    ];
+    const next = applyPriorLedgers(tasks, cards, emptyReconcileState());
+    assert.ok(Math.abs(next.workCost - 0.6) < 1e-9);
+    assert.equal(next.appliedKeys.size, 2);
+    assert.equal(next.agentUsage.build.sessions, 2);
+  });
+
+  void it("rejects a prior card of another task or a duplicate", () => {
+    const tasks = [{ taskId: "bt-1", stackRun: "run-prior" }];
+    const foreign = [
+      {
+        taskId: "bt-9",
+        stackRun: "run-prior",
+        usage: [cardUsage("run-prior/bt-9/1", { state: "complete", costKnown: true, cost: 0.1 })],
+      },
+    ];
+    assert.throws(
+      () => applyPriorLedgers(tasks, foreign, emptyReconcileState()),
+      /does not belong to a selected stack task/,
+    );
+
+    const card = {
+      taskId: "bt-1",
+      stackRun: "run-prior",
+      usage: [cardUsage("run-prior/bt-1/1", { state: "complete", costKnown: true, cost: 0.1 })],
+    };
+    assert.throws(
+      () => applyPriorLedgers(tasks, [card, { ...card }], emptyReconcileState()),
+      /listed more than once/,
+    );
+  });
+});
+
+void describe("C4 reconciliation", () => {
+  void it("does not apply a pending key", () => {
+    const entry = cardUsage("run-c4/bt-1/1", { state: "pending", costKnown: false });
+    const next = reconcileLedger(emptyReconcileState(), [entry]);
+
+    assert.equal(next.appliedKeys.size, 0, "a pending key is never applied");
+    assert.equal(next.workCost, 0, "no money for a pending session");
+    assert.equal(next.agentUsage.build?.sessions ?? 0, 0, "pending is not a session");
+    assert.equal(next.unresolvedPending, 1);
+    assert.equal(next.workCostKnown, true, "the delta is known; unresolved pending is separate");
+  });
+
+  void it("clears a per-agent pending marker when the same key completes", () => {
+    const key = "run-c4/bt-1/1";
+    const pending = cardUsage(key, { state: "pending", costKnown: false });
+    const afterPending = reconcileLedger(emptyReconcileState(), [pending]);
+    assert.equal(afterPending.pendingByAgent.get("build")?.has(key), true);
+    assert.equal(afterPending.unresolvedPending, 1);
+
+    const complete = cardUsage(key, { state: "complete", costKnown: true, cost: 0.2 });
+    const afterComplete = reconcileLedger(afterPending, [complete]);
+    assert.equal(afterComplete.pendingByAgent.has("build"), false, "marker is cleared");
+    assert.equal(afterComplete.unresolvedPending, 0);
+    assert.equal(afterComplete.appliedKeys.has(key), true);
+    assert.equal(afterComplete.workCost, 0.2);
+    assert.equal(usageForAgent(afterComplete.agentUsage, afterComplete.pendingByAgent, "build")?.costKnown, true);
+  });
+
+  void it("keeps a genuine unknown after later known sessions", () => {
+    const unknown = cardUsage("run-c4/bt-1/1", { state: "complete", costKnown: false });
+    const known = cardUsage("run-c4/bt-1/2", { state: "complete", costKnown: true, cost: 0.5 });
+    const afterUnknown = reconcileLedger(emptyReconcileState(), [unknown]);
+    const afterLater = reconcileLedger(afterUnknown, [known]);
+
+    assert.equal(afterLater.workCostKnown, false, "unknown is not healed by later known sessions");
+    assert.equal(afterLater.agentUsage.build.costKnown, false);
+    assert.equal(afterLater.appliedKeys.size, 2, "both keys are applied exactly once");
+  });
+
+  void it("writes the delta, agentUsage and key in one atomic record", () => {
+    const repo = makeRepo();
+    const { teamId } = makeBoard(repo);
+    const entry = cardUsage("run-c4/bt-1/1", { state: "complete", costKnown: true, cost: 0.3 });
+    const next = reconcileLedger(emptyReconcileState(), [entry]);
+    const now = new Date().toISOString();
+    writeTeamRecord(repo, {
+      version: 1,
+      kind: "team",
+      runId: "run-atomic",
+      teamId,
+      model: "m",
+      checks: ALWAYS_OK,
+      createdAt: now,
+      updatedAt: now,
+      status: "running",
+      tasks: [],
+      summary: {
+        ...EMPTY_SUMMARY,
+        cost: next.workCost,
+        costKnown: next.workCostKnown,
+        appliedUsageKeys: [...next.appliedKeys],
+      },
+      agentUsage: next.agentUsage,
+    });
+
+    const record = loadTeamRun(repo, "run-atomic");
+    assert.equal(record?.summary.cost, 0.3);
+    assert.deepEqual(record?.summary.appliedUsageKeys, ["run-c4/bt-1/1"]);
+    assert.equal(record?.agentUsage?.build?.cost, 0.3);
+    assert.equal(record?.agentUsage?.build?.sessions, 1);
+  });
+
+  void it("recomputes summary.costKnown from the card ledger on resume", () => {
+    const known = cardUsage("run-c4/bt-1/1", { state: "complete", costKnown: true });
+    const unknown = cardUsage("run-c4/bt-1/2", { state: "complete", costKnown: false });
+
+    assert.equal(recomputeCardKnown([known.usageKey], [[known]]), true);
+    assert.equal(recomputeCardKnown([unknown.usageKey], [[unknown]]), false);
+    assert.equal(recomputeCardKnown([], [[unknown]]), true, "an unapplied unknown is not run cost");
+  });
+
+  void it("keeps a session-task unknown separate from card knownness", () => {
+    const cardEntry = cardUsage("run-c4/bt-1/1", { state: "complete", costKnown: true });
+    const cardKnown = recomputeCardKnown([cardEntry.usageKey], [[cardEntry]]);
+    const sessionUnknown: Record<string, AgentUsage> = {
+      build: { cost: 1, costKnown: false, sessions: 1 },
+    };
+
+    assert.equal(cardKnown, true);
+    assert.equal(persistedAgentUsageKnown(sessionUnknown), false);
+    assert.equal(cardKnown && persistedAgentUsageKnown(sessionUnknown), false);
+  });
+
+  void it("validates applied keys of unselected tasks", () => {
+    const selected = cardUsage("run-c4/bt-1/1", { state: "complete", costKnown: true });
+    const unselected = cardUsage("run-c4/bt-2/1", { state: "complete", costKnown: true });
+
+    // The applied key of an unselected task is still read and validated.
+    assert.equal(
+      recomputeCardKnown([unselected.usageKey], [[selected], [unselected]]),
+      true,
+    );
+    assert.throws(
+      () => recomputeCardKnown([unselected.usageKey], [[selected]]),
+      /no matching complete card entry/,
+    );
+  });
+
+  void it("rejects a missing complete for an applied key", () => {
+    const unknown = cardUsage("run-c4/bt-1/1", { state: "complete", costKnown: false });
+    assert.equal(recomputeCardKnown([unknown.usageKey], [[unknown]]), false, "unknown is not missing");
+
+    assert.throws(
+      () => recomputeCardKnown(["run-c4/bt-1/9"], [[unknown]]),
+      /no matching complete card entry/,
+    );
+    assert.throws(
+      () =>
+        recomputeCardKnown(
+          ["run-c4/bt-1/9"],
+          [[cardUsage("run-c4/bt-1/9", { state: "pending", costKnown: false })]],
+        ),
+      /no matching complete card entry/,
+    );
+  });
+});
+
+void describe("C4 card→team runs", () => {
+  void it("applies a completed card entry exactly once after a crash before team.json", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "crash before team");
+    const runId = "run-c4crash";
+
+    // The card ran all six sessions, but the run died before its team record
+    // was written. Fail-closed means this state now comes from a durable card,
+    // not from a session opening on top of an unwritable checkpoint.
+    const usage = [1, 2, 3, 4, 5, 6].map((index) =>
+      completeUsageEntry(runId, taskId, index, 0.001),
+    );
+    writeCardUsage(repo, taskId, runId, usage);
+    attachBacklogStackTask(board, taskId, runId);
+    board.block(taskId, "main", "simulated crash before team.json");
+
+    const calls: string[] = [];
+    const first = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+    });
+    assert.equal(calls.length, 0, "the prior ledger raises without a new session");
+    assert.equal(readCard(repo, runId, taskId)?.card.usage.length, 6);
+
+    const record = loadTeamRun(repo, runId);
+    assert.ok(Math.abs((record?.summary.cost ?? 0) - 0.006) < 1e-9);
+    assert.equal(record?.summary.appliedUsageKeys?.length, 6);
+    assert.equal(first.costKnown, true);
+
+    // A second invocation of the same run must not add the same six keys or
+    // the same delta again.
+    const before = record?.summary.cost;
+    await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => { throw new Error("no session"); } }).executor),
+      resume: true,
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor([]) },
+    });
+    const after = loadTeamRun(repo, runId);
+    assert.equal(after?.summary.cost, before);
+    assert.equal(after?.summary.appliedUsageKeys?.length, 6);
+  });
+
+  void it("does not re-apply a key already present in team.json", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "already applied");
+    const runId = "run-c4applied";
+    const key = `${runId}/${taskId}/1`;
+    writeCardUsage(repo, taskId, runId, [completeUsageEntry(runId, taskId, 1, 0.25)]);
+    attachBacklogStackTask(board, taskId, runId);
+    seedTeamRun(
+      repo,
+      teamId,
+      runId,
+      { cost: 0.25, costKnown: true, appliedUsageKeys: [key] },
+      { build: { cost: 0.25, costKnown: true, sessions: 1 } },
+    );
+
+    const { executor, calls } = fakeExecutor({ run: () => { throw new Error("no session"); } });
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, executor),
+      resume: true,
+      cardStack: { agents: STACK_AGENTS, executor },
+    });
+
+    assert.equal(calls.length, 0);
+    const record = loadTeamRun(repo, runId);
+    assert.equal(record?.summary.cost, 0.25, "the applied delta is not counted twice");
+    assert.deepEqual(record?.summary.appliedUsageKeys, [key]);
+    assert.equal(record?.agentUsage?.build?.sessions, 1);
+    assert.equal(result.costKnown, true);
+  });
+
+  void it("rejects appliedUsageKeys that have no matching complete card entry", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const runId = "run-c4missing";
+    seedTeamRun(repo, teamId, runId, { appliedUsageKeys: [`${runId}/bt-missing/1`] });
+    const { executor, calls } = fakeExecutor({ run: () => undefined });
+
+    await assert.rejects(
+      () =>
+        runCodingTeam({} as OpenCodeClient, board, {
+          ...teamOptions(repo, teamId, runId, executor),
+          resume: true,
+        }),
+      (error: unknown) =>
+        error instanceof TeamError &&
+        error.code === "invalid_checkpoint" &&
+        /no matching complete card entry/.test(error.message),
+    );
+    assert.equal(calls.length, 0);
+  });
+
+  void it("reads a legacy team.json without appliedUsageKeys", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "legacy applied");
+    seedTeamRun(repo, teamId, "run-c4legacy", { cost: 0, costKnown: true });
+    const { executor, calls } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-c4legacy", executor),
+      resume: true,
+    });
+
+    assert.equal(result.merged, 1);
+    assert.equal(calls.length, 1);
+    const record = loadTeamRun(repo, "run-c4legacy");
+    assert.deepEqual(record?.summary.appliedUsageKeys, []);
+    assert.equal(board.getTask(taskId)?.status, "done");
+  });
+
+  void it("refuses a malformed appliedUsageKeys", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const runId = "run-c4malformed";
+    seedTeamRun(repo, teamId, runId, {
+      appliedUsageKeys: 5 as unknown as string[],
+    });
+    const { executor, calls } = fakeExecutor({ run: () => undefined });
+
+    await assert.rejects(
+      () =>
+        runCodingTeam({} as OpenCodeClient, board, {
+          ...teamOptions(repo, teamId, runId, executor),
+          resume: true,
+        }),
+      (error: unknown) =>
+        error instanceof TeamError &&
+        error.code === "invalid_checkpoint" &&
+        /appliedUsageKeys/.test(error.message),
+    );
+    assert.equal(calls.length, 0);
+  });
+
+  void it("does not double-count a stack result already reconciled", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const runId = "run-c4nodouble";
+    createStackTask(board, teamId, "no double");
+    const calls: string[] = [];
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+    });
+
+    const record = loadTeamRun(repo, runId);
+    assert.equal(record?.summary.appliedUsageKeys?.length, 6);
+    assert.ok(Math.abs((record?.summary.cost ?? 0) - 0.006) < 1e-9, "delta applied once");
+    assert.ok(Math.abs(result.cost - 0.006) < 1e-9, "result.cost is not added to workCost again");
+  });
+
+  void it("does not open the next session when team.json cannot be written", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const first = createStackTask(board, teamId, "first card");
+    const second = createStackTask(board, teamId, "second card");
+    const runId = "run-c4failclosed";
+    const teamFile = path.join(repo, ".deus", "runs", runId, "team.json");
+    fs.mkdirSync(teamFile, { recursive: true });
+    const calls: string[] = [];
+
+    // Fail-closed: no claim and no session may start when the checkpoint that
+    // carries the prior ledger cannot be written.
+    await assert.rejects(
+      () =>
+        runCodingTeam({} as OpenCodeClient, board, {
+          ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+          maxParallel: 1,
+          cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+        }),
+      (error: unknown) =>
+        error instanceof TeamError &&
+        error.code === "invalid_checkpoint" &&
+        /before the first session/.test(error.message),
+    );
+
+    assert.equal(calls.length, 0, "no session opened on top of an unwritable checkpoint");
+    assert.equal(board.getTask(first)?.status, "backlog", "the first card never started");
+    assert.equal(board.getTask(second)?.status, "backlog", "the second task never started");
+  });
+});
+
+void describe("C5 prior ledger and cap", () => {
+  void it("raises the prior card ledger before a session and enforces --max-cost", () => {
+    const tasks = [{ taskId: "bt-1", stackRun: "run-c5prior" }];
+    const entry = (cost: number) => ({
+      taskId: "bt-1",
+      stackRun: "run-c5prior",
+      usage: [cardUsage("run-c5prior/bt-1/1", { state: "complete", costKnown: true, cost })],
+    });
+
+    const under = applyPriorLedgers(tasks, [entry(0.3)], emptyReconcileState());
+    assert.equal(
+      capDecision({ spent: under.workCost, costKnown: under.workCostKnown, cap: 0.5 }).allowed,
+      true,
+      "prior $0.3 under a $0.5 cap still allows a session",
+    );
+
+    const over = applyPriorLedgers(tasks, [entry(0.6)], emptyReconcileState());
+    assert.equal(
+      capDecision({ spent: over.workCost, costKnown: over.workCostKnown, cap: 0.5 }).allowed,
+      false,
+      "prior $0.6 over a $0.5 cap stops before a session",
+    );
+  });
+
+  void it("does not let a session task spend before a stack prior is imported (M5)", () => {
+    // Zero spend would pass the cap; only importing the prior makes it stop.
+    assert.equal(capDecision({ spent: 0, costKnown: true, cap: 0.5 }).allowed, true);
+    const prior = applyPriorLedgers(
+      [{ taskId: "bt-1", stackRun: "run-c5m5" }],
+      [
+        {
+          taskId: "bt-1",
+          stackRun: "run-c5m5",
+          usage: [cardUsage("run-c5m5/bt-1/1", { state: "complete", costKnown: true, cost: 0.6 })],
+        },
+      ],
+      emptyReconcileState(),
+    );
+    assert.equal(
+      capDecision({ spent: prior.workCost, costKnown: prior.workCostKnown, cap: 0.5 }).allowed,
+      false,
+    );
+  });
+
+  void it("rejects a new run whose prior ledger is unknown under --max-cost", () => {
+    const prior = applyPriorLedgers(
+      [{ taskId: "bt-1", stackRun: "run-c5unknown" }],
+      [
+        {
+          taskId: "bt-1",
+          stackRun: "run-c5unknown",
+          usage: [cardUsage("run-c5unknown/bt-1/1", { state: "complete", costKnown: false })],
+        },
+      ],
+      emptyReconcileState(),
+    );
+    assert.equal(prior.workCostKnown, false);
+    const decision = capDecision({ spent: prior.workCost, costKnown: prior.workCostKnown, cap: 0.5 });
+    assert.equal(decision.allowed, false);
+    assert.match(decision.stopReason ?? "", /cost is unknown/);
+  });
+
+  void it("allows unknown without --max-cost but keeps costKnown=false", () => {
+    const prior = applyPriorLedgers(
+      [{ taskId: "bt-1", stackRun: "run-c5unknown2" }],
+      [
+        {
+          taskId: "bt-1",
+          stackRun: "run-c5unknown2",
+          usage: [cardUsage("run-c5unknown2/bt-1/1", { state: "complete", costKnown: false })],
+        },
+      ],
+      emptyReconcileState(),
+    );
+    assert.equal(prior.workCostKnown, false);
+    assert.equal(capDecision({ spent: prior.workCost, costKnown: prior.workCostKnown, cap: undefined }).allowed, true);
+  });
+
+  void it("starts no work at maxCost=0", () => {
+    assert.throws(
+      () => preflightCostCap(0, ["opencode-go/deepseek-v4.1-flash"], "team tasks"),
+      /--max-cost 0 starts no work/,
+    );
+    assert.equal(capDecision({ spent: 0, costKnown: true, cap: 0 }).allowed, false);
+  });
+
+  void it("imports a prior known ledger once into a new run", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "prior ledger");
+    const stackRun = "run-c5import";
+    const usage = [1, 2, 3].map((index) => completeUsageEntry(stackRun, taskId, index, 0.001));
+    writeCardUsage(repo, taskId, stackRun, usage);
+    attachBacklogStackTask(board, taskId, stackRun);
+    board.block(taskId, "main", "seeded prior ledger");
+
+    const calls: string[] = [];
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-c5new", fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+    });
+    assert.equal(calls.length, 0, "the prior ledger raises without a session");
+    const record = loadTeamRun(repo, "run-c5new");
+    assert.ok(Math.abs((record?.summary.cost ?? 0) - 0.003) < 1e-9);
+    assert.equal(record?.summary.appliedUsageKeys?.length, 3);
+    assert.equal(result.costKnown, true);
+
+    // A second new run has its own empty applied-set and imports the same
+    // ledger into its own file, not a doubled total.
+    await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-c5new2", fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor([]) },
+    });
+    const second = loadTeamRun(repo, "run-c5new2");
+    assert.ok(Math.abs((second?.summary.cost ?? 0) - 0.003) < 1e-9);
+    assert.equal(second?.summary.appliedUsageKeys?.length, 3);
+  });
+
+  void it("resume does not double an applied prior", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "resume prior");
+    const stackRun = "run-c5resume";
+    const usage = [1, 2].map((index) => completeUsageEntry(stackRun, taskId, index, 0.002));
+    writeCardUsage(repo, taskId, stackRun, usage);
+    attachBacklogStackTask(board, taskId, stackRun);
+    board.block(taskId, "main", "seeded prior ledger");
+
+    const runId = "run-c5resumenew";
+    await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor([]) },
+    });
+    const before = loadTeamRun(repo, runId)?.summary.cost;
+    assert.ok(Math.abs((before ?? 0) - 0.004) < 1e-9);
+
+    await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      resume: true,
+      cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor([]) },
+    });
+    const after = loadTeamRun(repo, runId);
+    assert.equal(after?.summary.cost, before, "resume reads the persisted summary, not a second import");
+    assert.equal(after?.summary.appliedUsageKeys?.length, 2);
+  });
+});
 
 void describe("selectReadyTasks", () => {
   void it("returns backlog tasks whose dependencies are done", () => {
@@ -2282,10 +3014,15 @@ void describe("team resume", () => {
     const repo = makeRepo();
     const { board, teamId } = makeBoard(repo);
     addTask(board, teamId, "unknown prior");
-    seedTeamRun(repo, teamId, "run-costunknownresume", {
-      cost: 0.1,
-      costKnown: false,
-    });
+    // A session unknown is carried by `agentUsage`, not the legacy summary bit:
+    // C4 recomputes the card part and ANDs non-card knownness separately.
+    seedTeamRun(
+      repo,
+      teamId,
+      "run-costunknownresume",
+      { cost: 0.1, costKnown: false },
+      { build: { cost: 0.1, costKnown: false, sessions: 1 } },
+    );
     const { executor, calls } = fakeExecutor({ run: () => undefined });
 
     const result = await runCodingTeam({} as OpenCodeClient, board, {
@@ -2359,6 +3096,47 @@ void describe("team resume", () => {
     const record = loadTeamRun(repo, "run-oldawait");
     assert.ok(record);
     assert.equal(record?.summary.awaitingSpec ?? 0, 0);
+  });
+
+  void it("reads a legacy checkpoint without appliedUsageKeys as an empty set", () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "legacy applied");
+    seedTeamRun(repo, teamId, "run-legacyapplied");
+
+    const record = loadTeamRun(repo, "run-legacyapplied");
+    assert.ok(record);
+    assert.equal(record?.summary.appliedUsageKeys, undefined);
+  });
+
+  void it("refuses a checkpoint whose appliedUsageKeys is not an array of strings", () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "bad applied type");
+    seedTeamRun(repo, teamId, "run-badappliedtype", {
+      appliedUsageKeys: "run-x/bt-1/1" as unknown as string[],
+    });
+
+    assert.throws(
+      () => loadTeamRun(repo, "run-badappliedtype"),
+      (error: unknown) =>
+        error instanceof Error &&
+        /summary\.appliedUsageKeys must be an array of strings/.test(error.message),
+    );
+  });
+
+  void it("refuses a checkpoint with duplicate appliedUsageKeys", () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "duplicate applied");
+    seedTeamRun(repo, teamId, "run-dupeapplied", {
+      appliedUsageKeys: ["run-x/bt-1/1", "run-x/bt-1/1"],
+    });
+
+    assert.throws(
+      () => loadTeamRun(repo, "run-dupeapplied"),
+      /summary\.appliedUsageKeys must not contain duplicates/,
+    );
   });
 
   void it("refuses a checkpoint with a malformed awaitingSpec count", async () => {
@@ -2652,6 +3430,52 @@ function writeStackCard(
   );
 }
 
+function completeUsageEntry(
+  stackRun: string,
+  taskId: string,
+  index: number,
+  cost: number,
+  costKnown = true,
+): CardUsage {
+  return cardUsage(`${stackRun}/${taskId}/${index}`, {
+    state: "complete",
+    costKnown,
+    ...(costKnown ? { cost } : {}),
+  });
+}
+
+/** Seed a card (default awaiting_spec) with an explicit durable ledger. */
+function writeCardUsage(
+  repo: string,
+  taskId: string,
+  stackRun: string,
+  usage: CardUsage[],
+  overrides: { phase?: string; status?: string; extra?: Record<string, unknown> } = {},
+): void {
+  const snapshot = initCard(repo, { taskId, stackRun, flow: "stack", attempt: 1 });
+  writeCard(
+    repo,
+    {
+      ...snapshot.card,
+      phase: (overrides.phase ?? "awaiting_spec") as never,
+      status: (overrides.status ?? "waiting") as never,
+      usage,
+      ...(overrides.extra ?? {}),
+    },
+    { expectFileHash: snapshot.fileHash },
+  );
+}
+
+/** Put a stack task in backlog while keeping its stack_run and card. */
+function attachBacklogStackTask(board: Board, taskId: string, runId: string): void {
+  const claim = board.claim(taskId, "main");
+  assert.ok(claim);
+  board.start(taskId, claim.claimToken, `${runId}/${taskId}`);
+  board.attachStackRun(taskId, runId, claim.claimToken);
+  board.block(taskId, "main", "seeded for resume");
+  board.retry(taskId, "main");
+}
+
 /** Minimal durable refs the card validator requires for phase=implementing. */
 function implementingCardExtra(): Record<string, unknown> {
   return {
@@ -2825,7 +3649,7 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     assert.equal(fs.existsSync(path.join(repo, ".deus", "runs")), false);
   });
 
-  void it("orders the flow guard before the cost guard (n2)", async () => {
+  void it("keeps the flow guard but does not refuse --max-cost for a stack card", async () => {
     const repo = makeRepo();
     const { board, teamId } = makeBoard(repo);
     const taskId = createStackTask(board, teamId, "guard order");
@@ -2845,20 +3669,17 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     assert.equal(board.getTask(taskId)?.status, "backlog");
     assert.equal(calls.length, 0);
 
-    await assert.rejects(
-      runCodingTeam({} as OpenCodeClient, board, {
-        ...teamOptions(repo, teamId, "run-guardb", executor),
-        maxCost: 0.01,
-        cardStack: {
-          agents: STACK_AGENTS,
-          executor: stackExecutorFor(stackDraft(), stackCalls),
-        },
-      }),
-      (error: unknown) => error instanceof TeamError && error.code === "cost_not_ready",
-    );
-    assert.equal(board.getTask(taskId)?.status, "backlog");
-    assert.equal(stackCalls.length, 0);
-    assert.equal(fs.existsSync(path.join(repo, ".deus", "runs")), false);
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-guardb", executor),
+      maxCost: 0.5,
+      cardStack: {
+        agents: { ...STACK_AGENTS, implementerLocalModel: "opencode-go/hy4-flash" },
+        executor: stackFullExecutor(stackCalls),
+      },
+    });
+    assert.ok(stackCalls.length > 0, "the capped stack run opens sessions");
+    assert.equal(result.errors, 0);
+    assert.equal(board.getTask(taskId)?.status, "done");
   });
 
   void it("runs a session card even when a stack card has an unknown assignee", async () => {
@@ -3311,17 +4132,14 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     assert.equal(result.blocked, 1);
     assert.equal(teamExitCode(result), 2);
     assert.equal(result.cost, 0);
-    assert.equal(result.costKnown, false, "an empty ledger is unknown, not known $0");
+    // The guard opened no session: the ledger is empty, which is known $0 now
+    // that card usage is reconciled (C4). No unknown entry exists to poison it.
+    assert.equal(result.costKnown, true);
 
-    // The guard opened no session, so the card ledger is empty: team.json must
-    // not claim a reconciled card cost or an applied usage key.
     const record = loadTeamRun(repo, "run-specdriftnext");
     assert.equal(record?.summary.cost, 0);
-    assert.equal(record?.summary.costKnown, false);
-    assert.equal(
-      (record?.summary as unknown as Record<string, unknown>).appliedUsageKeys,
-      undefined,
-    );
+    assert.equal(record?.summary.costKnown, true);
+    assert.deepEqual(record?.summary.appliedUsageKeys, []);
   });
 
   void it("retry and cancel keep stack_run; reset-stack clears it", () => {
@@ -3392,19 +4210,16 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     assert.equal(stackBlockEvents(board, taskId), 0, "the external path does not block");
     assert.equal(result.merged, 1);
     assert.equal(result.blocked, 0);
-    assert.equal(result.cost, 0);
-    assert.equal(result.costKnown, false);
+    // Six known sessions at $0.001 each are reconciled from the card ledger.
+    assert.ok(Math.abs((result.cost ?? 0) - 0.006) < 1e-9);
+    assert.equal(result.costKnown, true);
     assert.equal(teamExitCode(result), 0);
     assert.ok(Number(git(repo, "rev-list", "--count", "HEAD")) >= 2, "the merge landed");
 
     const record = loadTeamRun(repo, runId);
-    assert.equal(record?.summary.cost, 0);
-    assert.equal(record?.summary.costKnown, false);
-    assert.equal(
-      (record?.summary as unknown as Record<string, unknown>).appliedUsageKeys,
-      undefined,
-      "2b never applies card usage keys",
-    );
+    assert.ok(Math.abs((record?.summary.cost ?? 0) - 0.006) < 1e-9);
+    assert.equal(record?.summary.costKnown, true);
+    assert.equal(record?.summary.appliedUsageKeys?.length, 6);
     assert.equal(record?.tasks.length, 1);
     assert.equal("cost" in (record?.tasks[0] ?? {}), false, "card cost is not copied to team.json");
 
@@ -4369,5 +5184,811 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const byId = new Map(record?.tasks.map((task) => [task.boardTaskId, task.status]));
     assert.equal(byId.get(firstTask), "merged");
     assert.equal(byId.get(failingTask), "blocked");
+  });
+
+  void it("preflights a role model from the profile or stepModels", () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "role preflight");
+    const task = board.getTask(taskId);
+    assert.ok(task);
+    const runModel = "opencode-go/deepseek-v4.1-flash";
+    const roleModel = "opencode-go/hy4-flash#high";
+    const agents = { ...STACK_AGENTS, implementerLocalModel: "opencode-go/hy4-flash" };
+    const agentRefs = [
+      agents.architect,
+      agents.planner,
+      agents.reviewer,
+      agents.implementer,
+      agents.verifier,
+      agents.implementerLocal as string,
+    ].map((id) => ({ id, model: "opencode-go/hy4-flash" }));
+    const modelFor = (step: PipelineStepDef): string =>
+      step.id === "architect" ? roleModel : (step.model ?? runModel);
+
+    assert.doesNotThrow(() =>
+      assertStackAvailability(
+        task,
+        { agents: agentRefs, model: runModel, maxCost: 0.5 },
+        agents,
+        modelFor,
+        "team",
+      ),
+    );
+    assert.equal(board.getTask(taskId)?.status, "backlog", "preflight does not claim");
+  });
+
+  void it("fails before claim when a role model has unknown price", () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "unknown role price");
+    const task = board.getTask(taskId);
+    assert.ok(task);
+    const runModel = "opencode-go/deepseek-v4.1-flash";
+    const agents = { ...STACK_AGENTS, implementerLocalModel: "opencode-go/hy4-flash" };
+    const agentRefs = [
+      agents.architect,
+      agents.planner,
+      agents.reviewer,
+      agents.implementer,
+      agents.verifier,
+      agents.implementerLocal as string,
+    ].map((id) => ({ id, model: "opencode-go/hy4-flash" }));
+    const eventsBefore = board.events({ taskId }).length;
+    const modelFor = (step: PipelineStepDef): string =>
+      step.id === "architect" ? "acme/role-secret#high" : (step.model ?? runModel);
+
+    assert.throws(
+      () =>
+        assertStackAvailability(
+          task,
+          { agents: agentRefs, model: runModel, maxCost: 0.5 },
+          agents,
+          modelFor,
+          "team",
+        ),
+      (error: unknown) =>
+        error instanceof TeamError &&
+        error.code === "invalid_input" &&
+        /cost is unknown for model acme\/role-secret#high/.test(error.message),
+    );
+    assert.equal(board.getTask(taskId)?.status, "backlog");
+    assert.equal(board.getTask(taskId)?.stackRun, undefined);
+    assert.equal(board.events({ taskId }).length, eventsBefore, "no board mutation");
+    assert.equal(fs.existsSync(cardDirFor(repo, "run-roleunknown", taskId)), false);
+  });
+
+  void it("fails before claim when a stack role model has unknown price and --max-cost is set", () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "registry role price");
+    const task = board.getTask(taskId);
+    assert.ok(task);
+    const runModel = "opencode-go/deepseek-v4.1-flash";
+    fs.mkdirSync(path.join(repo, ".opencode", "agents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, ".opencode", "agents", "planner.md"),
+      ["---", "description: test planner", "role: planner", "model: acme/stack-role#high", "---", ""].join("\n"),
+      "utf-8",
+    );
+    const registry = loadRegistry(repo);
+    const agents = { ...STACK_AGENTS, implementerLocalModel: "opencode-go/hy4-flash" };
+    const agentRefs = [
+      agents.architect,
+      agents.planner,
+      agents.reviewer,
+      agents.implementer,
+      agents.verifier,
+      agents.implementerLocal as string,
+    ].map((id) => ({ id, model: "opencode-go/hy4-flash" }));
+    const modelFor = (step: PipelineStepDef): string =>
+      resolveStepModel({ step, registry, fallback: runModel });
+
+    assert.throws(
+      () =>
+        assertStackAvailability(
+          task,
+          { agents: agentRefs, model: runModel, maxCost: 0.5 },
+          agents,
+          modelFor,
+          "team",
+        ),
+      (error: unknown) =>
+        error instanceof TeamError &&
+        error.code === "invalid_input" &&
+        /cost is unknown for model acme\/stack-role#high/.test(error.message),
+    );
+    assert.equal(board.getTask(taskId)?.status, "backlog");
+  });
+});
+
+void describe("C6 stack per-agent budget seam", () => {
+  void it("blocks a role before its session when maxSteps is reached", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "verifier step limit");
+    const calls: string[] = [];
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-steplimit", fakeExecutor({ run: () => undefined }).executor),
+      policies: agentPolicies({
+        budgetFor: (agent) => (agent === "verifier" ? { maxSteps: 1 } : undefined),
+      }),
+      cardStack: { agents: STACK_AGENTS, executor: stackResumeExecutor(2, calls) },
+    });
+
+    assert.equal(calls.includes("verify-card-1"), true, "the first verifier session runs");
+    assert.equal(calls.includes("verify-card-2"), false, "the second is denied before running");
+    assert.equal(board.getTask(taskId)?.status, "blocked");
+    assert.notEqual(board.getTask(taskId)?.status, "done");
+    assert.equal(result.merged, 0);
+  });
+
+  void it("blocks a role before its session when maxCost is unknown", () => {
+    const budget = clampBudget({ maxCost: 0.5 }, undefined);
+    const pending = new Map([["implementer", new Set(["run/bt-1/1"])]]);
+    const view = usageForAgent(emptyAgentUsage(), pending, "implementer");
+    assert.ok(view);
+    const error = agentBudgetError(budget, view, "implementer", "implementing");
+    assert.match(error ?? "", /cost is unknown for implementer/);
+  });
+
+  void it("counts the prior card ledger in the agent budget", () => {
+    const prior = applyPriorLedgers(
+      [{ taskId: "bt-1", stackRun: "run-prior" }],
+      [
+        {
+          taskId: "bt-1",
+          stackRun: "run-prior",
+          usage: [
+            cardUsage("run-prior/bt-1/1", {
+              state: "complete",
+              costKnown: true,
+              cost: 0.1,
+              agent: "implementer",
+            }),
+          ],
+        },
+      ],
+      emptyReconcileState(),
+    );
+    assert.equal(prior.agentUsage.implementer?.sessions, 1);
+    const view = usageForAgent(prior.agentUsage, prior.pendingByAgent, "implementer");
+    assert.ok(view);
+    const error = agentBudgetError({ maxSteps: 1 }, view, "implementer", "implementing");
+    assert.match(error ?? "", /step limit reached/);
+  });
+
+  void it("keeps auto-lead cost out of the card ledger and agent budgets", () => {
+    const next = reconcileLedger(emptyReconcileState(), [
+      cardUsage("run/bt-1/1", {
+        state: "complete",
+        costKnown: true,
+        cost: 0.2,
+        agent: "implementer",
+      }),
+    ]);
+    assert.equal(next.workCost, 0.2);
+    assert.equal(next.agentUsage.implementer?.cost, 0.2);
+    assert.equal(Object.hasOwn(next.agentUsage, "auto-lead"), false);
+    assert.equal(usageForAgent(next.agentUsage, next.pendingByAgent, "auto-lead"), undefined);
+  });
+
+  void it("allows the next session after a pending key completes known", () => {
+    const key = "run/bt-1/1";
+    const pending = reconcileLedger(emptyReconcileState(), [
+      cardUsage(key, { state: "pending", costKnown: false, agent: "implementer" }),
+    ]);
+    assert.equal(
+      usageForAgent(pending.agentUsage, pending.pendingByAgent, "implementer")?.costKnown,
+      false,
+    );
+
+    const complete = reconcileLedger(pending, [
+      cardUsage(key, { state: "complete", costKnown: true, cost: 0.1, agent: "implementer" }),
+    ]);
+    assert.equal(complete.pendingByAgent.size, 0);
+    const view = usageForAgent(complete.agentUsage, complete.pendingByAgent, "implementer");
+    assert.equal(view?.costKnown, true);
+    assert.equal(view?.sessions, 1);
+  });
+
+  void it("keeps a genuine unknown model unknown for the agent", () => {
+    const first = reconcileLedger(emptyReconcileState(), [
+      cardUsage("run/bt/1", { state: "complete", costKnown: false, agent: "implementer" }),
+    ]);
+    assert.equal(first.agentUsage.implementer?.costKnown, false);
+
+    const second = reconcileLedger(first, [
+      cardUsage("run/bt/2", { state: "complete", costKnown: true, cost: 0.1, agent: "implementer" }),
+    ]);
+    assert.equal(second.agentUsage.implementer?.costKnown, false);
+  });
+
+  void it("does not mutate agentUsage for an unresolved pending", () => {
+    const base = emptyReconcileState();
+    const next = reconcileLedger(base, [
+      cardUsage("run/bt/1", { state: "pending", costKnown: false, agent: "implementer" }),
+    ]);
+    assert.equal(Object.keys(next.agentUsage).length, 0);
+    assert.equal(Object.keys(base.agentUsage).length, 0);
+    assert.equal(next.unresolvedPending, 1);
+    assert.equal(
+      usageForAgent(next.agentUsage, next.pendingByAgent, "implementer")?.costKnown,
+      false,
+    );
+  });
+
+  void it("preflights every stack role and the effective implementer before claim", () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "role breadth");
+    const task = board.getTask(taskId);
+    assert.ok(task);
+    const runModel = "opencode-go/deepseek-v4.1-flash";
+    const agents = { ...STACK_AGENTS, implementerLocalModel: "opencode-go/hy4-flash" };
+    const agentRefs = [
+      agents.architect,
+      agents.planner,
+      agents.reviewer,
+      agents.implementer,
+      agents.verifier,
+      agents.implementerLocal as string,
+    ].map((id) => ({ id, model: "opencode-go/hy4-flash" }));
+    const seen: string[] = [];
+    const modelFor = (step: PipelineStepDef): string => {
+      seen.push(step.agent);
+      return step.model ?? "opencode-go/hy4-flash";
+    };
+
+    assert.doesNotThrow(() =>
+      assertStackAvailability(
+        task,
+        { agents: agentRefs, model: runModel, maxCost: 0.5 },
+        agents,
+        modelFor,
+        "team",
+      ),
+    );
+    for (const role of [agents.architect, agents.planner, agents.reviewer, agents.verifier]) {
+      assert.equal(seen.includes(role), true, `preflight resolved the ${role} role model`);
+    }
+    assert.equal(seen.includes(agents.implementer), true, "preflight resolved the implementer");
+    assert.equal(board.getTask(taskId)?.status, "backlog", "no claim happened");
+  });
+
+  void it("fails before claim when stack agents are not provided", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = board.createTask({
+      teamId,
+      title: "no live agents",
+      goal: "goal for no live agents",
+      actor: "lead",
+      flow: "stack",
+      model: "acme/no-agent-price#high",
+    }).boardTaskId;
+    const calls: string[] = [];
+
+    await assert.rejects(
+      runCodingTeam({} as OpenCodeClient, board, {
+        ...teamOptions(repo, teamId, "run-noagents", fakeExecutor({ run: () => undefined }).executor),
+        maxCost: 0.5,
+        cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+      }),
+      (error: unknown) =>
+        error instanceof TeamError &&
+        error.code === "invalid_input" &&
+        /cost is unknown for model acme\/no-agent-price#high/.test(error.message),
+    );
+
+    assert.equal(board.getTask(taskId)?.status, "backlog", "no claim before preflight");
+    assert.equal(calls.length, 0, "no stack session runs");
+    assert.equal(fs.existsSync(cardDirFor(repo, "run-noagents", taskId)), false);
+  });
+});
+
+void describe("C7 end-to-end aggregate cost", () => {
+  const PRICED = { ...STACK_AGENTS, implementerLocalModel: "opencode-go/hy4-flash" };
+
+  void it("keeps the flow guard when the stack runtime is absent", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "guard no runtime");
+
+    await assert.rejects(
+      runCodingTeam({} as OpenCodeClient, board, {
+        ...teamOptions(repo, teamId, "run-c7guard", fakeExecutor({ run: () => undefined }).executor),
+        maxCost: 0.5,
+      }),
+      (error: unknown) =>
+        error instanceof TeamError &&
+        error.code === "invalid_input" &&
+        /flow=stack disabled in this build/.test(error.message),
+    );
+    assert.equal(board.getTask(taskId)?.status, "backlog");
+  });
+
+  void it("never turns an unknown stack cost into zero", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "unknown stack cost");
+    const stackRun = "run-c7unknown";
+    writeCardUsage(repo, taskId, stackRun, [
+      completeUsageEntry(stackRun, taskId, 1, 0, false),
+    ]);
+    attachBacklogStackTask(board, taskId, stackRun);
+
+    const calls: string[] = [];
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-c7unknownnew", fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: PRICED, executor: stackFullExecutor(calls) },
+    });
+
+    assert.equal(result.costKnown, false, "unknown is not reported as known $0");
+    assert.equal(loadTeamRun(repo, "run-c7unknownnew")?.summary.costKnown, false);
+  });
+
+  void it("reports the reconciled stack cost in TaskRunResult", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "reconciled cost");
+    const runId = "run-c7reported";
+    const calls: string[] = [];
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: PRICED, executor: stackFullExecutor(calls) },
+    });
+
+    assert.ok(calls.length > 0);
+    const task = result.tasks.find((entry) => entry.boardTaskId === taskId);
+    assert.ok(task);
+    assert.equal(task.costKnown, true);
+    assert.ok((task.cost ?? 0) > 0, "the stack delta is reported");
+    assert.ok(Math.abs((task.cost ?? 0) - (loadTeamRun(repo, runId)?.summary.cost ?? 0)) < 1e-9);
+  });
+});
+
+void describe("C7 aggregate cap e2e", () => {
+  const PRICED = { ...STACK_AGENTS, implementerLocalModel: "opencode-go/hy4-flash" };
+
+  void it("stops the next session when the aggregate cap is reached", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "aggregate cap");
+    const calls: string[] = [];
+    const executor: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        calls.push(input.step.id);
+        return { ...ok(input, stackDraft([])), cost: 0.1, costKnown: true };
+      },
+    };
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-c7cap", fakeExecutor({ run: () => undefined }).executor),
+      maxCost: 0.1,
+      cardStack: { agents: PRICED, executor },
+    });
+
+    assert.deepEqual(calls, ["discover"], "the second session is denied before running");
+    assert.equal(result.costCapped, true);
+    assert.equal(result.costKnown, true);
+    assert.equal(board.getTask(taskId)?.status, "blocked");
+  });
+
+  void it("prior $0.3 at cap $0.5 allows the session", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "prior under cap");
+    const stackRun = "run-c7m1a";
+    writeCardUsage(
+      repo,
+      taskId,
+      stackRun,
+      [completeUsageEntry(stackRun, taskId, 1, 0.3)],
+      { phase: "discover", status: "running" },
+    );
+    attachBacklogStackTask(board, taskId, stackRun);
+    const calls: string[] = [];
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-c7m1alow", fakeExecutor({ run: () => undefined }).executor),
+      maxCost: 0.5,
+      cardStack: { agents: PRICED, executor: stackFullExecutor(calls) },
+    });
+
+    assert.ok(calls.includes("discover"), "the session runs under the cap");
+    assert.equal(result.costCapped, false);
+    assert.notEqual(board.getTask(taskId)?.status, "backlog");
+  });
+
+  void it("prior $0.6 at cap $0.5 stops before claim", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "prior over cap");
+    const stackRun = "run-c7m1b";
+    writeCardUsage(
+      repo,
+      taskId,
+      stackRun,
+      [completeUsageEntry(stackRun, taskId, 1, 0.6)],
+      { phase: "discover", status: "running" },
+    );
+    attachBacklogStackTask(board, taskId, stackRun);
+    const calls: string[] = [];
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-c7m1bover", fakeExecutor({ run: () => undefined }).executor),
+      maxCost: 0.5,
+      cardStack: { agents: PRICED, executor: stackFullExecutor(calls) },
+    });
+
+    assert.equal(calls.length, 0, "no session runs over the cap");
+    assert.equal(result.costCapped, true);
+    assert.equal(board.getTask(taskId)?.status, "backlog", "no claim happened");
+  });
+
+  void it("session task plus stack prior >= cap calls no executor", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const stackTask = createStackTask(board, teamId, "m5 stack prior");
+    const sessionTask = addTask(board, teamId, "m5 session sibling");
+    const stackRun = "run-c7m5";
+    writeCardUsage(
+      repo,
+      stackTask,
+      stackRun,
+      [completeUsageEntry(stackRun, stackTask, 1, 0.6)],
+      { phase: "discover", status: "running" },
+    );
+    attachBacklogStackTask(board, stackTask, stackRun);
+    const { executor, calls } = fakeExecutor({ run: () => undefined });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-c7m5new", executor),
+      maxCost: 0.5,
+      cardStack: { agents: PRICED, executor: stackFullExecutor([]) },
+    });
+
+    assert.equal(calls.length, 0, "the session task never starts");
+    assert.equal(board.getTask(sessionTask)?.status, "backlog");
+    assert.equal(board.getTask(stackTask)?.status, "backlog");
+    assert.equal(result.costCapped, true);
+    assert.equal(fs.existsSync(cardDirFor(repo, "run-c7m5new", stackTask)), false);
+  });
+
+  void it("resume recomputes costKnown=true after a known complete", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "m3 known resume");
+    const stackRun = "run-c7m3known";
+    writeCardUsage(repo, taskId, stackRun, [
+      completeUsageEntry(stackRun, taskId, 1, 0.001),
+    ]);
+    attachBacklogStackTask(board, taskId, stackRun);
+    const runId = "run-c7m3knownrun";
+
+    const first = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: PRICED, executor: stackFullExecutor([]) },
+    });
+    assert.equal(first.costKnown, true);
+    assert.equal(loadTeamRun(repo, runId)?.summary.costKnown, true);
+
+    const resumed = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      resume: true,
+      cardStack: { agents: PRICED, executor: stackFullExecutor([]) },
+    });
+    assert.equal(resumed.costKnown, true, "a known complete ledger recomputes known");
+    assert.equal(loadTeamRun(repo, runId)?.summary.costKnown, true);
+  });
+
+  void it("keeps a genuine unknown costKnown=false after resume", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "m3 unknown resume");
+    const stackRun = "run-c7m3unknown";
+    writeCardUsage(repo, taskId, stackRun, [
+      completeUsageEntry(stackRun, taskId, 1, 0, false),
+    ]);
+    attachBacklogStackTask(board, taskId, stackRun);
+    const runId = "run-c7m3unknownrun";
+
+    const first = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: PRICED, executor: stackFullExecutor([]) },
+    });
+    assert.equal(first.costKnown, false);
+
+    const resumed = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      resume: true,
+      cardStack: { agents: PRICED, executor: stackFullExecutor([]) },
+    });
+    assert.equal(resumed.costKnown, false, "genuine unknown must survive resume");
+    assert.equal(loadTeamRun(repo, runId)?.summary.costKnown, false);
+  });
+
+  void it("keeps the run unknown after a session-task unknown across resume", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const stackTask = createStackTask(board, teamId, "major3 stack prior");
+    addTask(board, teamId, "major3 session unknown");
+    const stackRun = "run-c7major3";
+    writeCardUsage(repo, stackTask, stackRun, [
+      completeUsageEntry(stackRun, stackTask, 1, 0.001),
+    ]);
+    attachBacklogStackTask(board, stackTask, stackRun);
+    const runId = "run-c7major3run";
+
+    const unknownSession: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        return { ...ok(input), cost: undefined, costKnown: false };
+      },
+    };
+
+    const first = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, unknownSession),
+      maxParallel: 1,
+      cardStack: { agents: PRICED, executor: stackFullExecutor([]) },
+    });
+    assert.equal(first.costKnown, false, "the session unknown makes the run unknown");
+
+    const resumed = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, unknownSession),
+      resume: true,
+      maxParallel: 1,
+      cardStack: { agents: PRICED, executor: stackFullExecutor([]) },
+    });
+    assert.equal(
+      resumed.costKnown,
+      false,
+      "card-ledger recompute must not heal a session-task unknown",
+    );
+    assert.equal(loadTeamRun(repo, runId)?.summary.costKnown, false);
+  });
+});
+
+void describe("C8 selected task set", () => {
+  const RUN_MODEL = "opencode-go/deepseek-v4.1-flash";
+
+  void it("runs a session-only selection without stack roles", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const stackTask = createStackTask(board, teamId, "unselected stack");
+    const sessionTask = addTask(board, teamId, "selected session");
+    const { executor, calls } = fakeExecutor({
+      run: (input) => {
+        fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8");
+      },
+    });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-c8sessiononly", executor),
+      taskIds: [sessionTask],
+      maxCost: 0.5,
+    });
+
+    assert.equal(calls.length, 1, "only the selected session task runs");
+    assert.equal(result.merged, 1);
+    assert.equal(board.getTask(sessionTask)?.status, "done");
+    assert.equal(board.getTask(stackTask)?.status, "backlog", "the stack card is untouched");
+    assert.equal(calls.length, 1);
+  });
+
+  void it("fails before claim for a selected stack card without roles", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const stackTask = createStackTask(board, teamId, "selected stack");
+    const calls: string[] = [];
+    const eventsBefore = board.events({ taskId: stackTask }).length;
+
+    await assert.rejects(
+      runCodingTeam({} as OpenCodeClient, board, {
+        ...teamOptions(repo, teamId, "run-c8noroles", fakeExecutor({ run: () => undefined }).executor),
+        taskIds: [stackTask],
+        maxCost: 0.5,
+        agents: [{ id: "build", model: RUN_MODEL }],
+        cardStack: { agents: STACK_AGENTS, executor: stackFullExecutor(calls) },
+      }),
+      (error: unknown) =>
+        error instanceof TeamError &&
+        error.code === "invalid_input" &&
+        /stack role agent "architect" is not available/.test(error.message),
+    );
+
+    assert.equal(board.getTask(stackTask)?.status, "backlog", "no claim before roles resolve");
+    assert.equal(board.getTask(stackTask)?.stackRun, undefined);
+    assert.equal(board.events({ taskId: stackTask }).length, eventsBefore);
+    assert.equal(calls.length, 0);
+  });
+});
+
+void describe("C8 stackModelFor profile/stepModels", () => {
+  function registryWithCloudArchitect(): string {
+    const repo = makeRepo();
+    fs.mkdirSync(path.join(repo, ".opencode", "agents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, ".opencode", "agents", "architect.md"),
+      ["---", "description: architect", "role: architect", "model: cloud/architect#high", "---", ""].join("\n"),
+      "utf-8",
+    );
+    return repo;
+  }
+
+  const discover = { id: "discover", agent: "architect", task: "" };
+
+  void it("resolves profile, explicit and stepModels in the same order as the pipeline", () => {
+    const repo = registryWithCloudArchitect();
+
+    const local = stackModelFor({ projectDir: repo, model: "run/model#high", profile: "local" });
+    assert.equal(local(discover), PROFILE_MODELS.local.architect);
+
+    const dflt = stackModelFor({ projectDir: repo, model: "run/model#high", profile: "default" });
+    assert.equal(dflt(discover), PROFILE_MODELS.default.architect);
+
+    const explicit = stackModelFor({
+      projectDir: repo,
+      model: "explicit/model#high",
+      modelExplicit: true,
+      profile: "local",
+    });
+    assert.equal(explicit(discover), "explicit/model#high");
+
+    const stepped = stackModelFor({
+      projectDir: repo,
+      model: "run/model#high",
+      profile: "local",
+      stepModels: { discover: "step-model/model#high" },
+    });
+    assert.equal(stepped(discover), "step-model/model#high");
+  });
+
+  void it("feeds the same profile model to executor and ledger", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "profile wiring");
+    const runId = "run-c8profile";
+    const modelFor = stackModelFor({
+      projectDir: repo,
+      model: "run/model#high",
+      profile: "local",
+    });
+    const seen: Array<{ id: string; model: string }> = [];
+    const inner = stackFullExecutor([]);
+    const executor: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        seen.push({ id: input.step.id, model: modelFor(input.step) });
+        return inner.run(input);
+      },
+    };
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      cardStack: { agents: STACK_AGENTS, executor, modelFor },
+    });
+
+    assert.equal(result.errors, 0);
+    const card = readCard(repo, runId, taskId)?.card;
+    assert.ok(card);
+    const discoverEntry = card.usage.find((entry) => entry.role === "architect");
+    assert.ok(discoverEntry);
+    assert.equal(discoverEntry.model, PROFILE_MODELS.local.architect);
+    const executorModel = seen.find((step) => step.id === "discover")?.model;
+    assert.equal(executorModel, discoverEntry.model, "executor and ledger share modelFor");
+  });
+});
+
+void describe("C9b claim-holder assignee", () => {
+  void it("resumes a stack card after spec-ready when the claim-holder assignee is the team lead", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = createStackTask(board, teamId, "lead claim-holder");
+    const runId = "run-c9blead";
+
+    const claim = board.claim(taskId, "main");
+    assert.ok(claim);
+    board.start(taskId, claim.claimToken, `${runId}/${taskId}`);
+    board.attachStackRun(taskId, runId, claim.claimToken);
+    board.awaitSpec(taskId, "main", { claimToken: claim.claimToken, stackRun: runId });
+    board.markSpecReady(taskId, "main", { stackRun: runId });
+
+    assert.equal(board.getTask(taskId)?.status, "backlog");
+    assert.equal(board.getTask(taskId)?.assignee, "main", "the claim-holder stays as bookkeeping");
+
+    const calls: string[] = [];
+    const seen: Array<{ id: string; agent: string }> = [];
+    const inner = stackFullExecutor(calls);
+    const executor: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        seen.push({ id: input.step.id, agent: input.step.agent });
+        return inner.run(input);
+      },
+    };
+    // Live-like agent list: without the worker-assignee escape the availability
+    // check sees the non-live claim holder "main" and rejects with invalid_input.
+    const agentRefs = [
+      STACK_AGENTS.architect,
+      STACK_AGENTS.planner,
+      STACK_AGENTS.reviewer,
+      STACK_AGENTS.implementer,
+      STACK_AGENTS.verifier,
+    ].map((id) => ({ id, model: "opencode-go/hy4-flash" }));
+    agentRefs.push({ id: STACK_AGENTS.implementerLocal as string, model: "test/local-model" });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      actor: "main",
+      agents: agentRefs,
+      cardStack: { agents: STACK_AGENTS, executor },
+    });
+
+    assert.equal(result.errors, 0, "the claim-holder is not an unknown agent");
+    assert.equal(calls.includes("implement-card-1"), true, "resume reaches implementing");
+    assert.notEqual(
+      seen.find((step) => step.id === "implement-card-1")?.agent,
+      "main",
+      "the implementer never runs as the claim holder",
+    );
+    assert.equal(
+      seen.find((step) => step.id === "implement-card-1")?.agent,
+      "implementer-local",
+      "mechanical routing picks the local implementer",
+    );
+    assert.equal(board.getTask(taskId)?.assignee, "main", "bookkeeping assignee is not rewritten");
+    assert.equal(board.getTask(taskId)?.status, "done");
+  });
+
+  void it("still honors an explicit worker assignee on resume", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = board.createTask({
+      teamId,
+      title: "explicit worker",
+      goal: "goal for explicit worker",
+      actor: "lead",
+      flow: "stack",
+      assignee: "custom-worker",
+    }).boardTaskId;
+    const runId = "run-c9bworker";
+    const seen: Array<{ id: string; agent: string }> = [];
+    const inner = stackFullExecutor([]);
+    const executor: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        seen.push({ id: input.step.id, agent: input.step.agent });
+        return inner.run(input);
+      },
+    };
+    const agentRefs = [
+      STACK_AGENTS.architect,
+      STACK_AGENTS.planner,
+      STACK_AGENTS.reviewer,
+      STACK_AGENTS.implementer,
+      STACK_AGENTS.verifier,
+      STACK_AGENTS.implementerLocal as string,
+      "custom-worker",
+    ].map((id) => ({ id, model: "opencode-go/hy4-flash" }));
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fakeExecutor({ run: () => undefined }).executor),
+      agents: agentRefs,
+      cardStack: { agents: STACK_AGENTS, executor },
+    });
+
+    assert.equal(result.errors, 0);
+    assert.equal(
+      seen.find((step) => step.id === "implement-card-1")?.agent,
+      "custom-worker",
+      "an explicit worker assignee still routes the implementer",
+    );
+  });
+
+  void it("treats only an empty or actor assignee as bookkeeping", () => {
+    assert.equal(workerAssignee(undefined, "main"), undefined);
+    assert.equal(workerAssignee("   ", "main"), undefined);
+    assert.equal(workerAssignee("main", "main"), undefined);
+    assert.equal(workerAssignee("custom-worker", "main"), "custom-worker");
   });
 });

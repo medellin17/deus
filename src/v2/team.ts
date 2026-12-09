@@ -19,6 +19,7 @@ import {
   updateCard,
   type CardCheckpoint,
   type CardSnapshot,
+  type CardUsage,
 } from "./card-checkpoint.ts";
 import { assertCardDocumentsUnchanged, runCardStack } from "./card-stack.ts";
 import type { OpenCodeClient } from "./client.ts";
@@ -47,7 +48,7 @@ import {
   type LeadDecision,
 } from "./lead.ts";
 import { acquireProjectLock, clearCrashMarker, readCrashMarker } from "./lock.ts";
-import { assertModelRef } from "./model.ts";
+import { assertModelRef, resolveStepModel, type ModelProfile } from "./model.ts";
 import type { PermissionPolicy } from "./permissions.ts";
 import { isCostKnown, preflightCostCap } from "./pricing.ts";
 import {
@@ -55,6 +56,7 @@ import {
   agentBudgetError,
   clampBudget,
   emptyAgentUsage,
+  loadRegistry,
   usageOf,
   type AgentPolicies,
   type AgentUsage,
@@ -216,6 +218,268 @@ export interface TeamRunResult {
   cost: number;
 }
 
+/** `${stackRun}/${taskId}/${index}` is the only usage-key shape cards write. */
+const APPLIED_USAGE_KEY = /^(run-[A-Za-z0-9]+)\/(bt-[A-Za-z0-9]+)\/\d+$/;
+
+export interface AppliedUsageKeyParts {
+  stackRun: string;
+  taskId: string;
+}
+
+/** Scope of applied keys (Minor 4): a key without a taskId is corruption. */
+export function parseAppliedUsageKey(key: string): AppliedUsageKeyParts {
+  const match = APPLIED_USAGE_KEY.exec(key);
+  if (match === null) {
+    throw new TeamRecordError(
+      "invalid_checkpoint",
+      `applied usage key ${key} is not a valid card usage key`,
+    );
+  }
+  return { stackRun: match[1], taskId: match[2] };
+}
+
+/**
+ * The mutable part of a run's cost state. Reconciliation is pure: callers get
+ * a new state and decide when to persist it (one `writeTeamRecord`).
+ */
+export interface LedgerReconcileState {
+  appliedKeys: ReadonlySet<string>;
+  workCost: number;
+  workCostKnown: boolean;
+  agentUsage: Record<string, AgentUsage>;
+  pendingByAgent: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
+export interface LedgerReconcileResult {
+  appliedKeys: Set<string>;
+  workCost: number;
+  workCostKnown: boolean;
+  agentUsage: Record<string, AgentUsage>;
+  pendingByAgent: Map<string, Set<string>>;
+  /** Unresolved pending keys across agents; any > 0 makes the run unknown. */
+  unresolvedPending: number;
+}
+
+function pendingCount(pendingByAgent: ReadonlyMap<string, ReadonlySet<string>>): number {
+  let count = 0;
+  for (const keys of pendingByAgent.values()) count += keys.size;
+  return count;
+}
+
+/**
+ * Pure `card.json → team.json` transition (§7.2, §1.4 п.1/6/8):
+ *  - complete known: add the delta and the agent session, mark the key applied;
+ *  - complete unknown: no money, mark the agent/run unknown, key applied;
+ *  - pending: mark the agent unresolved, never touch `agentUsage`, no key;
+ *  - a later complete of the same key clears the pending marker.
+ * Applied keys present in `entries` are skipped; matching against the wider
+ * applied set (including unselected tasks) is `recomputeCardKnown`'s job.
+ */
+export function reconcileLedger(
+  state: LedgerReconcileState,
+  entries: ReadonlyArray<CardUsage>,
+): LedgerReconcileResult {
+  const appliedKeys = new Set(state.appliedKeys);
+  const agentUsage: Record<string, AgentUsage> = {};
+  for (const [agent, usage] of Object.entries(state.agentUsage)) {
+    agentUsage[agent] = { ...usage };
+  }
+  const pendingByAgent = new Map<string, Set<string>>();
+  for (const [agent, keys] of state.pendingByAgent) pendingByAgent.set(agent, new Set(keys));
+
+  let workCost = state.workCost;
+  let workCostKnown = state.workCostKnown;
+
+  const clearPending = (agent: string, key: string): void => {
+    const set = pendingByAgent.get(agent);
+    if (set === undefined) return;
+    set.delete(key);
+    if (set.size === 0) pendingByAgent.delete(agent);
+  };
+
+  for (const entry of entries) {
+    if (entry.state === "pending") {
+      if (appliedKeys.has(entry.usageKey)) {
+        throw new TeamRecordError(
+          "invalid_checkpoint",
+          `pending usage key ${entry.usageKey} is already applied`,
+        );
+      }
+      const set = pendingByAgent.get(entry.agent) ?? new Set<string>();
+      set.add(entry.usageKey);
+      pendingByAgent.set(entry.agent, set);
+      continue;
+    }
+
+    if (appliedKeys.has(entry.usageKey)) {
+      // Already counted; a genuine unknown still keeps the run unknown.
+      if (entry.costKnown !== true) workCostKnown = false;
+      continue;
+    }
+
+    clearPending(entry.agent, entry.usageKey);
+    if (entry.costKnown === true) {
+      workCost += entry.cost ?? 0;
+      addAgentUsage(agentUsage, entry.agent, entry.cost ?? 0, true);
+    } else {
+      workCostKnown = false;
+      addAgentUsage(agentUsage, entry.agent, undefined, false);
+    }
+    appliedKeys.add(entry.usageKey);
+  }
+
+  return {
+    appliedKeys,
+    workCost,
+    workCostKnown,
+    agentUsage,
+    pendingByAgent,
+    unresolvedPending: pendingCount(pendingByAgent),
+  };
+}
+
+export interface CapDecisionInput {
+  /** Aggregate spend: prior ledger + current run + lead. */
+  spent: number;
+  /** False while any prior/current spend is unknown or pending. */
+  costKnown: boolean;
+  /** `undefined` means no cap is configured: nothing to enforce. */
+  cap: number | undefined;
+}
+
+export interface CapDecision {
+  allowed: boolean;
+  /** Why a capped run must not start or continue work. */
+  stopReason?: string;
+}
+
+/**
+ * Pure cap gate over the aggregate spend (S3, §9.4, A4/A5): a configured cap
+ * stops when the aggregate is unknown or already at/over the limit.
+ */
+export function capDecision(input: CapDecisionInput): CapDecision {
+  const { spent, costKnown, cap } = input;
+  if (cap === undefined) return { allowed: true };
+  if (!costKnown) {
+    return {
+      allowed: false,
+      stopReason: "cost is unknown; --max-cost cannot be enforced safely",
+    };
+  }
+  if (spent >= cap) {
+    return {
+      allowed: false,
+      stopReason: `cost cap reached (~$${spent.toFixed(4)} >= $${cap.toFixed(4)})`,
+    };
+  }
+  return { allowed: true };
+}
+
+/** A selected stack task whose durable card ledger the run must raise. */
+export interface PriorLedgerTask {
+  taskId: string;
+  stackRun: string;
+}
+
+/** A read prior card ledger, keyed by its own task/run identity. */
+export interface PriorLedgerCard {
+  taskId: string;
+  stackRun: string;
+  usage: CardUsage[];
+}
+
+/**
+ * Run-level prior import (M1/M5, §9.4): merge the ledgers of the selected
+ * stack tasks and apply them in one `reconcileLedger` pass, so a new run counts
+ * a previous run's spend exactly once. A card that does not belong to its task
+ * or a duplicate card is corruption, never a silent skip.
+ */
+export function applyPriorLedgers(
+  tasks: ReadonlyArray<PriorLedgerTask>,
+  cards: ReadonlyArray<PriorLedgerCard>,
+  state: LedgerReconcileState,
+): LedgerReconcileResult {
+  const selected = new Set(tasks.map((task) => `${task.stackRun}/${task.taskId}`));
+  const byTask = new Map<string, PriorLedgerCard>();
+  for (const card of cards) {
+    const id = `${card.stackRun}/${card.taskId}`;
+    if (byTask.has(id)) {
+      throw new TeamRecordError(
+        "invalid_checkpoint",
+        `prior card ${id} is listed more than once`,
+      );
+    }
+    if (!selected.has(id)) {
+      throw new TeamRecordError(
+        "invalid_checkpoint",
+        `prior card ${id} does not belong to a selected stack task`,
+      );
+    }
+    byTask.set(id, card);
+  }
+
+  const merged: CardUsage[] = [];
+  for (const task of tasks) {
+    const card = byTask.get(`${task.stackRun}/${task.taskId}`);
+    if (card === undefined) continue;
+    merged.push(...card.usage);
+  }
+  return reconcileLedger(state, merged);
+}
+
+/**
+ * Card-side knownness (M3): every applied key must have a matching complete
+ * entry in the referenced cards (including unselected tasks, Minor 4); any
+ * pending entry leaves the card part unknown. Missing/mismatch is corruption,
+ * not a silent `false`.
+ */
+export function recomputeCardKnown(
+  appliedKeys: Iterable<string>,
+  ledgers: ReadonlyArray<ReadonlyArray<CardUsage>>,
+): boolean {
+  const entries = ledgers.flat();
+  const byKey = new Map(entries.map((entry) => [entry.usageKey, entry]));
+  let known = true;
+  for (const key of appliedKeys) {
+    const entry = byKey.get(key);
+    if (entry === undefined || entry.state !== "complete") {
+      throw new TeamRecordError(
+        "invalid_checkpoint",
+        `applied usage key ${key} has no matching complete card entry`,
+      );
+    }
+    if (entry.costKnown !== true) known = false;
+  }
+  for (const entry of entries) {
+    if (entry.state === "pending") known = false;
+  }
+  return known;
+}
+
+/**
+ * Non-card knownness (Major 3): a session/lead unknown persisted in
+ * `agentUsage` stays unknown; a card-ledger recompute must not erase it.
+ */
+export function persistedAgentUsageKnown(
+  agentUsage: Readonly<Record<string, AgentUsage>>,
+): boolean {
+  return Object.values(agentUsage).every((usage) => usage.costKnown === true);
+}
+
+/** A per-agent view that is unknown while any pending key is unresolved (M2). */
+export function usageForAgent(
+  agentUsage: Readonly<Record<string, AgentUsage>>,
+  pendingByAgent: ReadonlyMap<string, ReadonlySet<string>>,
+  agent: string,
+): AgentUsage | undefined {
+  const usage = agentUsage[agent];
+  const unresolved = (pendingByAgent.get(agent)?.size ?? 0) > 0;
+  if (unresolved) {
+    return { cost: usage?.cost ?? 0, sessions: usage?.sessions ?? 0, costKnown: false };
+  }
+  return usage;
+}
+
 /** The agent and model one task runs with, resolved before any session. */
 export interface TaskSettings {
   agent: string;
@@ -242,6 +506,19 @@ export function resolveTaskAgent(options: {
     "unknown_agent",
     `task ${options.task.boardTaskId} is assigned to unknown agent "${assignee}"; available agents: ${available}`,
   );
+}
+
+/**
+ * The worker `assignee` a stack card carries: `Board.claim` writes the team
+ * lead's actor id into `assignee` as bookkeeping, so an assignee equal to the
+ * run actor is not a worker override (SPEC §8.3 п.8). Any other value is a real
+ * worker assignment and is validated by the caller.
+ */
+export function workerAssignee(assignee: string | undefined, actor: string): string | undefined {
+  const value = assignee?.trim();
+  if (value === undefined || value.length === 0) return undefined;
+  if (value === actor) return undefined;
+  return value;
 }
 
 /**
@@ -298,14 +575,17 @@ function taskSettings(
 }
 
 /**
- * Availability preflight for a stack card: all stack roles and the effective
- * implementer model must be known before the board is claimed. This is not a
- * cost preflight; it never mutates the board, worktree or card.
+ * Availability and cost preflight for a stack card: all stack roles and the
+ * effective implementer model must be known before the board is claimed, and
+ * with a cap every one of them must have a known price. It never mutates the
+ * board, worktree or card.
  */
-function assertStackAvailability(
+export function assertStackAvailability(
   task: BoardTask,
-  options: Pick<CodingTeamOptions, "agents" | "model" | "modelExplicit">,
+  options: Pick<CodingTeamOptions, "agents" | "model" | "modelExplicit" | "maxCost">,
   agents: StackAgents,
+  modelFor: (step: PipelineStepDef) => string,
+  actor: string,
 ): void {
   const roleAgents = [
     agents.architect,
@@ -316,7 +596,7 @@ function assertStackAvailability(
   ];
   if (agents.implementerLocal !== undefined) roleAgents.push(agents.implementerLocal);
 
-  const assignee = task.assignee?.trim();
+  const assignee = workerAssignee(task.assignee, actor);
   const cardModel = task.model?.trim();
   if (cardModel !== undefined && cardModel.length > 0) {
     try {
@@ -329,37 +609,13 @@ function assertStackAvailability(
     }
   }
 
-  if (options.agents === undefined) return;
-
-  const knownAgents = new Set(options.agents.map((agent) => agent.id));
-  const knownModels = new Set<string>([options.model]);
-  for (const agent of options.agents) {
-    if (agent.model !== undefined) knownModels.add(agent.model);
-  }
-
-  for (const id of roleAgents) {
-    if (!knownAgents.has(id)) {
-      throw new TeamError(
-        "invalid_input",
-        `stack role agent "${id}" is not available; available agents: ${[...knownAgents].sort().join(", ")}`,
-      );
+  const agentModels: Record<string, string | undefined> = {};
+  if (options.agents !== undefined) {
+    for (const agent of options.agents) {
+      if (agent.model !== undefined) agentModels[agent.id] = agent.model;
     }
   }
-  if (
-    assignee !== undefined &&
-    assignee.length > 0 &&
-    !knownAgents.has(assignee)
-  ) {
-    throw new TeamError(
-      "invalid_input",
-      `task ${task.boardTaskId} is assigned to unknown agent "${assignee}"; available agents: ${[...knownAgents].sort().join(", ")}`,
-    );
-  }
 
-  const agentModels: Record<string, string | undefined> = {};
-  for (const agent of options.agents) {
-    if (agent.model !== undefined) agentModels[agent.id] = agent.model;
-  }
   const routeAgent =
     assignee !== undefined && assignee.length > 0 ? assignee : agents.implementer;
   const effective = resolveImplementerModel({
@@ -369,27 +625,90 @@ function assertStackAvailability(
     agent: routeAgent,
     agentModels,
   });
-  if (effective === undefined || !knownModels.has(effective)) {
-    throw new TeamError(
-      "invalid_input",
-      `effective implementer model "${effective ?? "unknown"}" is not known; known models: ${[...knownModels].sort().join(", ")}`,
-    );
-  }
-  if (
+
+  const localSelectable =
+    agents.implementerLocal !== undefined &&
     !options.modelExplicit &&
     (cardModel === undefined || cardModel.length === 0) &&
-    agents.implementerLocalModel !== undefined
-  ) {
-    const localModel = resolveImplementerModel({
+    (assignee === undefined || assignee.length === 0);
+  let localModel: string | undefined;
+  if (localSelectable) {
+    localModel = resolveImplementerModel({
       runModel: options.model,
       agent: agents.implementerLocal ?? "implementer-local",
       local: true,
       localModel: agents.implementerLocalModel,
     });
+  }
+
+  if (options.agents !== undefined) {
+    const knownAgents = new Set(options.agents.map((agent) => agent.id));
+    const knownModels = new Set<string>([options.model]);
+    for (const agent of options.agents) {
+      if (agent.model !== undefined) knownModels.add(agent.model);
+    }
+
+    for (const id of roleAgents) {
+      if (!knownAgents.has(id)) {
+        throw new TeamError(
+          "invalid_input",
+          `stack role agent "${id}" is not available; available agents: ${[...knownAgents].sort().join(", ")}`,
+        );
+      }
+    }
+    if (
+      assignee !== undefined &&
+      assignee.length > 0 &&
+      !knownAgents.has(assignee)
+    ) {
+      throw new TeamError(
+        "invalid_input",
+        `task ${task.boardTaskId} is assigned to unknown agent "${assignee}"; available agents: ${[...knownAgents].sort().join(", ")}`,
+      );
+    }
+    if (effective === undefined || !knownModels.has(effective)) {
+      throw new TeamError(
+        "invalid_input",
+        `effective implementer model "${effective ?? "unknown"}" is not known; known models: ${[...knownModels].sort().join(", ")}`,
+      );
+    }
     if (localModel !== undefined && !knownModels.has(localModel)) {
       throw new TeamError(
         "invalid_input",
         `local implementer model "${localModel}" is not known; known models: ${[...knownModels].sort().join(", ")}`,
+      );
+    }
+  }
+
+  if (options.maxCost !== undefined) {
+    const models: string[] = [];
+    const roleSteps: Array<[string, string]> = [
+      ["architect", agents.architect],
+      ["planner", agents.planner],
+      ["reviewer", agents.reviewer],
+      ["implementer", agents.implementer],
+      ["verifier", agents.verifier],
+    ];
+    for (const [role, agent] of roleSteps) {
+      models.push(modelFor({ id: role, agent, task: "" }));
+    }
+    if (localSelectable) {
+      models.push(
+        modelFor({
+          id: "implementer",
+          agent: agents.implementerLocal ?? "implementer-local",
+          task: "",
+        }),
+      );
+      if (localModel !== undefined) models.push(localModel);
+    }
+    if (effective !== undefined) models.push(effective);
+    try {
+      preflightCostCap(options.maxCost, models, `stack card ${task.boardTaskId}`);
+    } catch (error) {
+      throw new TeamError(
+        "invalid_input",
+        error instanceof Error ? error.message : String(error),
       );
     }
   }
@@ -430,13 +749,37 @@ function planTeamTasks(
   return settings;
 }
 
+/**
+ * The single stack model resolver: profile/stepModels/registry are resolved by
+ * `resolveStepModel`, so preflight, `SessionExecutor`, card-stack and the ledger
+ * all see the same model. `cardStack.modelFor` is the test/C8 seam; when absent
+ * this is the canonical constructor.
+ */
+export function stackModelFor(
+  options: Pick<CodingTeamOptions, "projectDir" | "model" | "modelExplicit"> & {
+    stepModels?: Record<string, string>;
+    profile?: ModelProfile;
+  },
+): (step: PipelineStepDef) => string {
+  const registry = loadRegistry(options.projectDir);
+  return (step) =>
+    resolveStepModel({
+      step,
+      explicitModel: options.modelExplicit ? options.model : undefined,
+      stepModels: options.stepModels,
+      profile: options.profile,
+      registry,
+      fallback: options.model,
+    });
+}
+
 /** Kept separate from the run loop so the wiring is provable in tests. */
 export function teamSessionOptions(
   options: Pick<CodingTeamOptions, "model" | "policy" | "policies">,
 ): SessionExecutorOptions {
   return {
     model: options.model,
-    modelFor: (step) => step.model ?? options.model,
+    modelFor: (step) => resolveStepModel({ step, fallback: options.model }),
     policy: options.policy,
     workspaceFor: options.policies?.workspaceFor,
   };
@@ -601,6 +944,38 @@ export function selectReadyTasks(
   return ready.map((task) => byId.get(task.id) as BoardTask);
 }
 
+/**
+ * The stack cards this invocation actually runs: an explicit `taskIds`
+ * selection, otherwise the ready set, filtered to live stack flows. The CLI
+ * runtime and the active-stack guard both use this, so an unselected stack card
+ * never demands roles or a registry.
+ */
+export function selectedStackTasks(
+  board: Board,
+  teamId: string,
+  taskIds?: string[],
+): BoardTask[] {
+  let tasks: BoardTask[];
+  if (taskIds !== undefined) {
+    const byId = new Map(listTeamTasks(board, teamId).map((task) => [task.boardTaskId, task]));
+    tasks = taskIds.map((id) => {
+      const task = byId.get(id);
+      if (task === undefined) {
+        throw new TeamError("not_found", `task ${id} is not in this team`);
+      }
+      return task;
+    });
+  } else {
+    tasks = selectReadyTasks(board, teamId);
+  }
+  return tasks.filter(
+    (task) =>
+      (task.flow === "stack" || task.flow === "stack_strict") &&
+      task.status !== "done" &&
+      task.status !== "cancelled",
+  );
+}
+
 function shortRun(runId: string): string {
   // A hash of the whole id: a slice of the timestamp dropped an hour digit and
   // let two runs of the same day share a worktree name.
@@ -647,7 +1022,11 @@ interface Deps {
   budget: TeamBudget;
   /** Per-agent spend and sessions, including the resumed attempt. */
   agentUsage: Record<string, AgentUsage>;
+  /** Pending usage keys per agent: the read-only unknown view (M2). */
+  pendingByAgent: Map<string, Set<string>>;
   preserveWorktrees: Set<string>;
+  /** Idempotent card→team reconciliation; fail-closed on a write error. */
+  reconcileCardUsage: (taskId: string, stackRun: string) => { ok: boolean; error?: string };
 }
 
 /**
@@ -1172,7 +1551,8 @@ async function runStackTask(
 
   // Availability preflight before claim: an unknown role, assignee or model
   // must leave the board, worktree and card untouched and spend nothing.
-  assertStackAvailability(task, options, cardStack.agents);
+  const modelFor = cardStack.modelFor ?? stackModelFor(options);
+  assertStackAvailability(task, options, cardStack.agents, modelFor, deps.actor);
 
   const agentModels: Record<string, string | undefined> = {};
   for (const agent of options.agents ?? []) {
@@ -1342,6 +1722,74 @@ async function runStackTask(
       return fail(`${code}: ${error instanceof Error ? error.message : String(error)}`, "blocked");
     }
 
+    // Reconcile a prior ledger before any session: a crash between complete in
+    // card.json and the team write is healed exactly here. A write failure is
+    // fail-closed — the card's sessions must not start without a durable team.
+    const reconcileOnce = (): TaskRunResult | undefined => {
+      const reconciled = deps.reconcileCardUsage(task.boardTaskId, stackRun);
+      if (reconciled.ok) return undefined;
+      const reason = `cannot persist cost reconciliation: ${reconciled.error ?? "unknown error"}`;
+      deps.budget.stop(reason);
+      return fail(reason, "blocked");
+    };
+    if (snapshot.card.usage.length > 0) {
+      const stopped = reconcileOnce();
+      if (stopped !== undefined) return stopped;
+    }
+
+    // Per-session aggregate + per-agent gate (SPEC §1.4 п.4, K1): runs before
+    // the pending reserve and before `executor.run`. First apply any complete
+    // keys the card ledger already holds (idempotent, same atomic write), then
+    // enforce the run cap over `workCost + leadCost` and the agent budget. It
+    // reads pending read-only and never trusts the pre-session `usageKey`.
+    const beforeSession = ({
+      agent,
+      role,
+    }: {
+      agent: string;
+      role: string;
+    }): { ok: boolean; reason?: string } => {
+      const reconciled = deps.reconcileCardUsage(task.boardTaskId, stackRun);
+      if (!reconciled.ok) {
+        const reason = `cannot persist cost reconciliation: ${reconciled.error ?? "unknown error"}`;
+        deps.budget.stop(reason);
+        return { ok: false, reason };
+      }
+
+      const cap = deps.options.maxCost;
+      if (cap !== undefined) {
+        const spent = deps.budget.spent();
+        if (!deps.budget.known()) {
+          const reason = "cost is unknown; --max-cost cannot be enforced safely";
+          deps.budget.stop(reason);
+          return { ok: false, reason };
+        }
+        if (spent >= cap) {
+          const reason = `cost cap reached (~$${spent.toFixed(4)} >= $${cap.toFixed(4)})`;
+          deps.budget.stop(reason);
+          return { ok: false, reason };
+        }
+      }
+
+      const budget = clampBudget(deps.options.policies?.budgetFor(agent), cap);
+      const usage = usageForAgent(deps.agentUsage, deps.pendingByAgent, agent) ?? {
+        cost: 0,
+        sessions: 0,
+        costKnown: true,
+      };
+      const error = agentBudgetError(budget, usage, agent, role);
+      return error === undefined ? { ok: true } : { ok: false, reason: error };
+    };
+    // Callback (C2/C4): apply newly completed keys and clear pending in one write.
+    const onUsageRecorded = (): void => {
+      const reconciled = deps.reconcileCardUsage(task.boardTaskId, stackRun);
+      if (reconciled.ok) return;
+      const reason = `cannot persist cost reconciliation: ${reconciled.error ?? "unknown error"}`;
+      deps.budget.stop(reason);
+      throw new TeamError("invalid_checkpoint", reason);
+    };
+
+    const worker = workerAssignee(task.assignee, deps.actor);
     const result = await runCardStack({
       projectDir: options.projectDir,
       task: {
@@ -1350,7 +1798,7 @@ async function runStackTask(
         attempt: claim.attempt,
         title: task.title,
         goal: task.goal,
-        assignee: task.assignee,
+        assignee: worker,
         model: task.model,
       },
       stackRun,
@@ -1359,11 +1807,16 @@ async function runStackTask(
       cardDir,
       agents: cardStack.agents,
       executor: cardStack.executor,
-      modelFor: cardStack.modelFor,
+      modelFor,
       runModel: options.model,
       modelExplicit: options.modelExplicit,
       agentModels,
-      assignee: task.assignee,
+      budgetFor: options.policies?.budgetFor,
+      agentUsage: deps.agentUsage,
+      maxCost: options.maxCost,
+      beforeSession,
+      onUsageRecorded,
+      assignee: worker,
       model: task.model,
       checks: options.checks,
       timeoutMs: options.timeoutMs,
@@ -1377,6 +1830,16 @@ async function runStackTask(
         }
       },
     });
+
+    // Final reconciliation of this card: idempotent no-op when everything is
+    // already applied. The delta was applied here, so the run loop must not
+    // add `result.cost` again, but it still propagates `costKnown=false`.
+    {
+      const stopped = reconcileOnce();
+      if (stopped !== undefined) return stopped;
+    }
+    base.cost = result.cost ?? 0;
+    base.costKnown = result.costKnown;
 
     switch (result.status) {
       case "awaiting_spec": {
@@ -2291,19 +2754,12 @@ export async function runCodingTeam(
     );
   }
   // Deterministic guard order, all before taskSettings/budget/claim:
-  // flow-gate first, then the cost capability. A disabled stack flow or an
-  // uncosted cap must not mutate the board or open a session.
-  const activeStackTasks = listTeamTasks(board, options.teamId).filter(
-    (task) => task.flow !== "session" && task.status !== "done" && task.status !== "cancelled",
-  );
+  // the flow-gate keeps a stack card from running without its runtime. The
+  // cost cap is enforced by the stack preflight and the per-session aggregate
+  // gate, so it must not refuse the run here.
+  const activeStackTasks = selectedStackTasks(board, options.teamId, options.taskIds);
   if (activeStackTasks.length > 0 && options.cardStack === undefined) {
     throw new TeamError("invalid_input", "flow=stack disabled in this build");
-  }
-  if (activeStackTasks.length > 0 && options.maxCost !== undefined) {
-    throw new TeamError(
-      "cost_not_ready",
-      "flow=stack cannot enforce --max-cost safely until cost reconciliation ships",
-    );
   }
 
   let settings: Map<string, TaskSettings>;
@@ -2521,25 +2977,59 @@ export async function runCodingTeam(
     // spent, not only the current invocation. The checkpoint stores total and
     // lead cost, so work spend is the difference; no new schema field is needed.
     const priorSummary = resumeRecord?.summary;
+    const appliedUsageKeys = new Set(resumeRecord?.summary.appliedUsageKeys ?? []);
+    // Pending keys do not mutate `agentUsage`; they only make the agent view
+    // unknown until the matching complete entry arrives (M2).
+    const pendingByAgent = new Map<string, Set<string>>();
     let workCost = priorSummary ? Math.max(0, priorSummary.cost - priorSummary.leadCost) : 0;
-    let workCostKnown = priorSummary?.costKnown ?? true;
+
+    // Card knownness is recomputed from the ledger, not inherited from the
+    // prior summary (M3). Session/lead unknown stays in `agentUsage` and is
+    // AND-ed separately, so a card recompute cannot heal it (Major 3).
+    let cardKnown = true;
+    if (resumeRecord !== undefined && appliedUsageKeys.size > 0) {
+      try {
+        const ledgers: CardUsage[][] = [];
+        const seen = new Set<string>();
+        for (const key of appliedUsageKeys) {
+          const parts = parseAppliedUsageKey(key);
+          const id = `${parts.stackRun}/${parts.taskId}`;
+          if (seen.has(id)) continue;
+          seen.add(id);
+          // Scope (Minor 4): validate every referenced task, selected or not.
+          const snapshot = readCard(projectDir, parts.stackRun, parts.taskId);
+          ledgers.push(snapshot?.card.usage ?? []);
+        }
+        cardKnown = recomputeCardKnown(appliedUsageKeys, ledgers);
+      } catch (error) {
+        if (error instanceof TeamError) throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        throw new TeamError("invalid_checkpoint", message);
+      }
+    }
+    let workCostKnown = cardKnown;
     let leadCost = priorSummary?.leadCost ?? 0;
     let leadCostKnown = priorSummary?.leadCostKnown ?? true;
     let budgetStopped = false;
     let budgetReason: string | undefined;
     const costNow = () => workCost + leadCost;
+    const runCostKnown = (): boolean =>
+      workCostKnown &&
+      persistedAgentUsageKnown(agentUsage) &&
+      leadCostKnown &&
+      pendingCount(pendingByAgent) === 0;
     const cap = options.maxCost;
     if (priorSummary !== undefined) {
       options.onProgress?.(
         `resume ${options.runId}: continuing with cost ${
-          workCostKnown && leadCostKnown ? `~$${costNow().toFixed(4)}` : "unknown"
+          runCostKnown() ? `~$${costNow().toFixed(4)}` : "unknown"
         }`,
       );
     }
     const budget: TeamBudget = {
       cap,
       spent: costNow,
-      known: () => workCostKnown && leadCostKnown,
+      known: runCostKnown,
       stopped: () => budgetStopped,
       stop: (reason) => {
         budgetStopped = true;
@@ -2567,7 +3057,9 @@ export async function runCodingTeam(
       count: { value: 0 },
       budget,
       agentUsage,
+      pendingByAgent,
       preserveWorktrees,
+      reconcileCardUsage,
     };
 
     const maxAttempts = Math.max(1, Math.trunc(options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS));
@@ -2619,7 +3111,10 @@ export async function runCodingTeam(
     // A broken checkpoint is a warning, not a reason to lose finished merges.
     const previousTasks = resumeRecord?.tasks ?? [];
     let recordWarning = false;
-    const persistRun = (forced?: TeamRunStatus, final?: TeamRunResult): void => {
+    const persistRun = (
+      forced?: TeamRunStatus,
+      final?: TeamRunResult,
+    ): { ok: boolean; error?: string } => {
       const tasks = mergedTaskRecords(previousTasks, results);
       const previous = resumeRecord?.summary;
       const summary: TeamRunSummary = {
@@ -2632,10 +3127,11 @@ export async function runCodingTeam(
         awaitingSpec: final?.awaitingSpec ?? previous?.awaitingSpec ?? 0,
         rounds: (previous?.rounds ?? 0) + rounds,
         cost: costNow(),
-        costKnown: budget.known(),
+        costKnown: runCostKnown(),
         leadCost,
         leadCostKnown,
         costCapped: budget.stopped() || (previous?.costCapped ?? false),
+        appliedUsageKeys: [...appliedUsageKeys].sort(),
       };
       const status =
         forced ?? recordStatus(tasks, summary, options.signal?.aborted === true);
@@ -2656,17 +3152,142 @@ export async function runCodingTeam(
           summary,
           agentUsage: { ...agentUsage },
         });
+        return { ok: true };
       } catch (error) {
-        if (recordWarning) return;
-        recordWarning = true;
-        options.onProgress?.(
-          `warn: cannot write the team checkpoint: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
+        const message = error instanceof Error ? error.message : String(error);
+        if (!recordWarning) {
+          recordWarning = true;
+          options.onProgress?.(`warn: cannot write the team checkpoint: ${message}`);
+        }
+        return { ok: false, error: message };
       }
     };
-    persistRun("running");
+
+    /**
+     * The one card→team contour: read the durable ledger, apply only new
+     * complete keys, then persist delta + agentUsage + keys in one write.
+     * Idempotent; a write failure is returned so the caller can fail closed.
+     */
+    function reconcileCardUsage(taskId: string, stackRun: string): { ok: boolean; error?: string } {
+      let entries: ReadonlyArray<CardUsage>;
+      try {
+        entries = readCard(projectDir, stackRun, taskId)?.card.usage ?? [];
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+      let next: LedgerReconcileResult;
+      try {
+        next = reconcileLedger(
+          { appliedKeys: appliedUsageKeys, workCost, workCostKnown, agentUsage, pendingByAgent },
+          entries,
+        );
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+      workCost = next.workCost;
+      workCostKnown = next.workCostKnown;
+      appliedUsageKeys.clear();
+      for (const key of next.appliedKeys) appliedUsageKeys.add(key);
+      for (const agent of Object.keys(agentUsage)) delete agentUsage[agent];
+      Object.assign(agentUsage, next.agentUsage);
+      pendingByAgent.clear();
+      for (const [agent, keys] of next.pendingByAgent) pendingByAgent.set(agent, keys);
+      return persistRun("running");
+    }
+
+    // M5 (§1.4 п.8, §9.4): raise the prior ledger of every selected stack task
+    // before the first paid session, so a new/resumed run's cap sees the spend
+    // a previous run already made. A foreign/unreadable card is blocked here,
+    // not after a claim.
+    const priorTasks = listTeamTasks(board, options.teamId).filter(
+      (task) =>
+        task.flow !== "session" &&
+        task.stackRun !== undefined &&
+        task.status !== "done" &&
+        task.status !== "cancelled" &&
+        (options.taskIds === undefined || options.taskIds.includes(task.boardTaskId)),
+    );
+    const priorCards: PriorLedgerCard[] = [];
+    for (const task of priorTasks) {
+      const stackRun = task.stackRun as string;
+      let snapshot: CardSnapshot | undefined;
+      try {
+        snapshot = readCard(projectDir, stackRun, task.boardTaskId);
+      } catch (error) {
+        if (!(error instanceof CardCheckpointError)) throw error;
+        // Recovery already blocks a broken/missing card on running tasks; a
+        // second `board.block` would be an invalid transition. Import only what
+        // is readable and leave the board decision to recovery.
+        if (task.status !== "blocked") {
+          const note = `invalid_checkpoint: ${error.message}`.slice(0, 500);
+          try {
+            board.block(task.boardTaskId, actor, note);
+          } catch (blockError) {
+            throw new TeamError(
+              "invalid_checkpoint",
+              `cannot block ${task.boardTaskId} on an unreadable card: ${
+                blockError instanceof Error ? blockError.message : String(blockError)
+              }`,
+            );
+          }
+          results.set(task.boardTaskId, {
+            boardTaskId: task.boardTaskId,
+            title: task.title,
+            status: "blocked",
+            boardStatus: board.getTask(task.boardTaskId)?.status ?? "blocked",
+            costKnown: false,
+            reason: note,
+          });
+          options.onProgress?.(`blocked ${task.boardTaskId}: ${note}`);
+        }
+        continue;
+      }
+      if (snapshot !== undefined) {
+        priorCards.push({ taskId: task.boardTaskId, stackRun, usage: snapshot.card.usage });
+      }
+    }
+    let imported: LedgerReconcileResult;
+    try {
+      imported = applyPriorLedgers(
+        priorTasks.map((task) => ({
+          taskId: task.boardTaskId,
+          stackRun: task.stackRun as string,
+        })),
+        priorCards,
+        { appliedKeys: appliedUsageKeys, workCost, workCostKnown, agentUsage, pendingByAgent },
+      );
+    } catch (error) {
+      if (error instanceof TeamError) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      throw new TeamError("invalid_checkpoint", message);
+    }
+    workCost = imported.workCost;
+    workCostKnown = imported.workCostKnown;
+    appliedUsageKeys.clear();
+    for (const key of imported.appliedKeys) appliedUsageKeys.add(key);
+    for (const agent of Object.keys(agentUsage)) delete agentUsage[agent];
+    Object.assign(agentUsage, imported.agentUsage);
+    pendingByAgent.clear();
+    for (const [agent, keys] of imported.pendingByAgent) pendingByAgent.set(agent, keys);
+
+    // Fail closed (§11.5 п.3): if the imported checkpoint cannot be written,
+    // no claim and no session may start on top of a spend the next run cannot see.
+    const bootstrap = persistRun("running");
+    if (!bootstrap.ok) {
+      throw new TeamError(
+        "invalid_checkpoint",
+        `cannot write the team checkpoint before the first session: ${bootstrap.error ?? "unknown error"}`,
+      );
+    }
+
+    const initialCap = capDecision({ spent: costNow(), costKnown: runCostKnown(), cap });
+    if (!initialCap.allowed) budget.stop(initialCap.stopReason ?? "cost cap reached");
 
     for (let round = 1; round <= maxRounds; round++) {
       // On the first round an abort still lets the pool mark every ready task
@@ -2722,8 +3343,14 @@ export async function runCodingTeam(
         // there: the record is per task, the history is not thrown away.
         const previous = results.get(task.boardTaskId);
         results.set(task.boardTaskId, { ...result, lead: previous?.lead ?? result.lead });
-        workCost += result.cost ?? 0;
-        if (result.costKnown === false) workCostKnown = false;
+        if (task.flow === "session") {
+          workCost += result.cost ?? 0;
+          if (result.costKnown === false) workCostKnown = false;
+        } else if (result.costKnown === false) {
+          // The stack delta was already applied by reconciliation; only the
+          // unknown flag still propagates.
+          workCostKnown = false;
+        }
         if (result.status === "merged") mergedThisRound += 1;
         options.onProgress?.(
           `task ${task.boardTaskId}: ${result.status}${result.reason ? ` (${result.reason})` : ""}`,
@@ -2903,7 +3530,7 @@ export async function runCodingTeam(
       cost: costNow(),
       leadCost,
       leadCostKnown,
-      costKnown: workCostKnown && leadCostKnown,
+      costKnown: runCostKnown(),
       costCapped: budgetStopped,
     };
     // The final queue count is only known here, after the loop.

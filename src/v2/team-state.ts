@@ -43,6 +43,8 @@ export interface TeamRunSummary {
   leadCost: number;
   leadCostKnown: boolean;
   costCapped: boolean;
+  /** Complete card usage keys already applied to `cost`/`agentUsage`. */
+  appliedUsageKeys?: string[];
 }
 
 export interface TeamRunRecord {
@@ -142,6 +144,19 @@ function assertTeamSummary(summary: unknown): asserts summary is TeamRunSummary 
       value.awaitingSpec < 0
     ) {
       throw new Error("summary.awaitingSpec must be a non-negative integer");
+    }
+  }
+  // Optional for old checkpoints. Absence means "nothing applied yet"; a
+  // present value is the exactly-once ledger and must be a set of strings.
+  if (value.appliedUsageKeys !== undefined) {
+    if (
+      !Array.isArray(value.appliedUsageKeys) ||
+      value.appliedUsageKeys.some((key) => typeof key !== "string")
+    ) {
+      throw new Error("summary.appliedUsageKeys must be an array of strings");
+    }
+    if (new Set(value.appliedUsageKeys).size !== value.appliedUsageKeys.length) {
+      throw new Error("summary.appliedUsageKeys must not contain duplicates");
     }
   }
 }

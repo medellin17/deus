@@ -4,16 +4,18 @@ import path from "node:path";
 
 import type { TaskFlow } from "./board.ts";
 import {
-  appendUsage,
   approveSpec,
   CardCheckpointError,
   CardConflictError,
   cardDirFor,
+  completeUsage,
   readCard,
+  reserveUsage,
   updateCard,
   type CardCheckpoint,
   type CardPhase,
   type CardSnapshot,
+  type CardUsage,
 } from "./card-checkpoint.ts";
 import { formatImplementerBlock, parseImplementerBlock } from "./block.ts";
 import { isStepCostKnown } from "./pricing.ts";
@@ -55,6 +57,7 @@ import {
   validateStackPlan,
   type StackPlan,
 } from "./stack-plan.ts";
+import type { AgentBudget, AgentUsage } from "./registry.ts";
 import type { Executor, CheckCommand, GateResult, PipelineStepDef, StepExecution } from "./types.ts";
 import { formatVerdict, parseVerdict, type Verdict } from "./verdict.ts";
 
@@ -86,11 +89,15 @@ export interface CardStackOptions {
   cardDir: string;
   agents: StackAgents;
   executor: Executor;
-  /** Optional per-step model override used only for usage bookkeeping. */
-  modelFor?: (step: PipelineStepDef) => string;
+  /** The single per-step model resolver; the usage bookkeeping model comes from it. */
+  modelFor: (step: PipelineStepDef) => string;
   /** Base run model when the card has no override. */
   runModel?: string;
   modelExplicit?: boolean;
+  /** Per-agent budget from the run registry; the caller's gate clamps it. */
+  budgetFor?: (agent: string) => AgentBudget | undefined;
+  /** Per-agent spend state the caller's `beforeSession` gate reads. */
+  agentUsage?: Readonly<Record<string, AgentUsage>>;
   /** Live agent models by id; the same source the team preflight validates. */
   agentModels?: Readonly<Record<string, string | undefined>>;
   /** Board card assignee/model overrides; Q5 applies them to the implementer. */
@@ -111,6 +118,19 @@ export interface CardStackOptions {
    */
   isCancelled?: () => boolean;
   onProgress?: (event: CardStackProgress) => void;
+  /** Called after a session's usage entry is completed durably. */
+  onUsageRecorded?: (card: CardCheckpoint) => void;
+  /**
+   * Pre-session budget gate (SPEC §1.4 п.4). Runs before the pending
+   * reservation and before `executor.run`; a denial leaves no ledger entry and
+   * no session. Required when `maxCost` is set.
+   */
+  beforeSession?: (input: {
+    role: string;
+    agent: string;
+    model: string;
+    usageKey: string;
+  }) => { ok: boolean; reason?: string };
   /** Phase 2b guard: any cap is refused before a session until 2c. */
   maxCost?: number;
 }
@@ -137,6 +157,13 @@ export interface CardStackResult {
   error?: string;
   /** Closing evidence for the external submit/finalizer; never written to card.json. */
   closing?: CardStackClosingEvidence;
+  /**
+   * Sum of known complete usage entries added by this invocation; the prior
+   * ledger is not duplicated here. Unknown entries are excluded.
+   */
+  cost?: number;
+  /** True only when the card's whole observed ledger is known. */
+  costKnown: boolean;
 }
 
 export type CardStackProgress =
@@ -187,16 +214,46 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Unknown ≠ 0: a ledger is known only when every entry is complete and known. */
+function ledgerKnown(usage: ReadonlyArray<CardUsage>): boolean {
+  return usage.every((entry) => entry.state === "complete" && entry.costKnown === true);
+}
+
+/** Sum of known complete entries added since `initialUsageCount`. */
+function newKnownCost(usage: ReadonlyArray<CardUsage>, initialUsageCount: number): number {
+  let cost = 0;
+  for (const entry of usage.slice(initialUsageCount)) {
+    if (entry.state === "complete" && entry.costKnown === true) cost += entry.cost ?? 0;
+  }
+  return cost;
+}
+
 function result(
   status: CardStackResultStatus,
   card: CardCheckpoint | undefined,
   error?: string,
   closing?: CardStackClosingEvidence,
 ): CardStackResult {
-  const base: CardStackResult = { status, card };
+  const base: CardStackResult = {
+    status,
+    card,
+    cost: 0,
+    costKnown: card !== undefined && ledgerKnown(card.usage),
+  };
   if (error !== undefined) base.error = error;
   if (closing !== undefined) base.closing = closing;
   return base;
+}
+
+/** Attach the cost of new entries after `dispatch`; knownness is already ledger-wide. */
+function withInvocationCost(
+  outcome: CardStackResult,
+  initialUsageCount: number,
+): CardStackResult {
+  if (outcome.card !== undefined) {
+    outcome.cost = newKnownCost(outcome.card.usage, initialUsageCount);
+  }
+  return outcome;
 }
 
 function blocked(card: CardCheckpoint | undefined, message: string): CardStackResult {
@@ -541,6 +598,9 @@ function validateOptions(options: CardStackOptions): string | undefined {
   if (options.executor === undefined || typeof options.executor.run !== "function") {
     return "executor is required";
   }
+  if (typeof options.modelFor !== "function") {
+    return "modelFor is required";
+  }
   if (options.agents === undefined || !isNonEmpty(options.agents.architect)) {
     return "agents.architect is required";
   }
@@ -552,15 +612,6 @@ function validateOptions(options: CardStackOptions): string | undefined {
 
 function taskText(options: CardStackOptions): string {
   return `${options.task.title}\n\n${options.task.goal}`;
-}
-
-function stepModel(options: CardStackOptions, step: PipelineStepDef, execution: StepExecution): string {
-  return (
-    execution.model ??
-    options.modelFor?.(step) ??
-    step.model ??
-    "unknown"
-  );
 }
 
 /** Executor failures become a failed execution; the ledger still records the attempt. */
@@ -626,41 +677,150 @@ function normalizeResumable(options: CardStackOptions, snapshot: CardSnapshot): 
   return normalized;
 }
 
-function appendSessionUsage(
+/** Model recorded on the pending entry before the session reports its actual model. */
+function reserveModel(options: CardStackOptions, step: PipelineStepDef): string {
+  return options.modelFor(step);
+}
+
+function failedExecution(step: PipelineStepDef, message: string): StepExecution {
+  const now = new Date().toISOString();
+  return {
+    stepId: step.id,
+    agent: step.agent,
+    sessionID: "",
+    status: "failed",
+    text: "",
+    transcript: "",
+    error: message,
+    costKnown: false,
+    startedAt: now,
+    endedAt: now,
+    durationMs: 0,
+    permissionDecisions: [],
+  };
+}
+
+type ReserveOutcome =
+  | { kind: "reserved"; snapshot: CardSnapshot; usageKey: string }
+  | { kind: "stopped"; result: CardStackResult };
+
+/**
+ * Persist the pending entry under the card lock before any paid call. A cancel
+ * that committed first wins; a concurrent writer costs one re-read. The lock is
+ * released before the session starts.
+ */
+function reserveSession(
   options: CardStackOptions,
   snapshot: CardSnapshot,
   step: PipelineStepDef,
-  execution: StepExecution,
   role: string,
+): ReserveOutcome {
+  let expectedFileHash = snapshot.fileHash;
+  for (let attempt = 1; ; attempt++) {
+    let usageKey: string | undefined;
+    let cancelled = false;
+    try {
+      const written = updateCard(
+        options.projectDir,
+        options.stackRun,
+        options.task.id,
+        (card) => {
+          if (card.status === "cancelled") {
+            cancelled = true;
+            return undefined;
+          }
+          const reserved = reserveUsage(card, {
+            role,
+            agent: step.agent,
+            model: reserveModel(options, step),
+            attempt: card.attempt,
+            phase: card.phase,
+          });
+          usageKey = reserved.usageKey;
+          return reserved.card;
+        },
+        { expectedFileHash },
+      );
+      if (cancelled) {
+        const latest =
+          readCard(options.projectDir, options.stackRun, options.task.id) ?? snapshot;
+        return { kind: "stopped", result: result("cancelled", latest.card) };
+      }
+      if (written === undefined || usageKey === undefined) {
+        throw new CardCheckpointError(
+          "invalid_checkpoint",
+          "usage reservation did not write",
+        );
+      }
+      return { kind: "reserved", snapshot: written, usageKey };
+    } catch (error) {
+      if (!(error instanceof CardConflictError) || attempt >= 2) throw error;
+      const current = readCard(options.projectDir, options.stackRun, options.task.id);
+      if (current === undefined) throw error;
+      if (current.card.status === "cancelled") {
+        return { kind: "stopped", result: result("cancelled", current.card) };
+      }
+      expectedFileHash = current.fileHash;
+    }
+  }
+}
+
+/**
+ * Complete the same key after the session. A cancel during the session is
+ * preserved: the re-read card is completed in place, never rewritten to
+ * `running`. A key already complete for this session is an idempotent no-op;
+ * an empty `sessionID` leaves the entry pending.
+ */
+function completeSession(
+  options: CardStackOptions,
+  snapshot: CardSnapshot,
+  usageKey: string,
+  execution: StepExecution,
 ): CardSnapshot {
   if (!isNonEmpty(execution.sessionID)) return snapshot;
-  const mutate = (card: CardCheckpoint): CardCheckpoint =>
-    appendUsage(card, {
-      role,
-      agent: isNonEmpty(execution.agent) ? execution.agent : step.agent,
-      model: stepModel(options, step, execution),
-      sessionId: execution.sessionID,
-      cost: execution.cost,
-      costKnown: isStepCostKnown(execution),
-      attempt: execution.attempt ?? card.attempt,
-      phase: card.phase,
-      state: "complete",
-    });
-
-  // A cancel may commit while the session runs. Appending to the pre-session
-  // snapshot would conflict (or resurrect `running`); instead re-read the
-  // current card and append to it, so `cancelled` and its ledger survive.
+  const sessionId = execution.sessionID;
+  const costKnown = isStepCostKnown(execution);
   let expectedFileHash = snapshot.fileHash;
+
   for (let attempt = 1; ; attempt++) {
     try {
       const written = updateCard(
         options.projectDir,
         options.stackRun,
         options.task.id,
-        mutate,
+        (card) => {
+          const entry = card.usage.find((item) => item.usageKey === usageKey);
+          if (entry === undefined) {
+            throw new CardCheckpointError(
+              "invalid_input",
+              `usageKey ${usageKey} is not reserved on this card`,
+            );
+          }
+          if (entry.state === "complete") {
+            if (entry.sessionId === sessionId) return undefined;
+            throw new CardCheckpointError(
+              "invalid_checkpoint",
+              `usageKey ${usageKey} is already complete for another session`,
+            );
+          }
+          return completeUsage(card, usageKey, {
+            sessionId,
+            cost: execution.cost,
+            costKnown,
+          });
+        },
         { expectedFileHash },
       );
-      return written ?? snapshot;
+      const latest =
+        written ?? readCard(options.projectDir, options.stackRun, options.task.id);
+      if (latest === undefined) {
+        throw new CardCheckpointError(
+          "invalid_checkpoint",
+          "usage completion lost the card",
+        );
+      }
+      options.onUsageRecorded?.(latest.card);
+      return latest;
     } catch (error) {
       if (!(error instanceof CardConflictError) || attempt >= 2) throw error;
       const current = readCard(options.projectDir, options.stackRun, options.task.id);
@@ -668,6 +828,53 @@ function appendSessionUsage(
       expectedFileHash = current.fileHash;
     }
   }
+}
+
+type SessionOutcome =
+  | { kind: "session"; execution: StepExecution; snapshot: CardSnapshot }
+  | { kind: "stopped"; result: CardStackResult };
+
+/**
+ * The single paid-session path for every stack role: pre-session gate → pending
+ * reservation → `executor.run` outside the lock → complete the same key.
+ * A denial or a reserve failure never opens a session.
+ */
+async function sessionWithUsage(
+  options: CardStackOptions,
+  snapshot: CardSnapshot,
+  step: PipelineStepDef,
+  index: number,
+  role: string,
+): Promise<SessionOutcome> {
+  const cancelled = assertNotCancelled(options, snapshot);
+  if (cancelled !== undefined) return { kind: "stopped", result: cancelled };
+
+  const hook = options.beforeSession;
+  if (hook !== undefined) {
+    const usageKey = `${snapshot.card.stackRun}/${snapshot.card.taskId}/${snapshot.card.usage.length + 1}`;
+    const decision = hook({
+      role,
+      agent: step.agent,
+      model: reserveModel(options, step),
+      usageKey,
+    });
+    if (!decision.ok) {
+      const reason = decision.reason ?? "pre-session gate denied the session";
+      return { kind: "session", execution: failedExecution(step, reason), snapshot };
+    }
+  }
+
+  const reserved = reserveSession(options, snapshot, step, role);
+  if (reserved.kind === "stopped") return reserved;
+
+  const execution = await execute(options, step, index);
+  const completed = completeSession(
+    options,
+    reserved.snapshot,
+    reserved.usageKey,
+    execution,
+  );
+  return { kind: "session", execution, snapshot: completed };
 }
 
 function architectStep(options: CardStackOptions): PipelineStepDef {
@@ -778,8 +985,16 @@ async function runDiscover(
   const step = architectStep(options);
   const attempt = card.attempt;
   options.onProgress?.({ type: "discover-start", attempt });
-  const execution = await execute(options, step, card.usage.length);
-  const withUsage = appendSessionUsage(options, normalized, step, execution, "architect");
+  const session = await sessionWithUsage(
+    options,
+    normalized,
+    step,
+    normalized.card.usage.length,
+    "architect",
+  );
+  if (session.kind === "stopped") return session.result;
+  const execution = session.execution;
+  const withUsage = session.snapshot;
   options.onProgress?.({ type: "discover-end", result: execution });
 
   if (options.signal?.aborted) {
@@ -904,8 +1119,16 @@ async function runPlanning(
         card.questions,
       ),
     );
-    const execution = await execute(options, step, card.usage.length);
-    const withUsage = appendSessionUsage(options, current, step, execution, "planner");
+    const session = await sessionWithUsage(
+      options,
+      current,
+      step,
+      current.card.usage.length,
+      "planner",
+    );
+    if (session.kind === "stopped") return session.result;
+    const execution = session.execution;
+    const withUsage = session.snapshot;
     writeAtomic(
       path.join(options.cardDir, `plan-attempt-${number}.md`),
       stepArtifactMarkdown("Plan attempt", number, execution),
@@ -1015,8 +1238,16 @@ async function runPlanReview(
         : "",
     ),
   );
-  const execution = await execute(options, step, card.usage.length);
-  const withUsage = appendSessionUsage(options, current, step, execution, "reviewer");
+  const session = await sessionWithUsage(
+    options,
+    current,
+    step,
+    current.card.usage.length,
+    "reviewer",
+  );
+  if (session.kind === "stopped") return session.result;
+  const execution = session.execution;
+  const withUsage = session.snapshot;
 
   if (options.signal?.aborted) {
     const interrupted = persist(options, withUsage, {
@@ -1400,8 +1631,16 @@ async function runImplementing(
       feedback,
       progress,
     );
-    const execution = await execute(options, step, card.usage.length);
-    const withUsage = appendSessionUsage(options, current, step, execution, "implementer");
+    const session = await sessionWithUsage(
+      options,
+      current,
+      step,
+      current.card.usage.length,
+      "implementer",
+    );
+    if (session.kind === "stopped") return session.result;
+    const execution = session.execution;
+    const withUsage = session.snapshot;
     current = withUsage;
     if (withUsage.card.status === "cancelled") {
       return result("cancelled", withUsage.card);
@@ -1612,8 +1851,16 @@ async function runVerifying(
   const cancelled = assertNotCancelled(options, current);
   if (cancelled !== undefined) return cancelled;
 
-  const execution = await execute(options, step, card.usage.length);
-  const withUsage = appendSessionUsage(options, current, step, execution, "verifier");
+  const session = await sessionWithUsage(
+    options,
+    current,
+    step,
+    current.card.usage.length,
+    "verifier",
+  );
+  if (session.kind === "stopped") return session.result;
+  const execution = session.execution;
+  const withUsage = session.snapshot;
   current = withUsage;
   if (withUsage.card.status === "cancelled") {
     return result("cancelled", withUsage.card);
@@ -1776,8 +2023,16 @@ async function runCardReplan(
     ),
     permissions: stackPermissions("planner"),
   };
-  const planExecution = await execute(options, planStep, card.usage.length);
-  const withPlanUsage = appendSessionUsage(options, current, planStep, planExecution, "planner");
+  const planSession = await sessionWithUsage(
+    options,
+    current,
+    planStep,
+    current.card.usage.length,
+    "planner",
+  );
+  if (planSession.kind === "stopped") return planSession.result;
+  const planExecution = planSession.execution;
+  const withPlanUsage = planSession.snapshot;
   current = withPlanUsage;
   if (withPlanUsage.card.status === "cancelled") {
     return result("cancelled", withPlanUsage.card);
@@ -1848,14 +2103,16 @@ async function runCardReplan(
     ),
     permissions: stackPermissions("reviewer"),
   };
-  const reviewExecution = await execute(options, reviewStep, current.card.usage.length);
-  const withReviewUsage = appendSessionUsage(
+  const reviewSession = await sessionWithUsage(
     options,
     current,
     reviewStep,
-    reviewExecution,
+    current.card.usage.length,
     "reviewer",
   );
+  if (reviewSession.kind === "stopped") return reviewSession.result;
+  const reviewExecution = reviewSession.execution;
+  const withReviewUsage = reviewSession.snapshot;
   current = withReviewUsage;
   if (withReviewUsage.card.status === "cancelled") {
     return result("cancelled", withReviewUsage.card);
@@ -2040,8 +2297,16 @@ async function runClosing(
     const sessionGuard = guardCardDocuments(options, current);
     if (sessionGuard !== undefined) return sessionGuard;
 
-    const execution = await execute(options, step, card.usage.length);
-    const withUsage = appendSessionUsage(options, current, step, execution, "implementer");
+    const session = await sessionWithUsage(
+      options,
+      current,
+      step,
+      current.card.usage.length,
+      "implementer",
+    );
+    if (session.kind === "stopped") return session.result;
+    const execution = session.execution;
+    const withUsage = session.snapshot;
     current = withUsage;
     if (withUsage.card.status === "cancelled") {
       return result("cancelled", withUsage.card);
@@ -2197,14 +2462,18 @@ export async function runCardStack(options: CardStackOptions): Promise<CardStack
   if (invalid !== undefined) {
     return result("failed", undefined, `invalid_input: ${invalid}`);
   }
-  if (options.maxCost !== undefined) {
+  if (options.maxCost !== undefined && options.beforeSession === undefined) {
     let card: CardCheckpoint | undefined;
     try {
       card = readCard(options.projectDir, options.stackRun, options.task.id)?.card;
     } catch {
       card = undefined;
     }
-    return result("failed", card, "cost_not_ready");
+    return result(
+      "blocked",
+      card,
+      "invalid_input: maxCost requires a beforeSession gate before any paid session",
+    );
   }
 
   let expectedDir: string;
@@ -2243,6 +2512,9 @@ export async function runCardStack(options: CardStackOptions): Promise<CardStack
     );
   }
 
+  // Everything after this point may add usage entries; cost counts only those.
+  const initialUsageCount = snapshot.card.usage.length;
+
   try {
     let initialBudget = MIN_PHASE_TRANSITIONS;
     if (snapshot.card.plan !== undefined) {
@@ -2251,7 +2523,10 @@ export async function runCardStack(options: CardStackOptions): Promise<CardStack
         initialBudget = phaseTransitionBudget(pair.plan.cards.length);
       }
     }
-    return await dispatch(options, snapshot, initialBudget);
+    return withInvocationCost(
+      await dispatch(options, snapshot, initialBudget),
+      initialUsageCount,
+    );
   } catch (error) {
     if (error instanceof CardCheckpointError) {
       let card: CardCheckpoint | undefined = snapshot.card;
@@ -2260,10 +2535,13 @@ export async function runCardStack(options: CardStackOptions): Promise<CardStack
       } catch {
         // The checkpoint is already unreadable; return the last known card.
       }
-      return result(
-        error.code === "invalid_input" ? "failed" : "blocked",
-        card,
-        `${error.code}: ${error.message}`,
+      return withInvocationCost(
+        result(
+          error.code === "invalid_input" ? "failed" : "blocked",
+          card,
+          `${error.code}: ${error.message}`,
+        ),
+        initialUsageCount,
       );
     }
     throw error;

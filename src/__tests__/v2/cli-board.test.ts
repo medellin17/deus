@@ -1489,14 +1489,14 @@ void describe("board CLI", () => {
     assert.equal(taskRow(defaultDir, plain).flow, "session");
   });
 
-  void it("rejects bogus and live stack flows before creating a task", () => {
-    for (const flow of ["bogus", "stack", "stack_strict"]) {
+  void it("accepts stack flows and rejects a bogus flow before creating a task", () => {
+    for (const flow of ["stack", "stack_strict"] as const) {
       const dir = tempDir();
       const result = cli([
         "--board-task",
         "add",
         "--board-title",
-        "bad flow",
+        "stack flow",
         "--board-goal",
         "g",
         "--board-flow",
@@ -1504,10 +1504,28 @@ void describe("board CLI", () => {
         "--cwd",
         dir,
       ]);
-      assert.equal(result.code, 1, result.stderr);
-      assert.match(result.stderr, /error: invalid_input: --board-flow/);
-      assert.ok(!fs.existsSync(path.join(dir, ".deus")), ".deus must not be created");
+      assert.equal(result.code, 0, result.stderr);
+      const board = openBoard(dir);
+      const created = board.list({ teamId: mainTeamId(board) })[0];
+      assert.equal(created?.flow, flow);
     }
+
+    const dir = tempDir();
+    const result = cli([
+      "--board-task",
+      "add",
+      "--board-title",
+      "bad flow",
+      "--board-goal",
+      "g",
+      "--board-flow",
+      "bogus",
+      "--cwd",
+      dir,
+    ]);
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /error: invalid_input: --board-flow/);
+    assert.ok(!fs.existsSync(path.join(dir, ".deus")), ".deus must not be created");
   });
 
   void it("rejects --board-flow outside add and set-flow", () => {
@@ -1601,6 +1619,49 @@ void describe("board CLI", () => {
     assert.ok(after);
     assert.equal(after.card.phase, before.card.phase);
     assert.equal(after.card.status, before.card.status);
+  });
+
+  void it("set-flow to stack succeeds from backlog and rejects a non-null stack_run", () => {
+    const dir = tempDir();
+    const board = openBoard(dir);
+    const teamId = mainTeamId(board);
+    const taskId = board.createTask({
+      teamId,
+      title: "session to stack",
+      goal: "g",
+      actor: "lead",
+    }).boardTaskId;
+    board.close();
+
+    const result = cli([
+      "--board-task",
+      "set-flow",
+      "--board-id",
+      taskId,
+      "--board-flow",
+      "stack",
+      "--cwd",
+      dir,
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, new RegExp(`task: ${taskId} flow: stack`));
+    assert.equal(taskRow(dir, taskId).flow, "stack");
+
+    const attached = createAttachedStackTask(dir, "backlog");
+    const rejected = cli([
+      "--board-task",
+      "set-flow",
+      "--board-id",
+      attached.taskId,
+      "--board-flow",
+      "stack",
+      "--cwd",
+      dir,
+    ]);
+    assert.equal(rejected.code, 1, rejected.stderr);
+    assert.match(rejected.stderr, /error: invalid_transition/);
+    assert.equal(taskRow(dir, attached.taskId).flow, "stack");
+    assert.equal(taskRow(dir, attached.taskId).stackRun, attached.stackRun);
   });
 
   void it("reset-stack clears the pointer from backlog and blocked and keeps the old directory", () => {

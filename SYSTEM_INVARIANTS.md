@@ -421,7 +421,9 @@
   **Why:** The graph is an observation and a read should be safe to run next to a live run.
   **Check:** `cli-board.test.ts` `--board-graph` suite; `board-graph.test.ts` `buildTeamGraph`/`renderGraphText`.
 
-## Orchestration C16 — board phase 2b: implementing + external merge
+## Orchestration C16 — board phase 2c: implementing + external merge + cost reconciliation
+
+Phase 2c. The 2b rules below remain in force; 2c adds the pending/complete cost ledger, exactly-once reconciliation, per-agent budget and live stack flow.
 
 - **Rule:** Schema v7 rebuilds `board_tasks` with `flow TEXT NOT NULL DEFAULT 'session' CHECK(flow IN ('session','stack','stack_strict'))` and `stack_run TEXT NULL`; existing rows become `flow='session', stack_run=NULL`, `stack_run` is a `run-…` id and is not unique, and a partial index covers non-NULL values. `SCHEMA_VERSION=7`, one `BEGIN IMMEDIATE`, idempotent via `user_version`, forward-only; v6 read-only does not migrate; v>7 is an error.
   **Why:** `flow` selects the money/session path, so forbidden values must be unrepresentable, and phase-1 boards must stay readable before the first write.
@@ -451,7 +453,7 @@
   **Why:** The 2b point is to finish the internal stack in the same run; a staging stop or a silent external merge on an unfinished card would break the phase contract.
   **Check:** `card-stack.test.ts` "resumes implementing/running and runs the accepted plan to succeeded", "runs 2 cards sequentially to succeeded", "retries the gate and records gateAttempt", "allows exactly one card rework after changes_requested", "escalates a local block to the paid implementer"; `team.test.ts` "C7: plan review pass continues implementing in the same run, board stays running".
 
-- **Rule:** Q5: the board card `assignee`/`model` affect only the implementer. An explicit override always routes to the paid implementer; without an override the stack card kind/role decides local vs paid, and `implementer-local` keeps its own model. An unknown agent/model fails before claim and session. Cost preflight and per-agent budget are not part of 2b.
+- **Rule:** Q5: the board card `assignee`/`model` affect only the implementer. An explicit override always routes to the paid implementer; without an override the stack card kind/role decides local vs paid, and `implementer-local` keeps its own model. An unknown agent/model fails before claim and session. Phase 2c adds cost preflight for the stack roles and the effective implementer before claim and a per-agent `budget` for the mini-stack; the routing rule itself is unchanged.
   **Why:** Routing is a model/cost decision for one role, not a second source of truth for the whole card; failing before claim avoids paid work under an invalid identity.
   **Check:** `card-stack.test.ts` "Q5: board assignee/model affect only the implementer", "card model overrides the agent model and forces the paid implementer", "local implementer still uses implementerLocalModel"; `team.test.ts` "C5: an unknown stack assignee fails before claim without mutations", "C5: an unknown stack model fails before claim without mutations".
 
@@ -475,8 +477,26 @@
   **Why:** A stack card is a unit of work; a shared run must report mixed outcomes instead of collapsing them.
   **Check:** `team.test.ts` "C10: one failing stack card is isolated from a succeeding one".
 
-- **Rule:** In 2b every stack result reported to `team.json` is `costKnown=false`, including a recovery that opens no session; the card ledger is not reconciled and a run that contains stack cards refuses `--max-cost` with `cost_not_ready` before a session. Live CLI still rejects `--board-flow stack|stack_strict` and `set-flow` to stack until 2c; `flow=session` behavior is unchanged.
-  **Why:** `team.json` does not own the card's spend, so a known `$0` would be a lie, and a cap cannot be enforced before reconciliation exists.
-  **Check:** `team.test.ts` "orders the flow guard before the cost guard (n2)"; `card-stack.test.ts` "refuses maxCost before reading or calling the executor", "writes unknown cost as unknown, never zero"; `cli-board.test.ts` `--board-flow` rejection suite; `team.test.ts` "keeps the session path untouched when card-stack is wired".
+- **Rule:** Cost truth for a stack card is `card.json.usage`, a `pending`/`complete` ledger written only by `card-checkpoint`. Every paid session first reserves a unique `usageKey` (`<stackRun>/<taskId>/<n>`) as `pending` — no `sessionId`, no cost, `costKnown=false` — under the card lock before `executor.run`, then completes the same key to `complete` with `sessionId`, cost and `costKnown` after. `pending → complete` is the only transition; a repeat complete for the same session is an idempotent no-op, any other complete is `invalid_checkpoint`, and an empty `sessionID` leaves the entry pending.
+  **Why:** A durable pending reservation makes a crash or cancel visible as unknown instead of a silent `$0`, and completing the same key keeps the ledger exactly-once per session.
+  **Check:** `card-checkpoint.test.ts` pending/complete validation suites; `card-stack.test.ts` "writes unknown cost as unknown, never zero"; `team.test.ts` "keeps a genuine unknown unknown after later known sessions", "treats a pending entry as unknown card knownness".
 
-- **Note:** C16 describes the 2b form. Cost reconciliation/`appliedUsageKeys`, per-agent mini-stack budget, live-CLI `flow=stack|stack_strict` and live smoke remain 2c; they are not implemented or promised by 2b. The gate/merge/accept contract is unchanged and not weakened.
+- **Rule:** Reconciliation is exactly-once: `team.json.summary.appliedUsageKeys` is the set of complete card `usageKey`s already imported into `summary.cost`/`agentUsage`. The field is optional (absence means `[]`); a present value must be a duplicate-free string array, and a malformed value, a duplicate, or an applied key with no matching complete card entry is `invalid_checkpoint`. Each complete key is added once — on a new run via the premise ledger, on resume via the persisted summary, never both — and unknown entries stay unknown (`unknown ≠ $0`). A run's knownness requires every seen entry complete and known and no pending reservation.
+  **Why:** The card, not `team.json`, owns the spend; an idempotent applied-set lets a resumed run see prior money without double-counting it into the cap.
+  **Check:** `team.test.ts` "imports a prior ledger once and skips an applied key", "does not double-count a stack result already reconciled", "resume does not double an applied prior", "rejects appliedUsageKeys that have no matching complete card entry", "refuses a malformed appliedUsageKeys", "reads a legacy team.json without appliedUsageKeys".
+
+- **Rule:** `--max-cost` is an aggregate stop threshold, enforced before each paid session over reconciled work+lead spend and each agent's `budget` (clamped to the cap). The cap sees the prior card ledger; unknown spend stops the run, and a session already selected may overshoot by at most one session, so a hard ceiling is not guaranteed. The live smoke budget `$0.5` is such a stop threshold, not a hard cap.
+  **Why:** A cap can only stop new work; it cannot un-spend a session already in flight, and an unknown price cannot be enforced safely.
+  **Check:** `team.test.ts` "raises the prior card ledger before a session and enforces --max-cost", "allows exact cap equality for the current task but skips the next", "refuses new work when the resumed cost is unknown", "blocks the next task when its agent budget is spent", "counts the prior card ledger in the agent budget".
+
+- **Rule:** Before a stack card is claimed, cost preflight resolves every stack role (architect, planner, reviewer, implementer, verifier, local implementer when selectable) and the effective implementer model; unknown agent/model fails before claim, and with `--max-cost` every such model must have a known price. The per-session gate then re-checks the aggregate cap and the per-agent budget before the pending reservation and session.
+  **Why:** Claiming and then discovering an unknown identity or price would leave a half-started card and burn setup work; failing before claim avoids paid work under an invalid or uncapped identity.
+  **Check:** `team.test.ts` "fails before claim when a stack role model has unknown price and --max-cost is set", "fails before claim when a role model has unknown price", "blocks a role before its session when maxCost is unknown", "checks the effective task model against the cost cap before work".
+
+- **Rule:** Live CLI accepts `flow=stack|stack_strict` for `--board-task add`/`set-flow`; `flow=session` behavior is unchanged. Rollback is the CLI flow gate plus stopping the runtime: the ledger and reconciliation code stays, so disabling live flow never loses existing card evidence.
+  **Why:** The live gate is the only switch that decides whether real money flows through the stack; keeping it separate from the durable ledger makes a rollback a stop, not a data migration.
+  **Check:** `team.test.ts` "keeps the flow guard but does not refuse --max-cost for a stack card"; `cli-board.test.ts` `--board-flow` acceptance suite.
+
+live evidence: 2026-12-09, run-20261209T183435009Z — both cards `done`, total $0.05031453 (known, `costKnown=true`); see `.context/code-verification-report-board-phase2c.md` (Run 2) and `.context/live-smoke-phase2c.log`.
+
+- **Note:** C16 describes the 2c form; the 2b gate/merge/accept contract is unchanged and not weakened. Live-smoke evidence is intentionally deferred to C10, which replaces the stub line above with the actual reference and total.

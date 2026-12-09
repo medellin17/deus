@@ -119,7 +119,8 @@ export interface CardApproval {
 
 export interface CardUsage {
   usageKey: string;
-  sessionId: string;
+  /** Absent or empty while pending: the session does not exist yet. */
+  sessionId?: string;
   role: string;
   agent: string;
   model: string;
@@ -181,18 +182,6 @@ export interface InitCardInput {
   flow: TaskFlow;
   attempt: number;
   worktree?: string;
-}
-
-export interface AppendUsageInput {
-  role: string;
-  agent: string;
-  model: string;
-  sessionId: string;
-  cost?: number;
-  costKnown: boolean;
-  attempt: number;
-  phase: CardPhase;
-  state?: CardUsageState;
 }
 
 export interface WriteCardOptions {
@@ -288,7 +277,7 @@ function validateUsage(usage: unknown, card: { stackRun: string; taskId: string 
     }
     if (seen.has(entry.usageKey)) invalid(`duplicate usageKey ${String(entry.usageKey)}`);
     seen.add(entry.usageKey);
-    for (const field of ["sessionId", "role", "agent", "model", "recordedAt"] as const) {
+    for (const field of ["role", "agent", "model", "recordedAt"] as const) {
       if (!isNonEmptyString(entry[field])) invalid(`usage[${index}].${field} must be non-empty`);
     }
     if (!isCount(entry.attempt) || entry.attempt < 1) {
@@ -299,6 +288,19 @@ function validateUsage(usage: unknown, card: { stackRun: string; taskId: string 
       invalid(`usage[${index}].state is invalid`);
     }
     if (typeof entry.costKnown !== "boolean") invalid(`usage[${index}].costKnown must be boolean`);
+    if (entry.state === "pending") {
+      if (entry.sessionId !== undefined && entry.sessionId !== "") {
+        invalid(`usage[${index}].sessionId must be absent or empty while pending`);
+      }
+      if (entry.cost !== undefined) invalid(`usage[${index}].cost must be absent while pending`);
+      if (entry.costKnown !== false) {
+        invalid(`usage[${index}].costKnown must be false while pending`);
+      }
+      continue;
+    }
+    if (!isNonEmptyString(entry.sessionId)) {
+      invalid(`usage[${index}].sessionId must be non-empty when complete`);
+    }
     if (entry.costKnown) {
       if (
         typeof entry.cost !== "number" ||
@@ -771,8 +773,31 @@ export function initCard(projectDir: string, input: InitCardInput): CardSnapshot
   );
 }
 
-/** Append-only ledger; the key position is derived, never caller-supplied. */
-export function appendUsage(card: CardCheckpoint, input: AppendUsageInput): CardCheckpoint {
+export interface ReserveUsageInput {
+  role: string;
+  agent: string;
+  model: string;
+  attempt: number;
+  phase: CardPhase;
+}
+
+export interface ReserveUsageResult {
+  card: CardCheckpoint;
+  usageKey: string;
+}
+
+export interface CompleteUsageInput {
+  sessionId: string;
+  cost?: number;
+  costKnown: boolean;
+}
+
+/**
+ * Pure ledger transition: appends a `pending` entry with the next positional
+ * key. The caller persists via `updateCard`/`withCardLock`; this helper never
+ * touches the file and never accepts a caller-supplied key, session or cost.
+ */
+export function reserveUsage(card: CardCheckpoint, input: ReserveUsageInput): ReserveUsageResult {
   if (!isNonEmptyString(input.role)) {
     throw new CardCheckpointError("invalid_input", "usage role must be non-empty");
   }
@@ -782,25 +807,48 @@ export function appendUsage(card: CardCheckpoint, input: AppendUsageInput): Card
   if (!isNonEmptyString(input.model)) {
     throw new CardCheckpointError("invalid_input", "usage model must be non-empty");
   }
-  if (!isNonEmptyString(input.sessionId)) {
-    throw new CardCheckpointError("invalid_input", "usage sessionId must be non-empty");
-  }
   if (!isCount(input.attempt) || input.attempt < 1) {
     throw new CardCheckpointError("invalid_input", "usage attempt must be a positive integer");
   }
+  if (!PHASES.includes(input.phase)) {
+    throw new CardCheckpointError("invalid_input", "usage phase is invalid");
+  }
 
+  const usageKey = `${card.stackRun}/${card.taskId}/${card.usage.length + 1}`;
   const entry: CardUsage = {
-    usageKey: `${card.stackRun}/${card.taskId}/${card.usage.length + 1}`,
-    sessionId: input.sessionId,
+    usageKey,
     role: input.role,
     agent: input.agent,
     model: input.model,
     attempt: input.attempt,
     phase: input.phase,
-    costKnown: input.costKnown,
-    state: input.state ?? "complete",
+    costKnown: false,
+    state: "pending",
     recordedAt: new Date().toISOString(),
   };
+  return { card: { ...card, usage: [...card.usage, entry] }, usageKey };
+}
+
+/**
+ * Pure ledger transition: the only allowed update, `pending → complete`.
+ * Keeps `recordedAt`, order and every other entry untouched. A missing key is
+ * `invalid_input`; an entry that is not pending (already completed) is
+ * `invalid_checkpoint`, so a repeated complete is never a success.
+ */
+export function completeUsage(
+  card: CardCheckpoint,
+  usageKey: string,
+  input: CompleteUsageInput,
+): CardCheckpoint {
+  if (!isNonEmptyString(usageKey)) {
+    throw new CardCheckpointError("invalid_input", "usageKey must be non-empty");
+  }
+  if (!isNonEmptyString(input.sessionId)) {
+    throw new CardCheckpointError("invalid_input", "usage sessionId must be non-empty");
+  }
+  if (typeof input.costKnown !== "boolean") {
+    throw new CardCheckpointError("invalid_input", "usage costKnown must be boolean");
+  }
   if (input.costKnown) {
     if (
       typeof input.cost !== "number" ||
@@ -812,9 +860,42 @@ export function appendUsage(card: CardCheckpoint, input: AppendUsageInput): Card
         "costKnown=true requires a finite non-negative cost",
       );
     }
-    entry.cost = input.cost;
+  } else if (input.cost !== undefined) {
+    throw new CardCheckpointError(
+      "invalid_input",
+      "cost must be absent when cost is unknown",
+    );
   }
-  return { ...card, usage: [...card.usage, entry] };
+
+  const index = card.usage.findIndex((entry) => entry.usageKey === usageKey);
+  if (index === -1) {
+    throw new CardCheckpointError(
+      "invalid_input",
+      `usageKey ${usageKey} is not reserved on this card`,
+    );
+  }
+  const current = card.usage[index];
+  if (current.state !== "pending") {
+    throw new CardCheckpointError(
+      "invalid_checkpoint",
+      `usageKey ${usageKey} is already ${current.state}`,
+    );
+  }
+
+  const completed: CardUsage = {
+    ...current,
+    sessionId: input.sessionId,
+    costKnown: input.costKnown,
+    state: "complete",
+  };
+  if (input.costKnown) {
+    completed.cost = input.cost;
+  } else {
+    delete completed.cost;
+  }
+  const usage = card.usage.slice();
+  usage[index] = completed;
+  return { ...card, usage };
 }
 
 function readSpecBytes(cardDir: string): Buffer {

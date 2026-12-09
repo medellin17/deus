@@ -587,7 +587,7 @@ runner сохраняет SPEC/PLAN, а reviewer/verifier получают read-
 и `awaiting_spec` — человеческая пауза: карточка ждёт спецификацию, а не исполнителя,
 и `--team-run` её не берёт.
 У задачи есть `flow`: `session` (по умолчанию, прежний путь team) или
-`stack`/`stack_strict` (внутренний mini-stack, phase 2b). `flow=session` не получает
+`stack`/`stack_strict` (mini-stack, phase 2b–2c). `flow=session` не получает
 `stack_run` и `card.json`.
 `running → done` запрещён: результат обязан пройти `review`, а в `done` задачу переводит
 только пройденный gate (`verification.status = passed`). Доска сама проверки не запускает:
@@ -668,9 +668,8 @@ deus --board-task spec-ready --board-id bt-…
 deus --board-task reset-stack --board-id bt-…
 ```
 
-`--board-flow` допустим только с `add`/`set-flow`. В live-CLI разрешён только
-`session`; `stack`/`stack_strict` отклоняются с `invalid_input` до cost-гейта 2c
-(внутренние тесты создают такие карточки через Board API). `set-flow` меняет
+`--board-flow` допустим только с `add`/`set-flow` и принимает `session|stack|stack_strict`;
+live-CLI включает все три flow. `set-flow` меняет
 flow только у `backlog`-задачи с `stack_run=NULL`; `card.json` проверяется лишь для
 текущего `stack_run`, поэтому после `reset-stack` старый evidence-card не мешает, а без
 текущей карточки команда проходит; иначе — `invalid_transition`. `add` без флага создаёт `flow=session`.
@@ -713,15 +712,16 @@ exit 0; битый card — `stack: invalid`, тоже warning и exit 0. `appro
 (`note [actor, дата]: текст`). Если в команде только `awaiting_spec`-задачи,
 печатается только блок `awaiting spec`; `(no tasks)` — только когда задач нет вообще.
 
-### Stack-карточки: `flow`, `card.json` и resume (phase 2b)
+### Stack-карточки: `flow`, `card.json` и resume (phase 2c)
 
 Stack-карточка — обычная задача доски с `flow=stack|stack_strict`; `--team-run`
 делает claim, worktree и `start`, а дальше фазы mini-stack ведёт `card-stack`.
-Phase 2b проходит путь `discover → planning → plan_review → implementing →
+Phase 2c проходит путь `discover → planning → plan_review → implementing →
 verifying → closing` и отдаёт закрытую карточку внешнему пути team:
 `commitWorktree` → `mergeBranch` → post-merge gate → `submit` → `accept`.
-Staging-останова больше нет; cost reconciliation и live-CLI `flow=stack` —
-2c.
+Staging-останова больше нет; live-CLI `flow=stack|stack_strict` включён, а
+стоимость сходится через pending/complete ledger, `appliedUsageKeys`,
+per-agent budget и агрегатный cap (см. «Стоимость»).
 
 Checkpoint лежит в `.deus/runs/<stackRun>/<taskId>/`:
 `card.json`, `SPEC.md`, `PLAN.md`, `plan.json`, discover/plan/plan-review артефакты.
@@ -794,7 +794,9 @@ implementer без изменений — `failed` (кроме rework/escalation
 
 **Q5.** `assignee` и `model` карточки влияют только на implementer; явный override
 всегда ведёт в paid, без override local/paid решает stack-роль. Неизвестный
-агент/модель — ошибка до claim и сессии. Cost-preflight и per-agent budget — 2c.
+агент/модель — ошибка до claim и сессии. Cost-preflight ролей и effective
+implementer, а также per-agent budget mini-stack входят в 2c и проверяются до
+claim/сессии.
 
 **Resume.** Worktree, branch и base карточки durable: при живом worktree и том же
 attempt resume идёт с `currentCard` (stack `retry` сохраняет attempt — D1); при
@@ -824,11 +826,18 @@ or reset»), а не в `review`.
 валит соседнюю; упавшая остаётся `blocked`, успешная получает `done`, прогон
 возвращает exit 2, `team.json` отражает обе.
 
-**Стоимость.** Ledger сессий пишется в `card.json.usage`, но и в 2b не сходится с
-`team.json`, поэтому результат любой stack-карточки (включая recovery без сессии)
-несёт `costKnown=false`; неизвестное не выдаётся за `$0`. Прогон, в котором есть
-stack-карточки, вместе с `--max-cost` отклоняется (`cost_not_ready`); cost
-reconciliation, `appliedUsageKeys` и per-agent budget — 2c.
+**Стоимость.** Ledger сессий — `card.json.usage` с состояниями `pending`/`complete`:
+перед платной сессией резервируется уникальный `usageKey`
+(`<stackRun>/<taskId>/<n>`) как `pending` (без `sessionId`), после неё тот же ключ
+переходит в `complete` с `sessionId` и стоимостью. `pending → complete` —
+единственный переход, повторный complete той же сессии идемпотентен, чужой —
+`invalid_checkpoint`; неизвестное не выдаётся за `$0`.
+`team.json.summary.appliedUsageKeys` — exactly-once набор уже схлопнутых
+complete-ключей (отсутствие = `[]`, битый/дубликат = `invalid_checkpoint`),
+поэтому прошлый ledger входит в cap ровно один раз. `--max-cost` — агрегатный
+порог остановки: проверяется перед каждой платной сессией над
+`workCost + leadCost` и per-agent `budget`; unknown-трата останавливает прогон;
+перелёт одной сессии возможен, жёсткий потолок не обещается.
 
 ### Граф: `--board-graph`
 
@@ -1275,10 +1284,14 @@ opencode-go/hy4-flash-free#high
 после текущей операции unknown или `knownSpent > cap` — fail; точное равенство разрешает
 завершить текущий gate/merge. `--no-max-cost` явно отключает cap из `deus.json`/CLI.
 
-В phase 2b ledger stack-карточки (`card.json.usage`) ещё не сходится с `team.json`,
-поэтому любой её результат отдаётся как `costKnown=false`, а `--max-cost` на
-stack-карточке отклоняется `cost_not_ready`. Reconciliation, `appliedUsageKeys` и
-per-agent budget mini-stack остаются 2c — в 2b они не включены.
+В phase 2c ledger stack-карточки (`card.json.usage`) сходится с `team.json` через
+pending/complete-записи и exactly-once `appliedUsageKeys`: новый complete-ключ
+добавляет стоимость в `summary.cost`/`agentUsage` один раз, прошлый ledger виден
+cap-гейту, отсутствие/дубликат ключей — `invalid_checkpoint`. Unknown-запись
+остаётся `unknown`, а не `$0`. `--max-cost` — порог остановки: новая платная сессия
+не стартует при известной трате ≥ cap, unknown останавливает прогон; возможен
+перелёт одной сессии. Per-agent budget mini-stack входит в 2c и проверяется до
+claim/сессии.
 
 ## Границы доверия
 
@@ -1316,10 +1329,10 @@ per-agent budget mini-stack остаются 2c — в 2b они не включ
 
 - Планировщик недетерминирован: два запуска на одну задачу дадут разные планы.
 - Нет параллельных шагов и DAG: шаги идут строго по очереди.
-- Phase 2b: stack-карточка проходит implementing/verifying/closing и внешний
-  commit/merge/post-gate/submit/accept; `done` только после passed-гейта. Cost
-  reconciliation, `appliedUsageKeys`, per-agent budget и live-CLI
-  `flow=stack|stack_strict` остаются 2c и сейчас выключены.
+- Stack-карточка проходит implementing/verifying/closing и внешний
+  commit/merge/post-gate/submit/accept; `done` только после passed-гейта.
+  Cost идёт через pending/complete ledger и агрегатный cap: жёсткий потолок
+  `--max-cost` не гарантируется, возможен перелёт одной сессии.
 - Сравнение с baseline — эвристика: идентичный нераспознанный вывод считается pre-existing, изменившийся — падением. Нестандартный reporter может дать ложное падение, но не ложный зелёный. Timeout любого check — всегда провал. Fatal-сравнение построчное: изменившееся сообщение pre-existing ошибки считается новым fatal.
 - Checks, создавшие неигнорируемые файлы вне конфликтов, блокируют авто-мерж — by design.
 - Permission-запрос, на который reply не удался 5 раз, остаётся без ответа и ждёт step timeout.

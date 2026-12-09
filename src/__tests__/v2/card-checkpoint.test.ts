@@ -7,7 +7,6 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 
 import {
-  appendUsage,
   approveSpec,
   cardDirFor,
   cardFile,
@@ -15,8 +14,10 @@ import {
   CardCheckpointError,
   CardConflictError,
   cardLockPath,
+  completeUsage,
   initCard,
   readCard,
+  reserveUsage,
   updateCard,
   validateCard,
   withCardLock,
@@ -25,6 +26,7 @@ import {
   type CardPhase,
   type CardStatus,
   type CardSnapshot,
+  type CardUsage,
 } from "../../v2/card-checkpoint.ts";
 
 const STACK_RUN = "run-abc123";
@@ -129,6 +131,34 @@ function card2aFixture(): Record<string, unknown> {
     createdAt: at,
     updatedAt: at,
   };
+}
+
+/** A schema-valid pending entry; complete fields are added per test. */
+function pendingEntry(overrides: Partial<CardUsage> = {}): CardUsage {
+  return {
+    usageKey: `${STACK_RUN}/${TASK_ID}/1`,
+    role: "architect",
+    agent: "architect",
+    model: "provider/model",
+    attempt: 1,
+    phase: "discover",
+    costKnown: false,
+    state: "pending",
+    recordedAt: new Date(0).toISOString(),
+    ...overrides,
+  };
+}
+
+/** A discover card: no approval/plan/spec required, so usage rules stand alone. */
+function discoverCard(overrides: Partial<CardCheckpoint> = {}): CardCheckpoint {
+  return validCard({
+    phase: "discover",
+    status: "running",
+    approval: undefined,
+    plan: undefined,
+    spec: undefined,
+    ...overrides,
+  });
 }
 
 function expectInvalidCheckpoint(fn: () => unknown): void {
@@ -749,72 +779,173 @@ describe("2b progress fields and 2a compatibility", () => {
   });
 });
 
-describe("appendUsage", () => {
-  it("appends with a derived sequential key and never mutates the input", () => {
-    const card = validCard({ phase: "discover", status: "running", approval: undefined, plan: undefined, spec: undefined });
-    const first = appendUsage(card, {
-      role: "architect",
-      agent: "architect",
-      model: "provider/model",
+describe("pending/complete ledger", () => {
+  const reserveInput = {
+    role: "architect",
+    agent: "architect",
+    model: "provider/model",
+    attempt: 1,
+    phase: "discover" as CardPhase,
+  };
+
+  it("accepts a pending usage entry without sessionId", () => {
+    const card = discoverCard({ usage: [pendingEntry()] });
+    validateCard(card);
+    assert.strictEqual(card.usage[0]?.state, "pending");
+    assert.strictEqual(card.usage[0]?.sessionId, undefined);
+    assert.strictEqual(card.usage[0]?.costKnown, false);
+  });
+
+  it("rejects a complete entry without sessionId", () => {
+    expectInvalidCheckpoint(() =>
+      validateCard(
+        discoverCard({
+          usage: [pendingEntry({ state: "complete", costKnown: false })],
+        }),
+      ),
+    );
+    // An empty string is not a session either.
+    expectInvalidCheckpoint(() =>
+      validateCard(
+        discoverCard({
+          usage: [pendingEntry({ state: "complete", costKnown: false, sessionId: "" })],
+        }),
+      ),
+    );
+  });
+
+  it("rejects a pending entry that carries cost", () => {
+    expectInvalidCheckpoint(() =>
+      validateCard(discoverCard({ usage: [pendingEntry({ cost: 0 })] })),
+    );
+  });
+
+  it("rejects costKnown=true without cost", () => {
+    expectInvalidCheckpoint(() =>
+      validateCard(
+        discoverCard({
+          usage: [
+            pendingEntry({ state: "complete", costKnown: true, sessionId: "ses_1" }),
+          ],
+        }),
+      ),
+    );
+  });
+
+  it("completes the same key exactly once", () => {
+    const reserved = reserveUsage(discoverCard(), reserveInput);
+    assert.strictEqual(reserved.usageKey, `${STACK_RUN}/${TASK_ID}/1`);
+    const pending = reserved.card.usage[0];
+    assert.ok(pending);
+    assert.strictEqual(pending.state, "pending");
+    assert.ok(!("sessionId" in pending));
+    assert.ok(!("cost" in pending));
+
+    const completed = completeUsage(reserved.card, reserved.usageKey, {
       sessionId: "ses_1",
       cost: 0.5,
       costKnown: true,
-      attempt: 1,
-      phase: "discover",
     });
-    const second = appendUsage(first, {
-      role: "planner",
-      agent: "planner",
-      model: "provider/model",
-      sessionId: "ses_2",
-      costKnown: false,
-      attempt: 1,
-      phase: "discover",
-    });
+    validateCard(completed);
+    assert.strictEqual(completed.usage.length, 1);
+    const entry = completed.usage[0];
+    assert.ok(entry);
+    assert.strictEqual(entry.state, "complete");
+    assert.strictEqual(entry.sessionId, "ses_1");
+    assert.strictEqual(entry.cost, 0.5);
+    assert.strictEqual(entry.costKnown, true);
+    assert.strictEqual(entry.recordedAt, pending.recordedAt);
+
+    expectInvalidCheckpoint(() =>
+      completeUsage(completed, reserved.usageKey, {
+        sessionId: "ses_2",
+        cost: 0.5,
+        costKnown: true,
+      }),
+    );
+    expectInvalidInput(() =>
+      completeUsage(completed, `${STACK_RUN}/${TASK_ID}/9`, {
+        sessionId: "ses_2",
+        cost: 0.5,
+        costKnown: true,
+      }),
+    );
+  });
+
+  it("does not append usage without a reservation", () => {
+    const card = discoverCard();
     assert.strictEqual(card.usage.length, 0);
+
+    expectInvalidInput(() =>
+      completeUsage(card, `${STACK_RUN}/${TASK_ID}/1`, {
+        sessionId: "ses_1",
+        cost: 0.5,
+        costKnown: true,
+      }),
+    );
+    assert.strictEqual(card.usage.length, 0);
+
+    const reserved = reserveUsage(card, reserveInput);
+    assert.strictEqual(reserved.card.usage.length, 1);
+    assert.strictEqual(reserved.card.usage[0]?.state, "pending");
+    assert.strictEqual(card.usage.length, 0);
+  });
+
+  it("allocates a new key after a pending retry", () => {
+    const first = reserveUsage(discoverCard(), reserveInput);
+    const retry = reserveUsage(first.card, reserveInput);
+    assert.strictEqual(first.usageKey, `${STACK_RUN}/${TASK_ID}/1`);
+    assert.strictEqual(retry.usageKey, `${STACK_RUN}/${TASK_ID}/2`);
     assert.deepStrictEqual(
-      second.usage.map((entry) => entry.usageKey),
+      retry.card.usage.map((entry) => entry.usageKey),
       [`${STACK_RUN}/${TASK_ID}/1`, `${STACK_RUN}/${TASK_ID}/2`],
     );
-    assert.strictEqual(second.usage[0]?.cost, 0.5);
-    assert.strictEqual(second.usage[0]?.costKnown, true);
-    assert.strictEqual(second.usage[1]?.cost, undefined);
-    assert.strictEqual(second.usage[1]?.costKnown, false);
-    assert.strictEqual(second.usage[1]?.state, "complete");
-    validateCard(second);
+    assert.ok(retry.card.usage.every((entry) => entry.state === "pending"));
+    validateCard(retry.card);
   });
 
-  it("does not turn an unknown cost into zero", () => {
-    const card = validCard({ phase: "discover", status: "running", approval: undefined, plan: undefined, spec: undefined });
-    const next = appendUsage(card, {
-      role: "architect",
-      agent: "architect",
-      model: "provider/model",
-      sessionId: "ses_1",
-      cost: 0.25,
-      costKnown: false,
-      attempt: 1,
-      phase: "discover",
-    });
-    assert.strictEqual(next.usage[0]?.cost, undefined);
-    assert.ok(!("cost" in (next.usage[0] as object)));
-    assert.strictEqual(next.usage[0]?.costKnown, false);
+  it("keeps the 2a fixture readable", () => {
+    const dir = project();
+    writeRawCard(dir, card2aFixture());
+    const snapshot = readCard(dir, STACK_RUN, TASK_ID);
+    assert.ok(snapshot);
+    assert.strictEqual(snapshot.card.usage.length, 1);
+    assert.strictEqual(snapshot.card.usage[0]?.state, "complete");
+    assert.strictEqual(snapshot.card.usage[0]?.sessionId, "ses_1");
+    assert.strictEqual(snapshot.card.usage[0]?.cost, 0.0123);
+    assert.strictEqual(snapshot.card.version, 1);
   });
 
-  it("rejects costKnown=true without a finite non-negative cost", () => {
-    const card = validCard({ phase: "discover", status: "running", approval: undefined, plan: undefined, spec: undefined });
-    const base = {
-      role: "architect",
-      agent: "architect",
-      model: "provider/model",
-      sessionId: "ses_1",
-      costKnown: true,
-      attempt: 1,
-      phase: "discover" as CardPhase,
-    };
-    for (const cost of [undefined, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
-      expectInvalidInput(() => appendUsage(card, { ...base, cost }));
-    }
+  it("preserves unknown fields across reserve/complete", () => {
+    const dir = project();
+    writeCard(dir, discoverCard(), { expectFileHash: undefined });
+    const file = snapshotFile(dir);
+    const raw = JSON.parse(fs.readFileSync(file, "utf-8")) as Record<string, unknown>;
+    raw.futureField = { keep: true };
+    fs.writeFileSync(file, `${JSON.stringify(raw, null, 2)}\n`, "utf-8");
+
+    const snapshot = readCard(dir, STACK_RUN, TASK_ID);
+    assert.ok(snapshot);
+    const written = updateCard(
+      dir,
+      STACK_RUN,
+      TASK_ID,
+      (card) => {
+        const reserved = reserveUsage(card, reserveInput);
+        return completeUsage(reserved.card, reserved.usageKey, {
+          sessionId: "ses_1",
+          costKnown: false,
+        });
+      },
+      { expectedFileHash: snapshot.fileHash },
+    );
+    assert.ok(written);
+    assert.deepStrictEqual(written.card.futureField, { keep: true });
+    assert.strictEqual(written.card.usage[0]?.state, "complete");
+    assert.strictEqual(written.card.usage[0]?.costKnown, false);
+    const onDisk = JSON.parse(fs.readFileSync(file, "utf-8")) as Record<string, unknown>;
+    assert.deepStrictEqual(onDisk.futureField, { keep: true });
+    assert.strictEqual(onDisk.version, 1);
   });
 });
 

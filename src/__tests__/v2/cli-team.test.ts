@@ -290,7 +290,7 @@ void describe("team-run CLI guards", () => {
     );
   });
 
-  void it("refuses a stack card because the live CLI has no stack runtime in 2a", () => {
+  void it("rejects an unknown selected task before any live client call", () => {
     const dir = makeRepo();
     fs.writeFileSync(
       path.join(dir, "deus.json"),
@@ -313,9 +313,21 @@ void describe("team-run CLI guards", () => {
     });
     board.close();
 
-    const result = cli(["--team-run", "--team-name", "coding", "--cwd", dir]);
+    // Hermetic: the stack selection is validated from the board before the
+    // live client is created, so this never opens a session even when global
+    // stack roles exist.
+    const result = cli([
+      "--team-run",
+      "--team-name",
+      "coding",
+      "--team-tasks",
+      "bt-ghost",
+      "--cwd",
+      dir,
+    ]);
     assert.equal(result.code, 1);
-    assert.match(result.stderr, /error: invalid_input: flow=stack disabled in this build/);
+    assert.match(result.stderr, /task bt-ghost is not in this team/);
+    assert.doesNotMatch(result.stderr, /flow=stack disabled/);
 
     const after = openBoard(dir);
     const taskAfter = after.getTask(task.boardTaskId);
