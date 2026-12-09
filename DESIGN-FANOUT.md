@@ -1,204 +1,245 @@
 # Deus: параллельный fan-out (режимы A/B/C)
 
-> Статус: **дизайн-заметка, кода нет.**
+> Статус: **дизайн-заметка, кода нет.** Ревью 2026-12-09: 4 Critical / 10 Major
+> учтены (см. §12 «Что исправлено после ревью»).
 > Дата: 2026-12-09.
 > Решение: нужны все три режима — A (read-only review/verify), B (best-of-N план),
-> C (параллельная реализация); это независимые opt-in режимы, которые можно
-> миксовать.
-> Связанные документы: [`DESIGN-LONG-HORIZON.md`](DESIGN-LONG-HORIZON.md) §8 (DAG),
-> [`DESIGN-BOARD-IDEAS.md`](DESIGN-BOARD-IDEAS.md) (board ↔ stack),
-> [`DESIGN-CONDUCTOR-MODE.md`](DESIGN-CONDUCTOR-MODE.md) (LLM-дирижёр — отдельно),
-> [`src/v2/README.md`](src/v2/README.md) (канон V2),
-> [`SYSTEM_INVARIANTS.md`](SYSTEM_INVARIANTS.md).
+> C (параллельная реализация); независимые opt-in режимы, которые можно миксовать.
+> Связанные: [`DESIGN-LONG-HORIZON.md`](DESIGN-LONG-HORIZON.md) §8,
+> [`DESIGN-BOARD-IDEAS.md`](DESIGN-BOARD-IDEAS.md),
+> [`DESIGN-CONDUCTOR-MODE.md`](DESIGN-CONDUCTOR-MODE.md),
+> [`SYSTEM_INVARIANTS.md`](SYSTEM_INVARIANTS.md), [`src/v2/README.md`](src/v2/README.md).
 
 ## 1. Задача
 
-Прогнать одну фазу не одним агентом, а несколькими параллельно и свести результат
+Прогнать одну фазу несколькими агентами параллельно и свести результат
 детерминированно:
 
-- **A** — 2–3 ревьюера/верификатора на узкие области или углы, глубина вместо
-  ширины одного прохода.
-- **B** — 2–3 планера, из N планов выбрать/собрать один.
-- **C** — несколько исполнителей для скорости, только там, где это не мешает.
+- **A** — 2–3 ревьюера/верификатора на узкие области или углы.
+- **B** — 2–3 планера: из N планов получить один.
+- **C** — несколько исполнителей, только там, где это не мешает.
 
-Режимы независимы: можно включить любой один, любой набор или все. Цель —
-качество и глубина (A, B) и скорость (C) без потери воспроизводимости V2.
+## 2. Что уже есть (ПОДТВЕРЖДЕНО по коду)
 
-## 2. Что уже есть (ПОДТВЕРЖДЕНО по коду/докам)
-
-| Кирпич | Где | Что даёт |
+| Кирпич | Где | Что реально даёт |
 |---|---|---|
-| Read-only многоузловой прогон | `src/v2/swarm.ts` | несколько сессий, JSON-узел `continue/handoff/final`, `deny edit/shell/subagent`, дерево не меняется |
-| Параллельные change-карточки | `team.ts:84-85` (`DEFAULT_MAX_PARALLEL=3`, `MAX_PARALLEL=8`) | свой worktree на карточку, serial `mergeLock`, post-merge gate |
-| Стек | `stack.ts`, `card-stack.ts` | линейная цепочка `architect→planner→reviewer→implementer→verifier`, один worktree, `1..8` карточек (`stack-plan.ts:4`) |
-| Строгий вердикт | `verdict.ts:83` | один JSON-объект, fail-closed, `verdict/defect/findings/evidence` |
-| Два слоя DAG | `DESIGN-LONG-HORIZON.md` §8.1 | Pipeline DAG — только read-only; Board DAG — change в своих worktree |
+| Stack с вердиктами | `stack.ts`, `card-stack.ts` | фазы `plan_review` и `verify` уже парсят strict verdict (`parseVerdict` только в `stack.ts:1658,2006,2112`, `card-stack.ts:1269,1886,2137`); overlay read-only (`stackPermissions("reviewer"|"verifier")` → `READ_ONLY_RULES`, `roles.ts:30`) |
+| Параллельные change-карточки | `team.ts:84-85` | `DEFAULT_MAX_PARALLEL=3`, `MAX_PARALLEL=8`, свой worktree на задачу, serial `mergeLock`, post-merge gate на HEAD |
+| Swarm | `swarm.ts:589-624` | **последовательные** read-only узлы (один `executor.run` за итерацию, `maxIterations`), JSON-отчёт; переиспользуемы `READ_ONLY_RULES`, `gitFingerprint`, sweep артефактов |
+| План | `stack-plan.ts` | `StackPlan { goal, cards[] }`, `MAX_CARDS=8`; карточка: `id/title/why/what/how/dependsOn/degradation/checks/rollback/kind?` — **нет** `acceptance`/`risks`/`workspace` |
+| Строгий вердикт | `verdict.ts:83` | один JSON-объект, fail-closed; `pass`→`none`, `changes_requested`→`code|plan|spec`, `blocked`→`code|spec|environment` |
 
-Чего нет: fan-out как режима пайплайна, fan-in-правил, best-of-N выбора и
-внутрикарточного разделения на непересекающиеся области.
+Чего **нет** в коде (важно): Pipeline DAG (кирпич 2) не реализован — `pipeline.ts`
+последовательный цикл, параллельного executor/join нет; `PlanNode.workspace.allow/deny`
+из §8.2 — только дизайн; `AgentWorkspace` = `inherit|read-only|path`, где `path`
+лишь меняет cwd (`workspace.ts:38-69`), а не границу записи.
 
-## 3. Общая модель: fan-out + fan-in
+## 3. Хост режимов
 
-Любой режим — это **N параллельных сессий одной фазы** и **один детерминированный
-fan-in**:
+Режимы не живут в несуществующем слое.
+
+| Режим | Хост | Почему |
+|---|---|---|
+| **A** | **stack**: фазы `plan_review` и `verify` | там уже strict verdict + read-only overlay; N сессий внутри фазы |
+| **B** | **stack**: фаза planning | `plan.json`/hash и `planRework` уже там |
+| **C** | **team/board**: отдельный run kind | change-параллель уже в `--team-run` (свой worktree, serial merge); склеить нельзя (`cli.ts:672-687`: `--team-run` несовместим с `--pipeline`) |
+
+Pipeline DAG — будущий слой (`DESIGN-LONG-HORIZON.md` §8, кирпич 2), в этом
+документе не хост. Если A/B позже переедут в него — отдельный SPEC.
+
+## 4. Общая модель: fan-out + fan-in
 
 ```text
-fan-out:  N × ExecuteStep(role, partition/seed)  ──┐
-                                                    ├─► fan-in (чистая функция в коде)
-fan-in:   validated JSON от каждого узла      ─────┘        └─► один артефакт
+fan-out:  N × ExecuteStep(role, partition|seed)  ──┐
+                                                    ├─► fan-in = чистая функция в коде
+fan-in:   validated JSON от каждого узла      ─────┘        └─► один валидный артефакт
 ```
 
-Правила, общие для A/B/C:
+- **N и seed задаёт человек** (флаг/конфиг), не LLM.
+- **fan-in — код.** Модели дают только strict JSON; сведение/дедуп/выбор —
+  детерминированная функция, проходящая `parseVerdict`/валидацию схемы.
+- **N ограничен** (`n ∈ 1..5`, дефолт 1 = выкл); с team-`maxParallel` (≤8) не
+  смешивать (см. §9).
+- **Бюджет:** preflight **всех** сессий фазы (N + fan-in-агент) до первой сессии;
+  лимит проверяется между волнами; unknown cost — fail-closed.
+- **Partial fail:** невалидный JSON/таймаут узла → узел `failed`, фаза не
+  становится `pass` (см. таблицу A).
+- **Hash guard:** SHA-256 артефакта до и после fan-out; fingerprint дерева как в
+  swarm — обязательный evidence (§10).
+- **Checkpoint:** состояние по id узла, `*.attempt-N`; resume пропускает
+  `succeeded`, повторяет `interrupted` (`DESIGN-LONG-HORIZON.md` §8.4).
 
-- **N и seed задаёт человек** (флаг/конфиг), не LLM. LLM не решает «размножиться» —
-  это `DESIGN-CONDUCTOR-MODE.md`, другой режим.
-- **fan-in — код, не модель.** Модели возвращают только строгий JSON; сведение,
-  дедуп и консенсус детерминированы и тестируются.
-- **N ограничен** (`n ∈ 1..5`, по умолчанию 1 = выключено): §8.6 запрещает
-  неограниченный fan-out.
-- **Бюджет:** preflight всех N моделей до первой сессии; проверка лимита между
-  волнами, а не внутри узла.
-- **Partial fail:** невалидный JSON/таймаут одного узла — узел `failed`, а не
-  «догадка»; фаза не становится `pass` из-за большинства, если правило этого не
-  разрешает (см. A).
-- **Resume:** состояние по `id` узла (`step-<id>-attempt-N`), как в §8.4.
+## 5. Режим A — read-only fan-out в stack
 
-## 4. Режим A — read-only fan-out (review/verify)
+**Что.** N ревьюеров (`plan_review`) или N верификаторов (`verify`) над одним
+артефактом; деление `area` (по карточкам/файлам) или `angle` (spec-контракт,
+регрессии, состояние/гонки, безопасность).
 
-**Что.** N ревьюеров или верификаторов над одним артефактом (план или дифф).
-Деление — по областям (`area`) или по углам (`angle`).
+**Host.** `stack.ts` фазы review/verify; read-only overlay, `gate evidence` даёт
+runner, узел не запускает изменяющих команд.
 
-- `area`: карточки/модули/файлы; каждый смотрит свой срез.
-- `angle`: spec-контракт, регрессии, состояние/гонки, безопасность; каждый смотрит
-  весь дифф под своим углом.
+**Fan-in — полная функция (агрегат обязан проходить `parseVerdict`):**
 
-**Где.** Pipeline DAG (`analyze`): один worktree, read-only overlay
-(`SYSTEM_INVARIANTS.md:110`), `join: synthesize` (§8.2). Для верификатора
-`gate evidence` по-прежнему даёт runner; узел не запускает изменяющих команд.
-
-**Fan-in.**
-
-- Findings: объединить, дедуп по `(file, line, problem)`, severity = максимум.
-- Вердикт: `blocked` любого узла с `defect: code|spec` → `blocked`; иначе любой
-  `changes_requested` → `changes_requested`; иначе все `pass` → `pass`.
-- `environment` одного узла не блокирует, если другой узел дал независимый evidence
-  (та же логика, что в gemini-skills S7).
-- Свести в один JSON-вердикт + `fanout.md` (кто какой срез смотрел, что нашёл).
-
-**Риск/цена.** N× стоимость; дубли находок (лечится дедупом); расхождение
-вердиктов (лечится fail-closed-правилом). Это самый безопасный режим.
-
-**DoD.** 3 ревьюера и 3 верификатора на фикстуре; свод детерминирован (один и тот
-же вход → один выход); правило «any blocked → blocked» покрыто тестом; стоимость
-по узлу; дерево не меняется.
-
-## 5. Режим B — best-of-N план
-
-**Что.** N планеров независимо дают N кандидатов плана, затем выбор или синтез в
-один `PLAN.md`.
-
-**Варианты выбора (решить до SPEC):**
-
-| Вариант | Плюс | Минус |
+| Исход узлов | Aggregate | Defect |
 |---|---|---|
-| Судья-агент (structured scores) | один проход, машинно | субъективность, нужен tie-break |
-| Турнир/попарно | меньше предвзятости | дороже, нестабильно |
-| Синтез-merge (planner + reviewer) | берёт лучшее из N | может раздуть план |
-| Человек выбирает | максимальный контроль | останавливает прогон |
+| все `pass` | `pass` | `none` |
+| любой `blocked` | `blocked` | precedence §5.1 |
+| любой `changes_requested` (и нет `blocked`) | `changes_requested` | precedence §5.1 |
+| любой узел `failed` (invalid JSON / timeout) | фаза `failed` | — (fail-closed) |
+| покрытие неполное (area: узел не отработал) | `blocked` | `environment` |
 
-**Fan-in.** Кандидаты — строгий JSON (`cards[]`, acceptance, риски). Судья
-возвращает `{winner, scores[]}`; tie-break детерминирован (например, индекс
-кандидата). Runner пишет **только** выбранный план; `PLAN.md` остаётся
-runner-owned, plan hash сохраняется.
+**5.1. Precedence aggregate defect:** `spec > environment > plan > code`. Берётся
+самый сильный по этому порядку; он и определяет routing C12 (`stack.ts`).
 
-**Риск/цена.** N× стоимость; расходящиеся планы; «план как источник истины»
-запрещён (§8.6) — источник истины остаётся контракт + evidence.
+**5.2. Покрытие.** `angle`-партиция покрывает артефакт по построению (каждый
+видит весь дифф). `area`-партиция покрывает только при успехе всех узлов; любой
+`failed`/`blocked(environment)` делает покрытие неполным → `blocked`. Ложный
+`pass` из-за дырки в покрытии запрещён.
 
-**DoD.** 3 кандидата + судья на фикстуре; одинаковый вход → одинаковый выбранный
-план; невалидный кандидат fail-closed; в `run.json` — счётчики и rationale.
+**5.3. Сведение.** Findings дедуп по `(file,line,problem)`, severity = максимум,
+`required_change` при конфликте — от сильнейшего узла; `evidence` конкатенировать
+без дублей; findings отсортировать канонически (`severity, file, line`). Aggregate
+обязан проходить `parseVerdict` (поэтому `blocked` с finding/evidence, а не пустой).
 
-## 6. Режим C — параллельная реализация
+**C12.** Любой `blocked` (включая `environment`) останавливает run — как в
+`SYSTEM_INVARIANTS.md` (C12). Правило gemini-skills «environment с независимым
+evidence не блокирует» здесь **не применяется**: это другой стек.
 
-**Что.** Параллельный change. Не внутри одного worktree (§8.1, §8.6).
+**Не synthesis-агент.** `join: synthesize` из §8.2 не используем для fan-in:
+aggregate — код. Если нужен синтез текста, это отдельный валидируемый шаг.
 
-- **C1 — параллельные карточки** (основной путь): принятый план → карточки →
-  `--team-run`, `maxParallel` 3/8, свой worktree, serial merge, post-merge gate.
-  Механизм уже есть; задача режима — связать его с принятым планом и явно включить.
-- **C2 — шардирование одной карточки**: только если области **доказуемо
-  непересекаются** (`workspace.allow` у шардов не пересекаются). Иначе — последовательно.
-  Это расширение, а не замена C1.
+**DoD.** 3 ревьюера и 3 верификатора на фикстуре; aggregate детерминирован и
+проходит `parseVerdict`; таблица §5 покрыта тестом на каждую строку (в т.ч.
+`[pass, blocked(environment)]` → `blocked`); fingerprint до/после совпадает;
+стоимость по узлу.
 
-**Fan-in.** Serial merge по одному; после каждого — gate на HEAD; провал откатывает
-ровно свой коммит; агрегат проверяется отдельным post-merge gate (сейчас его нет —
-это часть C).
+## 6. Режим B — best-of-N план (stack planning)
 
-**Риск/цена.** Merge-конфликты, гонки, «быстрее» только при независимых областях.
-§8.6 прямо запрещает параллельные change в одном worktree.
+**Что.** N планеров дают N кандидатов `StackPlan`; выбирается один.
 
-**DoD.** 3 независимые карточки мержатся последовательно, gate после каждого;
-падение одной не портит остальные; C2 отказывает при пересечении `workspace.allow`.
+**Кандидат.** Artifact на кандидата (idx) + `usage/attempts`; схема — существующий
+`StackPlan` (не `PlanNode`). Невалидный кандидат: **исключить** из выбора, если
+остальных ≥1 и они валидны; иначе фаза `failed`.
 
-## 7. Миксование режимов
+**Выбор (решить до SPEC, но детерминизм обязателен):**
 
-Режимы — флаги фазы, композиция в порядке плана:
-
-```text
-B (N планов → один) → A-review (N ревью плана) → C (карточки∥) → A-verify (N верификаторов)
-```
-
-Минимальные комбинации, которые должны работать:
-
-| Комбинация | Смысл |
+| Вариант | Как детерминируется |
 |---|---|
-| A | «глубже проверить» уже готовый прогон |
-| B | «лучший план» без параллельной реализации |
-| C | «быстрее» на готовом плане |
-| B + C | лучший план → параллельные карточки |
-| B + C + A | полный цикл с многоагентным ревью и верификацией |
+| Code-ранжирование по фиксированной рубрике | judge даёт строгие scores (validated schema), выбор и tie-break — код по `id` |
+| Синтез-merge | отдельный валидируемый шаг + reviewer, а не «доверься модели» |
+| Человек | durable checkpoint: exit 2, `--resume`, кандидаты на диске |
 
-Несовместимых комбинаций нет: A read-only, B и C меняют только план/дерево через
-runner-owned артефакты.
+**DoD (суженный).** При одинаковых выходах планеров и судьи победитель одинаков
+(выбор — код); судейский JSON валидируется и fail-closed; runner пишет **только**
+выбранный `PLAN.md`/`plan.json` и plan hash; счётчики `planRework`/`planLimitRework`
+под N описаны и протестированы. Репродуцируемость самой судейской модели **не**
+обещается — она фиксируется в артефакте.
 
-## 8. Предлагаемая поверхность конфига
+## 7. Режим C — параллельная реализация (team/board)
 
-`deus.json` (значения — пример; детали до SPEC):
+### C1 — adapter «план → доска» (не «уже есть»)
+
+`--team-run` читает **доску**, не `PLAN.md` (`team.ts:902`); session-task теряет
+`kind/dependsOn` (`team.ts:1995`), stack-task запускает вложенный mini-stack. Значит
+нужен adapter, а не «связать»:
+
+- кто создаёт задачи из принятого плана (карточка → board task), какой flow
+  (`session` vs `stack`), как переносятся `depends_on`, `kind`/роль, plan hash/snapshot;
+- поведение при изменении плана (invalidate / re-create);
+- параллель только по слоям `dependsOn`; для карточек одного слоя — проверка
+  **непересечения файлов** по плану/диффу; иначе последовательно (§8.6: не скрывать
+  file deps).
+
+### C2 — шарды одной карточки: убрано
+
+`workspace.allow/deny` в коде нет; `path` не запрещает писать вне каталога; один
+worktree на карточку. Два писателя в одном дереве запрещены (§8.1/§8.6). C2 —
+спекулятивно, вне scope (если возвращать — отдельный SPEC на изоляцию шардов).
+
+### Aggregate post-merge gate
+
+Per-card gate есть; aggregate (после нескольких merge) нет. Политика (§8.6-safe):
+прогон останавливается `blocked` с evidence (диапазон коммитов, failing команда);
+автоматический revert диапазона/bisect — отдельное решение. Baseline, exit code и
+тест «3 карточки, падение агрегата» — в DoD.
+
+**DoD.** Adapter создаёт задачи с `depends_on` и без file-overlap в слое; serial
+merge + post-merge gate каждого; падение одной изолировано (тест `team.ts`
+«one failing stack card is isolated»); aggregate-провал → `blocked` + evidence.
+
+## 8. Миксование и границы прогонов
+
+B и A-review живут в **stack** run; C — в **team** run; это разные run kind, склеить
+их CLI нельзя (`cli.ts:672-687`). Комбинация B+C+A — это **handoff**, а не один
+прогон:
+
+- контракт handoff stack→team: артефакт плана, plan hash, exit code, что происходит
+  при `--resume` (`SYSTEM_INVARIANTS.md`: team resume отвергает pipeline `run.json`);
+- хост A-verify **после** C: в session-flow verifier-фазы нет — либо A-verify остаётся
+  в stack-фазе до C, либо нужен новый run kind. **Открытый вопрос.**
+
+Пока не решено — из DoD убрать «B+C+A одним прогоном»; рабочие комбинации: A, B,
+C, B+A (внутри stack), B→C как handoff.
+
+## 9. Config и валидация
 
 ```jsonc
 {
   "fanout": {
-    "plan":     { "n": 1, "select": "off|judge|synthesize|human" },
-    "review":   { "n": 1, "partition": "area|angle", "consensus": "severity" },
-    "verify":   { "n": 1, "angles": ["spec", "regressions", "state", "security"] },
-    "implement":{ "mode": "off|cards|shards", "maxParallel": 3 }
+    "plan":      { "n": 1, "select": "off|rubric|synthesis|human" },
+    "review":    { "n": 1, "partition": "area|angle", "seed": null },
+    "verify":    { "n": 1, "partition": "angle", "angles": ["spec", "regressions", "state", "security"] },
+    "implement": { "mode": "off|C1", "maxParallel": 3 }
   }
 }
 ```
 
-CLI-флаги перекрывают конфиг; `n=1`/`off` — текущее поведение. Никаких новых
-агентов, прав и permission-правил из плана (§8.6).
+- Один cap для `n` (`1..5`); `implement.maxParallel` — `team.ts` (`≤8`). Разные
+  величины, не смешивать (ревью Minor 14).
+- `seed` — partition/раскладка углов, не seed модели.
+- `n=1`/`off` = текущее поведение. Никаких новых агентов/прав из плана (§8.6).
 
-## 9. Инварианты, которые режим не ломает
+## 10. Инварианты, которые режим не ломает
 
 - Один writer на worktree; параллельный change — только в разных worktree.
-- Reviewer/verifier в stack-фазах остаются read-only (`SYSTEM_INVARIANTS.md:110`).
-- SPEC/PLAN/plan.json — runner-owned; hash guard перед сессиями.
-- Вердикты — строгий JSON, fail-closed (`verdict.ts:83`).
+- Reviewer/verifier в stack read-only (`SYSTEM_INVARIANTS.md:110`).
+- SPEC/PLAN/plan.json runner-owned + hash guard до/после fan-out.
+- Вердикты — strict JSON, fail-closed (`verdict.ts:83`).
+- C12: `spec`/`environment` останавливают run.
 - Источник истины — контракт + доска + evidence, не план.
-- Opt-in и явный `n`: человек решает, когда включать fan-out.
+- Opt-in, явный `n`; fingerprint дерева как evidence.
 
-## 10. Не-цели
+## 11. Не-цели
 
-- LLM-дирижёр, который сам решает, сколько агентов запустить (это
-  `DESIGN-CONDUCTOR-MODE.md`).
-- Параллельные писатели в одном worktree.
-- Неограниченный fan-out и fan-out без бюджета.
+- LLM-дирижёр, сам решающий про fan-out (`DESIGN-CONDUCTOR-MODE.md`).
+- Параллельные писатели в одном worktree; C2.
+- Неограниченный fan-out, fan-out без бюджета.
 - Изменение прав/агентов из плана.
+- Один run kind для B и C.
 
-## 11. Следующие шаги
+## 12. Что исправлено после ревью
 
-1. **SPEC** на режим A (самый безопасный): fan-out review/verify + fan-in-правило.
-2. Затем B (выбор/синтез плана) и C1 (связать `--team-run` с принятым планом).
-3. C2 (шарды внутри карточки) — последним и только с проверкой непересечения.
-4. Метрика до/после на фикстуре: качество находок и latency, а не «кажется лучше».
+- A переехал из несуществующего Pipeline DAG в **stack** (Critical 1).
+- A-verify подчинён **C12**; правило про `environment` убрано; добавлено покрытие
+  и полная таблица fan-in (Critical 2, Major 4, 5).
+- `join: synthesize` заменён на code-aggregate (Major 6).
+- B: выбор детерминирован, DoD сужен, схема кандидата = `StackPlan`, checkpoint
+  (Major 7, 8).
+- C1 переписан как adapter; C2 убран; aggregate gate политика (Major 3, 10, 11, 12).
+- Композиция B/C/A — handoff, хост A-verify открыт (Major 13).
+- Cost/preflight/unknown/`cost_not_ready`/resume (Major 9).
+- Minors: cap, seed/angles, канонический merge findings/evidence, swarm
+  последовательный, hash/fingerprint evidence.
 
-Приоритет: A → B → C1 → C2.
+## 13. Открытые вопросы (до SPEC)
+
+1. A: разделение `seed` и раскладка `angles` по N.
+2. B: `rubric` vs `synthesis` vs `human`; репродуцируемость судьи.
+3. C1: mapping plan→board (`session` vs `stack`) и источник file-overlap.
+4. Handoff stack→team и хост A-verify после C.
+5. Метрика до/после на фикстуре (качество находок и latency).
+
+## 14. Следующие шаги
+
+Приоритет: **A → B → C1**. Первым — SPEC на A (stack `plan_review`/`verify`,
+fan-out + code fan-in + C12). C2 не включать.
