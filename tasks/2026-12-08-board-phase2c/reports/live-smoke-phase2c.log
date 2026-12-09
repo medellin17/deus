@@ -1,0 +1,351 @@
+# live smoke phase2c — redacted log (retry with cloud implementer override)
+# date: 2026-12-09 (UTC run 17:44–18:00, local 20:44–21:00)
+# deus HEAD: 97dcbd2dc6d35946822fa49400de12379ca68ae5
+# baseline: 352ad5c5db76a7746a223bc3e527aa4b2f80529b
+# deus status --porcelain:
+#    M SYSTEM_INVARIANTS.md
+#    M src/__tests__/v2/card-checkpoint.test.ts
+#    M src/__tests__/v2/card-stack.test.ts
+#    M src/__tests__/v2/cli-board.test.ts
+#    M src/__tests__/v2/cli-team.test.ts
+#    M src/__tests__/v2/team.test.ts
+#    M src/v2/README.md
+#    M src/v2/card-checkpoint.ts
+#    M src/v2/card-stack.ts
+#    M src/v2/cli.ts
+#    M src/v2/team-state.ts
+#    M src/v2/team.ts
+#   ?? PLAN.md
+#   ?? SPEC.md
+# deus working diff sha256: 7e0bd7a43e0952d8fc8004f3bce1f0c3e7e51e656f68d698bb655ca3ca0c4007
+#
+# DEVIATION FROM PLAN §10.3 (operator-approved): the local `bonsai` provider on
+# 127.0.0.1:8080 is down, so the mechanical implementer-local route would fail
+# (ECONNREFUSED, seen in the 2026-12-09T20:20 attempt). Both cards were created
+# with `--board-model opencode-go/deepseek-v4.1-flash#low`, which the Q5 override
+# forces onto the paid `implementer` agent (not `implementer-local`). Everything
+# else follows §10.3. The model ref exists in knownModels (implementer.md).
+
+## setup
+SMOKE=/tmp/opencode/deus-phase2c-smoke-20261209-204338
+DEUS_ROOT=$DEUS_ROOT
+git init -q -b main
+deus.json phase1: checks={readme: 'test -f README.md'}
+git commit -qm 'smoke: init'
+SMOKE base commit: 0d07c0909f5c3abd19cb788de6c2c023eff81b73
+
+## preflight
+$ deus --help            -> exit=0
+$ deus --board           -> board: not created yet
+
+## team + cards (with per-card model override)
+$ deus --team-add --team-name smoke --team-goal 'phase 2c live smoke' --team-lead main
+  team: team-45256ac8c178
+$ deus --board-task add ... card1 (flow=stack, --board-model opencode-go/deepseek-v4.1-flash#low)
+  card1 id: bt-92779b2e6014
+$ deus --board-task add ... card2 (flow=stack_strict, --board-model opencode-go/deepseek-v4.1-flash#low)
+  card2 id: bt-6c5e1785f767
+$ deus --board
+  team main (team-c6f2300a30c6) — active
+    (no tasks)
+  team smoke (team-45256ac8c178) — active
+    [backlog] bt-92779b2e6014 card1 model=opencode-go/deepseek-v4.1-flash#low (attempt 1) flow=stack
+    [backlog] bt-6c5e1785f767 card2 model=opencode-go/deepseek-v4.1-flash#low (attempt 1) flow=stack_strict
+  (override confirmed on both cards: model=<ref>)
+
+## run ids
+board_team=smoke (team-45256ac8c178), lead_agent=main
+run_id=run-20261209T174440833Z
+card1=bt-92779b2e6014 flow=stack
+card2=bt-6c5e1785f767 flow=stack_strict
+
+## card1 run — phases (redacted runner log, no payload)
+# First invocation failed before any session with a transient empty scoped
+# agent list: "error: stack role agent architect is not available" (RC=1,
+# no spend). The same command retried immediately succeeded; recorded as an
+# environment flake of agent.list(scoped), not a code defect.
+team: baseline: failed
+team: round 1/3: 1 task(s), parallel: 1
+team: task bt-92779b2e6014: discover attempt 1
+team: step discover: model opencode-go/deepseek-v4.1-flash#max
+team: task bt-92779b2e6014: card phase planning
+team: step plan: model opencode-go/deepseek-v4.1-flash#high
+team: task bt-92779b2e6014: card phase plan_review
+team: step plan-review: model opencode-go/deepseek-v4.1-flash#max
+team: task bt-92779b2e6014: card phase planning
+team: step plan: model opencode-go/deepseek-v4.1-flash#high
+team: task bt-92779b2e6014: card phase plan_review
+team: step plan-review: model opencode-go/deepseek-v4.1-flash#max
+team: task bt-92779b2e6014: card phase implementing
+team: step implement-create-readme-single-line: model opencode-go/deepseek-v4.1-flash#low
+team: task bt-92779b2e6014: card phase verifying
+team: step verify-create-readme-single-line: model opencode-go/deepseek-v4.1-flash#high
+team: task bt-92779b2e6014: card phase closing
+team: step close: model opencode-go/deepseek-v4.1-flash#low
+team: task bt-92779b2e6014: merged
+task: bt-92779b2e6014 merged status: done agent: build model: opencode-go/deepseek-v4.1-flash#low branch: deus/t-bt-92779b2e6014-a1-a5ce04840c commit: a1c023a gate: passed cost=$0.0332
+team: merged=1 review=0 blocked=0 errors=0 skipped=0 waiting=1 awaiting_spec=0 rounds=1 cost=~$0.0332 lead=~$0.0000 run=run-20261209T174440833Z
+# card1 exit RC=2 ("work remains": card2 still waiting), merge commit a1c023a.
+
+## phase 2 (two-phase deus.json)
+cat > "$SMOKE/deus.json"  # checks={readme, notes}
+git commit -qm 'smoke: phase 2 checks'   # 49f2014
+
+## card2 discover — phases
+team: baseline: failed
+team: resume run-20261209T174440833Z: continuing with cost ~$0.0332
+team: round 1/3: 1 task(s), parallel: 1
+team: task bt-6c5e1785f767: discover attempt 1
+team: step discover: model opencode-go/deepseek-v4.1-flash#max
+team: task bt-6c5e1785f767: card phase awaiting_spec
+team: task bt-6c5e1785f767: skipped (the card is parked for a human specification)
+task: bt-6c5e1785f767 skipped status: awaiting_spec agent: build model: opencode-go/hy4-flash-free#high reason: the card is parked for a human specification cost=$0.0040
+team: merged=0 review=0 blocked=0 errors=0 skipped=1 waiting=0 awaiting_spec=1 rounds=1 cost=~$0.0373 lead=~$0.0000 run=run-20261209T174440833Z
+# card2 discover RC=2 (expected).
+
+$ deus --board-task spec-ready --board-id bt-6c5e1785f767
+  task: bt-6c5e1785f767 status: backlog
+
+## card2 final resume — BLOCKED (invalid_input, no session, no spend)
+team: resume: kept worktrees of the previous attempt: t-bt-6c5e1785f767-a1-a5ce04840c
+team: baseline: failed
+team: resume run-20261209T174440833Z: continuing with cost ~$0.0373
+team: round 1/3: 1 task(s), parallel: 1
+error: invalid_input: task bt-6c5e1785f767 is assigned to unknown agent "main"; available agents: architect, build, explore, general, implementer, implementer-local, orchestrator, plan, planner, reviewer, verifier
+# card2 final resume RC=1. Root cause below.
+
+## root cause (code)
+# `board.claim()` stores the claim holder in `assignee`. The team run claims as
+# the team lead (`leads.get(teamId) ?? fallbackActor`), i.e. "main". The session
+# path treats that value as bookkeeping (`resolveTaskAgent`: assignee === actor
+# -> fallback). `assertStackAvailability` (src/v2/team.ts) does NOT get the actor
+# and rejects any non-empty assignee not in the live agent set, so a resumed
+# stack card that was claimed before `spec-ready` fails before claim/session.
+# Board row: bt-6c5e1785f767 status=backlog assignee=main flow=stack_strict
+#            stack_run=run-20261209T174440833Z.
+
+## jq evidence (redacted selections)
+$ jq '{cost:.summary.cost,costKnown:.summary.costKnown,leadCost:.summary.leadCost,leadCostKnown:.summary.leadCostKnown,costCapped:.summary.costCapped,applied:.summary.appliedUsageKeys,agentUsage:.agentUsage}' team.json
+{
+  "cost": 0.03726662399999999,
+  "costKnown": true,
+  "leadCost": 0,
+  "leadCostKnown": true,
+  "costCapped": false,
+  "applied": [
+    "run-20261209T174440833Z/bt-6c5e1785f767/1",
+    "run-20261209T174440833Z/bt-92779b2e6014/1",
+    "run-20261209T174440833Z/bt-92779b2e6014/2",
+    "run-20261209T174440833Z/bt-92779b2e6014/3",
+    "run-20261209T174440833Z/bt-92779b2e6014/4",
+    "run-20261209T174440833Z/bt-92779b2e6014/5",
+    "run-20261209T174440833Z/bt-92779b2e6014/6",
+    "run-20261209T174440833Z/bt-92779b2e6014/7",
+    "run-20261209T174440833Z/bt-92779b2e6014/8"
+  ],
+  "agentUsage": {
+    "architect": { "cost": 0.007513872, "costKnown": true, "sessions": 2 },
+    "planner":   { "cost": 0.005465592, "costKnown": true, "sessions": 2 },
+    "reviewer":  { "cost": 0.012596232, "costKnown": true, "sessions": 2 },
+    "implementer": { "cost": 0.00611298, "costKnown": true, "sessions": 2 },
+    "verifier":  { "cost": 0.005577948, "costKnown": true, "sessions": 1 }
+  }
+}
+# appliedUsageKeys: 9 entries, each complete key exactly once, no pending.
+
+$ jq '{phase,status}' card1.json   -> { "phase": "closing", "status": "succeeded" }
+$ jq '{phase,status}' card2.json   -> { "phase": "planning", "status": "running" }  # discover checkpoint only
+
+card1 usage (all state=complete, costKnown=true):
+| n | role       | agent       | model                                  | session                         | cost        |
+| 1 | architect  | architect   | opencode-go/deepseek-v4.1-flash#max    | ses_da417b137ffeJBtEvvHwJY0erL  | 0.003485058 |
+| 2 | planner    | planner     | opencode-go/deepseek-v4.1-flash#high   | ses_da416cb96ffe16bfODmC5Qumbh  | 0.00228975  |
+| 3 | reviewer   | reviewer    | opencode-go/deepseek-v4.1-flash#max    | ses_da416a2deffewrR6J0msa1V55w  | 0.003146262 |
+| 4 | planner    | planner     | opencode-go/deepseek-v4.1-flash#high   | ses_da4123258ffejzKO2kIcEqVlbl  | 0.003175842 |
+| 5 | reviewer   | reviewer    | opencode-go/deepseek-v4.1-flash#max    | ses_da411f2f1ffeRbFhj2Zrl9ZMvq  | 0.00944997  |
+| 6 | implementer| implementer | opencode-go/deepseek-v4.1-flash#low    | ses_da40db44cffeCYw390FeLecSJi  | 0.003115296 |
+| 7 | verifier   | verifier    | opencode-go/deepseek-v4.1-flash#high   | ses_da40d8967ffe1k338fKZaYzOKM  | 0.005577948 |
+| 8 | implementer| implementer | opencode-go/deepseek-v4.1-flash#low    | ses_da40c0f5effepOqB5CBmshfd8E  | 0.002997684 |
+card1 total (jq add): 0.03323781
+
+card2 usage (discover only, complete):
+| 1 | architect | architect | opencode-go/deepseek-v4.1-flash#max | ses_da40b6678ffe6FbcQyZ5LFEr7y | 0.004028814 |
+card2 total: 0.004028814
+
+grand total (card1 + card2): 0.037266624  (== summary.cost)
+
+## model parity (preflight / executor / ledger)
+# Runner log "team: step <phase>: model <m>" vs card.json.usage[].model:
+#   discover  #max  == card usage #max
+#   plan      #high == card usage #high
+#   review    #max  == card usage #max
+#   implement #low  == card usage #low (agent `implementer`, paid, via override)
+#   verify    #high == card usage #high
+#   close     #low  == card usage #low
+# The override model appears identically in the board (model=), executor log and
+# ledger; three-way parity holds for every session that ran.
+
+## mixed resume (A10, test evidence — not live)
+# Live polygon is two stack cards; the mixed session(costKnown=false)+stack
+# `--resume` case is covered by `keeps the run unknown after a session-task
+# unknown across resume` in team.test.ts (green pre-live gate). Recorded as
+# test evidence, not live, per §10.4.
+
+## merge / accept evidence
+# card1: task/claimed -> task/started -> task/stack-attached -> task/submitted
+#        -> task/accepted; merge commit a1c023a "Merge deus run-...: card1";
+#        gate: passed. Worktree branch deus/t-bt-92779b2e6014-a1-a5ce04840c.
+# card2: awaited spec, spec-ready -> backlog, final resume failed before claim;
+#        no commit, no merge, no accept.
+
+## deliverable check (M7) on final SMOKE main
+$ git rev-parse --abbrev-ref HEAD  -> main
+$ git status --porcelain           -> '' (empty)
+$ test -f README.md                -> present
+$ test -f NOTES.md                 -> MISSING
+$ git log --oneline -n 5
+  49f2014 smoke: phase 2 checks
+  a1c023a Merge deus run-20261209T174440833Z: card1
+  2c441b2 deus: card1
+  0d07c09 smoke: init
+# Both-card deliverable NOT reached: NOTES.md absent because card2 never resumed.
+
+## final board status
+[done]    bt-92779b2e6014 card1 @main model=opencode-go/deepseek-v4.1-flash#low (attempt 1) flow=stack stack=closing stack_run=run-20261209T174440833Z
+[backlog] bt-6c5e1785f767 card2 @main model=opencode-go/deepseek-v4.1-flash#low (attempt 1) flow=stack_strict stack=planning stack_run=run-20261209T174440833Z
+
+## deus working state (unchanged during smoke)
+HEAD=97dcbd2dc6d35946822fa49400de12379ca68ae5
+diff_sha256=7e0bd7a43e0952d8fc8004f3bce1f0c3e7e51e656f68d698bb655ca3ca0c4007
+
+# ============================================================================
+# RUN 2 — FINAL (2026-12-09, PASS) — after C9b claim-holder fix
+# ============================================================================
+# date: 2026-12-09 (UTC run 18:33–18:57, local 21:33–21:57)
+# deus HEAD: 97dcbd2dc6d35946822fa49400de12379ca68ae5
+# baseline: 352ad5c5db76a7746a223bc3e527aa4b2f80529b
+# deus status --porcelain: same 12 modified + PLAN.md/SPEC.md untracked (unchanged
+#   during the smoke; no deus merge).
+# deus working diff sha256 (git diff + diff --cached):
+#   f6d1da5a04ed588e4de5475e72df9608500e261ccd9c087da98b9d79f8381d45
+#
+# DEVIATION (operator-approved, same as run 1): local `bonsai` provider on
+# 127.0.0.1:8080 is down, so mechanical implementer-local cannot run. Both cards
+# were created with `--board-model opencode-go/deepseek-v4.1-flash#low`; the Q5
+# override routes implementation to the paid `implementer` agent (not
+# implementer-local). implementer sessions in card.json are agent=implementer,
+# model=opencode-go/deepseek-v4.1-flash#low. Everything else follows §10.3.
+
+## cold-start note (no money spent)
+# First `--team-run` for card1 aborted before any session:
+#   error: stack role agent "architect" is not available
+# The scoped `agent.list` for the brand-new directory returned a partial list;
+# the retry after the server warmed up saw the full global list. No session,
+# no spend, board/card untouched. This is a runner/server warm-up hazard, not a
+# 2c defect; recorded so the evidence is honest about the one extra call.
+
+## setup
+SMOKE=/tmp/opencode/deus-phase2c-smoke-20261209-213342
+DEUS_ROOT=$DEUS_ROOT
+$ cd $DEUS_ROOT
+$ node --import tsx src/v2/cli.ts --cwd "$SMOKE" --help        -> exit=0
+$ node --import tsx src/v2/cli.ts --cwd "$SMOKE" --board       -> "board: not created yet"
+git init -q -b main; deus.json phase1: checks={readme:'test -f README.md'}
+SMOKE base commit: 67e12ba
+
+## team + cards (per-card model override)
+$ deus --team-add --team-name smoke --team-goal 'phase 2c live smoke' --team-lead main
+  team: team-9fffb252faaf
+$ deus --board-task add ... card1 (flow=stack, --board-model opencode-go/deepseek-v4.1-flash#low)
+  card1 id: bt-0da7f6914d52
+$ deus --board-task add ... card2 (flow=stack_strict, --board-model opencode-go/deepseek-v4.1-flash#low)
+  card2 id: bt-0e3c5f5b2749
+$ deus --board
+  [backlog] bt-0da7f6914d52 card1 model=opencode-go/deepseek-v4.1-flash#low (attempt 1) flow=stack
+  [backlog] bt-0e3c5f5b2749 card2 model=opencode-go/deepseek-v4.1-flash#low (attempt 1) flow=stack_strict
+  (override confirmed on both cards)
+
+## ids
+board_team=smoke (team-9fffb252faaf), lead_agent=main
+run_id=run-20261209T183435009Z
+card1=bt-0da7f6914d52 flow=stack
+card2=bt-0e3c5f5b2749 flow=stack_strict
+
+## card1 run
+$ deus --team-run --team-name smoke --team-tasks bt-0da7f6914d52 --team-parallel 1 --max-cost 0.5
+  (cold-start abort, see note; retry below)
+$ deus --team-run --team-name smoke --team-tasks bt-0da7f6914d52 --team-parallel 1 --max-cost 0.5
+  phases: discover -> planning -> plan_review -> planning -> plan_review
+          -> implementing -> verifying -> closing -> merged -> accepted
+  task: bt-0da7f6914d52 merged status: done commit: d7a39c6 gate: passed cost=$0.0311
+  team: merged=1 ... cost=~$0.0311 lead=~$0.0000 run=run-20261209T183435009Z
+  exit=2 (card2 still waiting: "work remains", not a failure)
+
+## phase 2 deus.json (readme + notes), commit 32cea2d
+$ git commit -qm 'smoke: phase 2 checks'
+
+## card2: discover -> awaiting_spec
+$ deus --team-run --team-name smoke --resume run-20261209T183435009Z --team-tasks bt-0e3c5f5b2749 --team-parallel 1 --max-cost 0.5
+  team: step discover: model opencode-go/deepseek-v4.1-flash#max
+  task: bt-0e3c5f5b2749 skipped status: awaiting_spec cost=$0.0037
+  exit=2 (expected; card parked for a human specification)
+
+$ deus --board-task spec-ready --board-id bt-0e3c5f5b2749
+  task: bt-0e3c5f5b2749 status: backlog
+
+## card2: resume -> done (C9b fix unblocks the claim-holder assignee)
+$ deus --team-run --team-name smoke --resume run-20261209T183435009Z --team-tasks bt-0e3c5f5b2749 --team-parallel 1 --max-cost 0.5
+  phases: planning -> plan_review -> implementing -> verifying -> closing
+          -> merged -> accepted
+  task: bt-0e3c5f5b2749 merged status: done commit: fb7f2a1 gate: passed cost=$0.0154
+  team: merged=1 ... cost=~$0.0503 lead=~$0.0000 run=run-20261209T183435009Z
+  exit=0
+
+## model parity (executor log == card.json.usage)
+# card1 (8 sessions; all state=complete, costKnown=true):
+#   discover    architect  #max  ses_da3ea013dffemouaZtpw9kr7O3  0.003275298
+#   planning    planner    #high ses_da3e97fafffedkeclFj472GiXz  0.00261027
+#   plan_review reviewer   #max  ses_da3e94fc8ffeV4XxsA5J8J5UE5  0.004850652
+#   planning    planner    #high ses_da3e336b1ffeb9Xeg649EhAOmy  0.002813082
+#   plan_review reviewer   #max  ses_da3e2d8b7ffe3SJ61KH9dfbKOP  0.007531524
+#   implementing implementer #low ses_da3e02071ffev3jh23n8PV6qjq  0.003253446
+#   verifying   verifier   #high ses_da3dfecc1ffeSQ6m8OMLepugvV  0.003653298
+#   closing     implementer #low ses_da3df0879ffew120XwR23DUK35  0.003150234
+# card2 (6 sessions; all state=complete, costKnown=true):
+#   discover    architect  #max  ses_da3deae1bffek4PbWaNodDZLqH  0.003745062
+#   planning    planner    #high ses_da3dcf025ffep7epNGmo1XDFag  0.002957244
+#   plan_review reviewer   #max  ses_da3dc8d01fferdI2GM6EvdQnoT  0.003287742
+#   implementing implementer #low ses_da3d63dd2ffe17dOu4FwNsMVo5  0.003294726
+#   verifying   verifier   #high ses_da3d5fd30ffencioEYG6le7BDe  0.002810532
+#   closing     implementer #low ses_da3d5c884ffeCLTH6wD5cCOysL  0.00308142
+# Every `team: step <phase>: model <ref>` line equals card.json.usage[].model.
+# Implementer rows are agent=implementer (cloud, paid), not implementer-local.
+
+## totals
+# card1 total = 0.031137804
+# card2 total = 0.019176726
+# run total   = 0.05031453 (summary.cost; costKnown=true; leadCost=0; leadCostKnown=true; costCapped=false)
+# 14 complete keys, 14 unique appliedUsageKeys, 0 pending. No unknown, no overrun;
+# well below the $0.5 stop threshold.
+
+## final board status
+[done] bt-0da7f6914d52 card1 @main model=opencode-go/deepseek-v4.1-flash#low (attempt 1) flow=stack stack=closing stack_run=run-20261209T183435009Z
+[done] bt-0e3c5f5b2749 card2 @main model=opencode-go/deepseek-v4.1-flash#low (attempt 1) flow=stack_strict stack=closing stack_run=run-20261209T183435009Z
+
+## merge / accept evidence
+# card1: task/claimed -> task/started -> task/stack-attached -> task/submitted
+#        -> task/accepted; merge commit d7a39c6 "Merge deus run-...: card1"; gate passed.
+# card2: task/awaiting-spec -> task/spec-ready -> task/claimed -> task/started
+#        -> task/submitted -> task/accepted; merge commit fb7f2a1; gate passed.
+
+## deliverable check (M7) on final SMOKE main
+$ git rev-parse --abbrev-ref HEAD  -> main
+$ git status --porcelain           -> '' (empty)
+$ test -f README.md                -> present
+$ test -f NOTES.md                 -> present
+$ git log --oneline -n 5
+  fb7f2a1 Merge deus run-20261209T183435009Z: card2
+  f545cd3 deus: card2
+  32cea2d smoke: phase 2 checks
+  d7a39c6 Merge deus run-20261209T183435009Z: card1
+  fad4476 deus: card1
