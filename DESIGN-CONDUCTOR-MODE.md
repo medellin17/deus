@@ -53,7 +53,7 @@ swarm). Пользователь хочет добавить к этому **«c
 - **Остались V1-агенты** `orchestrator-conductor`, `sub-orchestrator`
   (`.opencode/agents/`). **ПОДТВЕРЖДЕНО существование**; переиспользовать ли их — открытый вопрос.
 - **Изоляция деуса — git worktree, а не ОС.** Permission-политика по докам
-  «не песочница» (`src/v2/README.md` «Это не песочница», «Границы доверия»).
+  «не песочница» ([`src/v2/docs/permissions.md`](src/v2/docs/permissions.md), «Границы доверия» — [`src/v2/docs/operations.md`](src/v2/docs/operations.md)).
   **ПОДТВЕРЖДЕНО доком.**
 
 Из CanvasTTY (по докам, не запускал): оркестратор владеет PTY каждого CLI и потому

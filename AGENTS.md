@@ -33,8 +33,8 @@
   промпты агентов их не правят и не требуют чистого `git status` по ним.
 - `workspace` и `budget` агента читаются из `.opencode/agents` и проверяются до
   `session.create`; live `agent.list` — источник истины для моделей и assignee.
-- Меняешь поведение раннера — обнови `SYSTEM_INVARIANTS.md` и `src/v2/README.md`;
-  непроверяемое правило инвариантом не считается.
+- Меняешь поведение раннера — обнови `SYSTEM_INVARIANTS.md` (домены в `invariants/`) и
+  `src/v2/README.md` (разделы в `src/v2/docs/`); непроверяемое правило инвариантом не считается.
 - Логика раннера проверяется unit-тестами с fake executor; live smoke её не заменяет.
 
 ## Документация проекта: см. [INDEX.md](INDEX.md)

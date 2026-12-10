@@ -9,9 +9,31 @@
 |---|---|---|
 | [AGENTS.md](AGENTS.md) | Вход: стек, команды, структура, правила проекта | Старт любой работы в репозитории |
 | [README.md](README.md) | Обзор репозитория и два раннера (V2 / legacy V1), quick start | Нужен внешний обзор или установка |
-| [src/v2/README.md](src/v2/README.md) | Канон поведения V2: CLI, пайплайны, stack, team, registry, артефакты, resume | Любая работа с раннером V2 |
+| [src/v2/README.md](src/v2/README.md) | Обзор V2: требования, quick start; детальные разделы — в подразделе ниже | Начинаешь с раннера V2 |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | §0 — компоненты, границы и потоки V2; §1–9 — legacy V1 SDK (история) | Понять устройство раннера перед правкой |
-| [SYSTEM_INVARIANTS.md](SYSTEM_INVARIANTS.md) | Табу: правило + почему + проверка | Перед изменением поведения, при ревью и верификации |
+| [SYSTEM_INVARIANTS.md](SYSTEM_INVARIANTS.md) | Индекс табу: правило + почему + проверка; домены — в `invariants/` | Перед изменением поведения, при ревью и верификации |
+
+### V2 — детальные разделы
+
+| Документ | Назначение / Содержание | Когда читать агенту (Триггер) |
+|---|---|---|
+| [src/v2/docs/config.md](src/v2/docs/config.md) | `deus.json`: модель, `stepModels`, `pipelineAgents`, `fanout`, `checks`, policy | Настраиваешь проект, модель или таймауты |
+| [src/v2/docs/pipelines.md](src/v2/docs/pipelines.md) | Пайплайны `build/fix/audit`, stack pipeline, планировщик, gate, apply, resume, worktree | Запускаешь или отлаживаешь прогон |
+| [src/v2/docs/fanout.md](src/v2/docs/fanout.md) | Fan-out режим A: config, раскладка, fan-in, артефакты, `n=1`, P10/P11 | Работаешь с параллельным review/verify |
+| [src/v2/docs/permissions.md](src/v2/docs/permissions.md) | Permission-политика и границы доверия (не песочница) | Настраиваешь права агентов |
+| [src/v2/docs/agents.md](src/v2/docs/agents.md) | Реестр агентов: frontmatter, `workspace`, `budget`, пять ролей stack | Правишь агентов или роли |
+| [src/v2/docs/board.md](src/v2/docs/board.md) | Доска задач: статусы, CLI, stack-карточки, `--board-graph` | Работаешь с доской или карточками |
+| [src/v2/docs/team.md](src/v2/docs/team.md) | Команда: worktree/gate/merge, resume, цикл доработки, авто-лид | Запускаешь team или решаешь `review`/`blocked` |
+| [src/v2/docs/swarm.md](src/v2/docs/swarm.md) | Swarm: bounded read-only investigation, лимиты, артефакты | Запускаешь исследование без правок |
+| [src/v2/docs/wake.md](src/v2/docs/wake.md) | Пробуждения и сообщения в сессию: outbox, стоимость, доставка | Настраиваешь wake или follow-up |
+| [src/v2/docs/operations.md](src/v2/docs/operations.md) | Чекпоинты/артефакты, модель и стоимость, границы доверия, ограничения, тесты | Разбираешь артефакты, стоимость или ограничения |
+| [src/v2/docs/files.md](src/v2/docs/files.md) | Карта исходников `src/v2/*.ts` | Ищешь модуль по функции |
+| [invariants/runtime.md](invariants/runtime.md) | Runtime-табу: R1–R3b, P1b | Меняешь runtime, gate, cost или wake |
+| [invariants/stack.md](invariants/stack.md) | Stack-orchestration табу C0–C6, C12–C14 | Меняешь stack, планировщик или карточки |
+| [invariants/team.md](invariants/team.md) | Team/board табу C7, C8, C15, C16 | Меняешь team или доску |
+| [invariants/swarm.md](invariants/swarm.md) | Swarm-табу C9 | Меняешь swarm |
+| [invariants/pipelines.md](invariants/pipelines.md) | Pipeline agents и verification gate C10–C11 | Меняешь `pipelineAgents` или gate-контракт |
+| [invariants/fanout.md](invariants/fanout.md) | Fan-out-табу C17 | Меняешь fan-out |
 
 ## Legacy V1
 
@@ -33,7 +55,7 @@
 | [DESIGN-LONG-HORIZON.md](DESIGN-LONG-HORIZON.md) | Дизайн задач на часы и сотни часов | Планируешь long-horizon режим |
 | [DESIGN-BOARD-IDEAS.md](DESIGN-BOARD-IDEAS.md) | Идеи на доску → спека → параллельная реализация; зазор board↔stack, место DAG, порядок шагов | Планируешь поток задач или вид графа доски |
 | [DESIGN-CONDUCTOR-MODE.md](DESIGN-CONDUCTOR-MODE.md) | Conductor-режим внутри V2: LLM-дирижёр с живыми сессиями, надзор человека, control endpoint/изоляция; варианты A/B/C, сравнение и развилки (дизайн, без реализации) | Обсуждаешь conductor, надзор или владение процессом |
-| [DESIGN-FANOUT.md](DESIGN-FANOUT.md) | Параллельный fan-out: A — read-only review/verify ×N в stack — реализовано (C17, `src/v2/README.md` §«Fan-out режим A»), B — best-of-N план и C — параллельная реализация через доску — дизайн; code fan-in, C12, миксование как handoff | Проектируешь параллельный прогон, best-of-N план или ускорение реализации |
+| [DESIGN-FANOUT.md](DESIGN-FANOUT.md) | Параллельный fan-out: A — read-only review/verify ×N в stack — реализовано (C17, [src/v2/docs/fanout.md](src/v2/docs/fanout.md)), B — best-of-N план и C — параллельная реализация через доску — дизайн; code fan-in, C12, миксование как handoff | Проектируешь параллельный прогон, best-of-N план или ускорение реализации |
 | [DESIGN-ORCHESTRATOR-PARITY.md](DESIGN-ORCHESTRATOR-PARITY.md) | Что slim-оркестратор `gemini-skills` перенимает у deus (fan-out read-only, gate, вывод состояния) и что сознательно не берёт | Синхронизируешь правила `gemini-skills` с поведением deus |
 | [PILOT-LONG-HORIZON.md](PILOT-LONG-HORIZON.md) | Пилот `--prune` (draft), гипотезы и контракт | Проверяешь гипотезы long-horizon |
 | [REPAIR-PLAN.md](REPAIR-PLAN.md) | Исторический план ремонта V1 | Только как история, не руководство |

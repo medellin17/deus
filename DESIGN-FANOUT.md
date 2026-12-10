@@ -102,7 +102,7 @@ runner, узел не запускает изменяющих команд.
 обязан проходить `parseVerdict` (поэтому `blocked` с finding/evidence, а не пустой).
 
 **C12.** Любой `blocked` (включая `environment`) останавливает run — как в
-`SYSTEM_INVARIANTS.md` (C12). Правило gemini-skills «environment с независимым
+`invariants/stack.md` (C12). Правило gemini-skills «environment с независимым
 evidence не блокирует» здесь **не применяется**: это другой стек.
 
 **Не synthesis-агент.** `join: synthesize` из §8.2 не используем для fan-in:
@@ -174,7 +174,7 @@ B и A-review живут в **stack** run; C — в **team** run; это раз�
 прогон:
 
 - контракт handoff stack→team: артефакт плана, plan hash, exit code, что происходит
-  при `--resume` (`SYSTEM_INVARIANTS.md`: team resume отвергает pipeline `run.json`);
+  при `--resume` (`invariants/team.md`: team resume отвергает pipeline `run.json`);
 - хост A-verify **после** C: в session-flow verifier-фазы нет — либо A-verify остаётся
   в stack-фазе до C, либо нужен новый run kind. **Открытый вопрос.**
 
@@ -185,7 +185,7 @@ B→C как handoff; «B+C+A одним прогоном» в DoD не вход
 ## 9. Config и валидация
 
 > Реализован только A. Ключи `fanout.plan` и `fanout.implement` в текущем срезе
-> отклоняются как `invalid_input` (`src/v2/config.ts`); актуальная схема — `src/v2/README.md` §«Fan-out режим A».
+> отклоняются как `invalid_input` (`src/v2/config.ts`); актуальная схема — [`src/v2/docs/fanout.md`](src/v2/docs/fanout.md).
 
 ```jsonc
 {
@@ -206,7 +206,7 @@ B→C как handoff; «B+C+A одним прогоном» в DoD не вход
 ## 10. Инварианты, которые режим не ломает
 
 - Один writer на worktree; параллельный change — только в разных worktree.
-- Reviewer/verifier в stack read-only (`SYSTEM_INVARIANTS.md`, C1).
+- Reviewer/verifier в stack read-only (`invariants/stack.md`, C1).
 - SPEC/PLAN/plan.json runner-owned + hash guard до/после fan-out.
 - Вердикты — strict JSON, fail-closed (`verdict.ts:83`).
 - C12: `spec`/`environment` останавливают run.
@@ -246,4 +246,4 @@ B→C как handoff; «B+C+A одним прогоном» в DoD не вход
 
 ## 14. Следующие шаги
 
-Приоритет: **B → C1**. A закрыт: SPEC/PLAN и evidence — tasks/2026-12-10-fanout-modeA/, поведение — src/v2/README.md §«Fan-out режим A» и SYSTEM_INVARIANTS.md C17. C2 не включать.
+Приоритет: **B → C1**. A закрыт: SPEC/PLAN и evidence — tasks/2026-12-10-fanout-modeA/, поведение — [src/v2/docs/fanout.md](src/v2/docs/fanout.md) и [invariants/fanout.md](invariants/fanout.md) (C17). C2 не включать.

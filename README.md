@@ -23,7 +23,7 @@ clean branch. A red baseline is compared by failing test names, so pre-existing 
 block a run. Merge conflicts are resolved by the `build` agent, verified by checks, and committed;
 otherwise the `deus/run-*` branch is left for manual merge. `--pipeline auto` asks an LLM planner
 for a validated step list, `--plan-only` shows it before running.
-See [`src/v2/README.md`](src/v2/README.md) for details, config, resume, and safety rules.
+See [`src/v2/README.md`](src/v2/README.md) for an overview, and [`INDEX.md`](INDEX.md) for the split config/resume/safety docs.
 
 > **Frozen (2026-12-06):** V1 is no longer developed and should not be used for new work. The full V1 code and docs are kept as a historical reference; deletion is a separate decision. Use V2.
 
