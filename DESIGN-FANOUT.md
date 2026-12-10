@@ -178,8 +178,9 @@ B и A-review живут в **stack** run; C — в **team** run; это раз�
 - хост A-verify **после** C: в session-flow verifier-фазы нет — либо A-verify остаётся
   в stack-фазе до C, либо нужен новый run kind. **Открытый вопрос.**
 
-Пока не решено — из DoD убрать «B+C+A одним прогоном»; рабочие комбинации: A, B,
-C, B+A (внутри stack), B→C как handoff.
+Пока не решено — только handoff stack→team и хост A-verify после C; A уже
+реализован и закрыт (C17). Рабочие комбинации: A, B, C, B+A (внутри stack),
+B→C как handoff; «B+C+A одним прогоном» в DoD не входит.
 
 ## 9. Config и валидация
 
@@ -236,7 +237,8 @@ C, B+A (внутри stack), B→C как handoff.
 
 ## 13. Открытые вопросы (до SPEC)
 
-1. A: разделение `seed` и раскладка `angles` по N.
+1. ~~A: разделение `seed` и раскладка `angles` по N.~~ Закрыт: `seed` только
+   ротирует раскладку, пул `angles` — 1–8 (C17; `tasks/2026-12-10-fanout-modeA/`).
 2. B: `rubric` vs `synthesis` vs `human`; репродуцируемость судьи.
 3. C1: mapping plan→board (`session` vs `stack`) и источник file-overlap.
 4. Handoff stack→team и хост A-verify после C.

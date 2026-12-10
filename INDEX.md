@@ -35,7 +35,7 @@
 | [DESIGN-CONDUCTOR-MODE.md](DESIGN-CONDUCTOR-MODE.md) | Conductor-режим внутри V2: LLM-дирижёр с живыми сессиями, надзор человека, control endpoint/изоляция; варианты A/B/C, сравнение и развилки (дизайн, без реализации) | Обсуждаешь conductor, надзор или владение процессом |
 | [DESIGN-FANOUT.md](DESIGN-FANOUT.md) | Параллельный fan-out: A — read-only review/verify ×N в stack — реализовано (C17, `src/v2/README.md` §«Fan-out режим A»), B — best-of-N план и C — параллельная реализация через доску — дизайн; code fan-in, C12, миксование как handoff | Проектируешь параллельный прогон, best-of-N план или ускорение реализации |
 | [DESIGN-ORCHESTRATOR-PARITY.md](DESIGN-ORCHESTRATOR-PARITY.md) | Что slim-оркестратор `gemini-skills` перенимает у deus (fan-out read-only, gate, вывод состояния) и что сознательно не берёт | Синхронизируешь правила `gemini-skills` с поведением deus |
-| [PILOT-LONG-HORIZON.md](PILOT-LONG-HORIZON.md) | Пилот `--prune`, гипотезы и контракт | Проверяешь гипотезы long-horizon |
+| [PILOT-LONG-HORIZON.md](PILOT-LONG-HORIZON.md) | Пилот `--prune` (draft), гипотезы и контракт | Проверяешь гипотезы long-horizon |
 | [REPAIR-PLAN.md](REPAIR-PLAN.md) | Исторический план ремонта V1 | Только как история, не руководство |
 | [SCALING-PLAN.md](SCALING-PLAN.md) | Исторический план масштабирования | Только как история, не руководство |
 
