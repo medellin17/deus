@@ -3,6 +3,18 @@ import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
+import { FanoutInputError, type FanoutPhaseSettings, type FanoutSettings } from "./config.ts";
+import {
+  aggregateFanout,
+  assertFanoutManifest,
+  assertFanoutSummaries,
+  FanoutCheckpointError,
+  planFanout,
+  type CoverageGap,
+  type FanoutManifest,
+  type FanoutSummary,
+  type FanoutSummaryNode,
+} from "./fanout.ts";
 import { applyBaseline, runGate } from "./gate.ts";
 import { isCostKnown, isStepCostKnown, preflightCostCap } from "./pricing.ts";
 import {
@@ -85,6 +97,12 @@ interface StackCore {
   agents: StackAgents;
   /** Per-agent spend and session count; absent in legacy checkpoints. */
   agentUsage?: Record<string, AgentUsage>;
+  /** Active fan-out manifest; absent when no fan-out phase is in flight. */
+  fanout?: FanoutManifest;
+  /** Compact completed fan-out summaries, replaced by `(phase, card)`. */
+  lastFanout?: FanoutSummary[];
+  /** Monotonic entry counter for fan-out phases; also part of node step ids. */
+  fanoutGeneration?: number;
 }
 
 interface ApprovedStackCore extends StackCore {
@@ -178,6 +196,8 @@ export interface RunStackOptions {
   checkTimeoutMs?: number;
   /** Compare card/close checks with the untouched worktree; defaults to true. */
   baseline?: boolean;
+  /** Opt-in fan-out phase settings; absent means strict n=1 compatibility. */
+  fanout?: FanoutSettings;
   executor: Executor;
   resume?: RunState;
   approveSpec?: boolean;
@@ -203,6 +223,9 @@ export type StackProgress =
   | { type: "close-end"; step: PipelineStepDef; result: StepExecution }
   | { type: "gate-start"; step: PipelineStepDef; attempt: number }
   | { type: "gate-end"; step: PipelineStepDef; gate: GateResult }
+  | { type: "fanout-node-start"; phase: "plan_review" | "verifying"; index: number; n: number; focus: string[]; card?: string }
+  | { type: "fanout-node-end"; phase: "plan_review" | "verifying"; index: number; n: number; result: StepExecution; card?: string }
+  | { type: "fanout-aggregate"; phase: "plan_review" | "verifying"; result: StepExecution; card?: string }
   | { type: "phase-change"; phase: StackPhase }
   | { type: "run-end"; state: RunState };
 
@@ -277,6 +300,8 @@ function recordAgentUsage(state: RunState, result: StepExecution): void {
 function deriveAgentUsage(steps: readonly StepExecution[]): Record<string, AgentUsage> {
   const usage = emptyAgentUsage();
   for (const step of steps) {
+    // Synthetic aggregate slots and never-started pending slots are not sessions.
+    if (step.sessionID === "" || step.error === "fanout node pending") continue;
     if (isReservedUsageKey(step.agent)) continue;
     const current = usage[step.agent] ?? { cost: 0, costKnown: true, sessions: 0 };
     const cost = (step.cost ?? 0) + (step.priorCost ?? 0);
@@ -344,7 +369,10 @@ function assertReplanProgress(value: Record<string, unknown>): void {
   }
 }
 
-function assertStackState(value: unknown): asserts value is StackState {
+function assertStackState(
+  value: unknown,
+  steps: readonly StepExecution[] = [],
+): asserts value is StackState {
   if (!isRecord(value) || value.version !== 1) {
     throw new Error("stack checkpoint has an unsupported version");
   }
@@ -359,6 +387,22 @@ function assertStackState(value: unknown): asserts value is StackState {
     requiredString(value.agents.implementerLocalModel, "stack checkpoint agents.implementerLocalModel");
   }
   if (value.agentUsage !== undefined) assertAgentUsage(value.agentUsage);
+
+  // Fan-out state is validated before the early phase returns so a corrupted
+  // manifest on any phase fails closed instead of being silently ignored.
+  if (value.fanoutGeneration !== undefined) {
+    if (!Number.isInteger(value.fanoutGeneration) || (value.fanoutGeneration as number) < 0) {
+      throw new FanoutCheckpointError("stack checkpoint fanoutGeneration must be a non-negative integer");
+    }
+  }
+  if (value.lastFanout !== undefined) assertFanoutSummaries(value.lastFanout);
+  if (value.fanout !== undefined) {
+    const manifest = value.fanout;
+    assertFanoutManifest(manifest, value.phase as string);
+    assertFanoutNodeSlots(manifest, steps);
+  } else {
+    assertNoOrphanFanoutSlots(steps, value.lastFanout as FanoutSummary[] | undefined);
+  }
 
   if (value.phase === "discover") return;
   if (value.phase === "awaiting_spec") {
@@ -413,6 +457,98 @@ function assertStackState(value: unknown): asserts value is StackState {
   assertCardProgress(value);
   if (value.phase === "closing" && value.closedAt !== undefined) {
     requiredString(value.closedAt, "stack checkpoint closedAt");
+  }
+}
+
+/**
+ * R4: the manifest owns exactly the node slots of its own generation. A missing
+ * slot would make resume guess; an extra one would be rewritten silently.
+ */
+function assertFanoutNodeSlots(manifest: FanoutManifest, steps: readonly StepExecution[]): void {
+  const expected = new Set(manifest.nodes.map((node) => node.stepId));
+  for (const stepId of expected) {
+    if (!steps.some((step) => step.stepId === stepId)) {
+      throw new FanoutCheckpointError(`fanout manifest node slot is missing: ${stepId}`);
+    }
+  }
+  const generationTag = `-g${manifest.generation}-node-`;
+  for (const step of steps) {
+    if (step.stepId.includes(generationTag) && !expected.has(step.stepId)) {
+      throw new FanoutCheckpointError(`fanout checkpoint has an unexpected node slot: ${step.stepId}`);
+    }
+  }
+}
+
+const FANOUT_NODE_SLOT = /-g(\d+)-node-/;
+
+/**
+ * M2: without a manifest, a node slot newer than every summarized generation
+ * has no owner. Resume must fail closed instead of guessing a layout.
+ */
+function assertNoOrphanFanoutSlots(
+  steps: readonly StepExecution[],
+  summaries: readonly FanoutSummary[] | undefined,
+): void {
+  let maxGeneration = 0;
+  for (const summary of summaries ?? []) {
+    if (summary.generation > maxGeneration) maxGeneration = summary.generation;
+  }
+  for (const step of steps) {
+    const match = FANOUT_NODE_SLOT.exec(step.stepId);
+    if (match === null) continue;
+    if (Number(match[1]) > maxGeneration) {
+      throw new FanoutCheckpointError(`fanout checkpoint has a node slot without a manifest: ${step.stepId}`);
+    }
+  }
+}
+
+/**
+ * SPEC §4.10: a resumed aggregate must be re-proved from the slot, not guessed.
+ * A summary is compared only when one exists for this generation — blocked-by-
+ * routing keeps the manifest but writes no summary (R9/R12).
+ */
+function assertFanoutAggregateSlot(
+  state: RunState,
+  stack: StackState,
+  aggregateStepId: string,
+  manifest: FanoutManifest,
+  verifyCard: string | undefined,
+): void {
+  const aggregate = manifest.aggregate;
+  if (aggregate === undefined) {
+    throw new FanoutCheckpointError("fanout manifest is aggregated without an aggregate verdict");
+  }
+  const slot = state.steps.find((step) => step.stepId === aggregateStepId);
+  if (slot === undefined) {
+    throw new FanoutCheckpointError(`fanout aggregate slot is missing: ${aggregateStepId}`);
+  }
+  let stored: Verdict;
+  try {
+    stored = parseVerdict(slot.text);
+  } catch (error) {
+    throw new FanoutCheckpointError(
+      `fanout aggregate slot has an invalid verdict: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (!isDeepStrictEqual(stored, aggregate.verdict)) {
+    throw new FanoutCheckpointError("fanout aggregate slot does not match the manifest verdict");
+  }
+  const digest = crypto.createHash("sha256").update(slot.text, "utf8").digest("hex");
+  if (digest !== aggregate.aggregateHash) {
+    throw new FanoutCheckpointError("fanout aggregate slot hash does not match the manifest");
+  }
+  const summary = (stack.lastFanout ?? []).find(
+    (item) =>
+      item.phase === manifest.phase &&
+      item.generation === manifest.generation &&
+      (verifyCard === undefined || item.card === verifyCard),
+  );
+  if (summary === undefined) return;
+  if (
+    !isDeepStrictEqual(summary.aggregate, aggregate.verdict) ||
+    summary.aggregateHash !== aggregate.aggregateHash
+  ) {
+    throw new FanoutCheckpointError("fanout summary does not match the aggregate manifest");
   }
 }
 
@@ -1256,6 +1392,900 @@ async function executeStackStep(
   return { kind: "result", index, result };
 }
 
+function fanoutNodePrompt(
+  base: string,
+  focus: readonly string[],
+  partition: "area" | "angle",
+): string {
+  const list =
+    focus.length > 0
+      ? focus.map((item) => `- \`${item}\``).join("\n")
+      : partition === "angle"
+        ? "- (в этом focus нет углов)"
+        : "- (в этом focus нет карточек)";
+  const subject =
+    partition === "angle"
+      ? "Твои углы проверки:"
+      : "Твой непрерывный диапазон карточек плана (id):";
+  const outside =
+    partition === "angle"
+      ? "Critical-проблему вне своих углов обязан вернуть finding'ом с пометкой `outside focus`; не игнорируй её."
+      : "Critical-проблему вне своего focus обязан вернуть finding'ом с пометкой `outside focus`; не игнорируй её.";
+  return `${base}
+
+## Focus
+
+${subject}
+
+${list}
+
+## Обязательное правило
+
+${outside}`;
+}
+
+function fanoutPendingSlot(stepId: string, agent: string, role: StackRole): StepExecution {
+  const now = new Date().toISOString();
+  return {
+    stepId,
+    agent,
+    role,
+    sessionID: "",
+    status: "failed",
+    text: "",
+    transcript: "",
+    error: "fanout node pending",
+    cost: 0,
+    costKnown: true,
+    attempt: 1,
+    startedAt: now,
+    endedAt: now,
+    durationMs: 0,
+    permissionDecisions: [],
+  };
+}
+
+type FanoutPhaseOutcome =
+  | { kind: "continue" }
+  | { kind: "return"; result: StackResult }
+  | { kind: "rework" };
+
+/** One phase's parameters for the shared fan-out wave (SPEC §4.3–4.11). */
+type FanoutPhaseEntry =
+  | {
+      phase: "plan_review";
+      settings: FanoutPhaseSettings | undefined;
+    }
+  | {
+      phase: "verifying";
+      settings: FanoutPhaseSettings | undefined;
+      card: StackPlanCard;
+      cardIndex: number;
+      gate: GateResult;
+      diff: string;
+      diffArtifact: string;
+    };
+
+/**
+ * Drives one fan-out phase (SPEC §4.3–4.11): layout, pending slots, one
+ * read-only wave, hash/fingerprint guard, code fan-in and phase routing.
+ * `plan_review` and `verifying` share the wave; only prompts, step ids,
+ * artifacts and routing differ. `run.json` is written only through
+ * `persistRunState` here.
+ */
+async function runFanoutPhase(
+  options: RunStackOptions,
+  state: RunState,
+  runDir: string,
+  entry: FanoutPhaseEntry,
+  finish: (status: RunState["status"], error?: string) => StackResult,
+): Promise<FanoutPhaseOutcome> {
+  const phase = entry.phase;
+  const verifying = entry.phase === "verifying";
+  const agent = verifying ? options.agents.verifier : options.agents.reviewer;
+  const role: StackRole = verifying ? "verifier" : "reviewer";
+  const phaseLabel = verifying ? "fanout verify" : "fanout plan review";
+  const legacyStepId = verifying ? `verify-${entry.card.id}` : "plan-review";
+  const aggregateStepId = legacyStepId;
+  const defaultPartition: "area" | "angle" = verifying ? "angle" : "area";
+
+  const live = (): StackState => {
+    const stack = state.stack;
+    if (stack?.phase !== phase) {
+      throw new FanoutCheckpointError(`fanout ${phase} phase changed during execution`);
+    }
+    return stack;
+  };
+  const matchesSummary = (summary: FanoutSummary): boolean =>
+    summary.phase === phase &&
+    (!verifying || summary.card === entry.card.id);
+
+  let spec: { text: string; hash: string };
+  let checkedPlan: { plan: StackPlan; markdown: string; hash: string };
+  try {
+    spec = readApprovedSpec(state);
+    checkedPlan = readCheckedPlan(state);
+    if (!verifying) {
+      assertMechanicalAgents(checkedPlan.plan, options.agents, options.modelExplicit === true);
+    }
+  } catch (error) {
+    return { kind: "return", result: finish("failed", error instanceof Error ? error.message : String(error)) };
+  }
+
+  const settings = entry.settings;
+  const effectiveN = settings?.n ?? 1;
+  const partition = settings?.partition ?? defaultPartition;
+  const seed = settings?.seed ?? 0;
+  const pool =
+    partition === "angle"
+      ? [...(settings?.angles ?? [])]
+      : checkedPlan.plan.cards.map((card) => card.id);
+
+  const slotIndex = (stepId: string): number => state.steps.findIndex((step) => step.stepId === stepId);
+  const slotOf = (stepId: string): StepExecution | undefined => {
+    const index = slotIndex(stepId);
+    return index === -1 ? undefined : state.steps[index];
+  };
+
+  const basePrompt = (): string => {
+    if (entry.phase === "verifying") {
+      return buildStackVerifierPrompt(
+        spec.text,
+        checkedPlan.markdown,
+        entry.card,
+        entry.cardIndex,
+        entry.diff,
+        entry.gate,
+      );
+    }
+    const stack = live();
+    const questionNote =
+      stack.phase === "plan_review" && stack.questions.length > 0
+        ? `Пользователь утвердил SPEC с открытыми вопросами (${stack.questions.length}) как допущениями. Вопросы не являются основанием для blocked плана; проверяй сам план.`
+        : "";
+    return buildStackReviewerPrompt(spec.text, checkedPlan.markdown, checkedPlan.hash, questionNote);
+  };
+
+  const nodeStep = (node: FanoutManifest["nodes"][number]): PipelineStepDef => ({
+    id: node.stepId,
+    agent,
+    task: fanoutNodePrompt(basePrompt(), node.focus, partition),
+    permissions: stackPermissions(role),
+  });
+
+  let manifest = live().fanout;
+  if (manifest !== undefined) {
+    if (manifest.phase !== phase) {
+      throw new FanoutInputError("invalid_input", `fanout manifest belongs to ${manifest.phase}, not ${phase}`);
+    }
+    if (verifying && manifest.card !== entry.card.id) {
+      throw new FanoutInputError(
+        "invalid_input",
+        `fanout manifest belongs to card ${manifest.card ?? "none"}, not ${entry.card.id}`,
+      );
+    }
+    if (live().fanoutGeneration !== manifest.generation) {
+      throw new FanoutInputError(
+        "invalid_input",
+        `fanout generation changed: manifest generation=${manifest.generation}, checkpoint fanoutGeneration=${String(live().fanoutGeneration)}`,
+      );
+    }
+    if (manifest.n !== effectiveN) {
+      throw new FanoutInputError(
+        "invalid_input",
+        `fanout config changed: manifest n=${manifest.n}, configured n=${effectiveN}`,
+      );
+    }
+    if (manifest.partition !== partition || manifest.seed !== seed) {
+      throw new FanoutInputError("invalid_input", "fanout config changed: manifest partition/seed differ from deus.json");
+    }
+    if (manifest.pool.length !== pool.length || manifest.pool.some((item, index) => item !== pool[index])) {
+      throw new FanoutInputError("invalid_input", "fanout config changed: manifest pool differs from the accepted plan");
+    }
+  } else {
+    if (effectiveN <= 1) {
+      throw new FanoutInputError("invalid_input", `fanout ${phase} requires n > 1`);
+    }
+    const hasLegacySlot = state.steps.some((step) => step.stepId === legacyStepId);
+    const hasSummary = (live().lastFanout ?? []).some(matchesSummary);
+    if (hasLegacySlot && !hasSummary) {
+      throw new FanoutInputError(
+        "invalid_input",
+        `cannot enable fan-out on a legacy ${legacyStepId} checkpoint; start a new stack run`,
+      );
+    }
+
+    let layout;
+    try {
+      layout = planFanout(pool, effectiveN, seed);
+    } catch (error) {
+      if (error instanceof FanoutInputError) throw error;
+      throw new FanoutInputError("invalid_input", error instanceof Error ? error.message : String(error));
+    }
+    const fingerprintBefore = stackFingerprint(state.workDir);
+    if (fingerprintBefore === undefined) {
+      return {
+        kind: "return",
+        result: finish("failed", "read-only fingerprint is unavailable; fan-out requires a git worktree"),
+      };
+    }
+    const generation = (live().fanoutGeneration ?? 0) + 1;
+    manifest = {
+      generation,
+      phase,
+      ...(verifying ? { card: entry.card.id } : {}),
+      n: effectiveN,
+      partition,
+      seed,
+      pool: [...pool],
+      nodes: layout.map((node) => ({
+        index: node.index,
+        stepId: `${legacyStepId}-g${generation}-node-${node.index}`,
+        focus: [...node.focus],
+        state: "pending",
+      })),
+      status: "planned",
+      hashBefore: { spec: spec.hash, plan: checkedPlan.hash },
+      fingerprintBefore,
+    };
+
+    const steps = manifest.nodes.map((node) => nodeStep(node));
+    preflightCostCap(
+      options.maxCost,
+      steps.map((step) => options.modelFor?.(step) ?? options.model),
+      `${phaseLabel} nodes`,
+    );
+
+    const stack = live();
+    stack.agentUsage ??= emptyAgentUsage();
+    state.stack = { ...stack, fanout: manifest, fanoutGeneration: generation };
+    for (const node of manifest.nodes) {
+      state.steps.push(fanoutPendingSlot(node.stepId, agent, role));
+    }
+    persistRunState(runDir, state);
+  }
+
+  // Resume always re-proves the read-only contract against the stored baseline.
+  if (spec.hash !== manifest.hashBefore.spec || checkedPlan.hash !== manifest.hashBefore.plan) {
+    return {
+      kind: "return",
+      result: finish("failed", "SPEC.md or PLAN.md changed during fan-out; restore it or start a new stack run"),
+    };
+  }
+  const fingerprintBefore = stackFingerprint(state.workDir);
+  if (fingerprintBefore === undefined) {
+    return {
+      kind: "return",
+      result: finish("failed", "read-only fingerprint is unavailable; fan-out requires a git worktree"),
+    };
+  }
+  if (fingerprintBefore !== manifest.fingerprintBefore) {
+    return { kind: "return", result: finish("failed", "read-only violation: worktree changed during fan-out") };
+  }
+
+  const routePlanReview = (
+    aggregate: { verdict: Verdict; aggregateHash: string; uncovered: CoverageGap[] },
+    current: FanoutManifest,
+  ): FanoutPhaseOutcome => {
+    const stack = live();
+    if (stack.phase !== "plan_review") {
+      throw new FanoutCheckpointError("fanout plan_review phase changed during routing");
+    }
+    const blockedByRouting =
+      aggregate.verdict.verdict === "blocked" ||
+      (aggregate.verdict.verdict === "changes_requested" && stack.planRework === 1);
+    if (blockedByRouting) {
+      state.stack = { ...stack, fanout: current, fanoutGeneration: current.generation };
+      persistRunState(runDir, state);
+      const message =
+        aggregate.verdict.verdict === "changes_requested"
+          ? `plan rework limit reached\n\n${formatVerdict(aggregate.verdict)}`
+          : formatVerdict(aggregate.verdict);
+      return { kind: "return", result: finish("blocked", message) };
+    }
+
+    const summary = buildFanoutSummary(current, aggregate, slotOf);
+    const rest = (stack.lastFanout ?? []).filter((item) => item.phase !== "plan_review");
+    if (aggregate.verdict.verdict === "pass") {
+      state.stack = {
+        ...stack,
+        phase: "implementing",
+        acceptedAt: new Date().toISOString(),
+        fanout: undefined,
+        lastFanout: [...rest, summary],
+        fanoutGeneration: current.generation,
+      };
+      options.onProgress?.({ type: "phase-change", phase: "implementing" });
+      persistRunState(runDir, state);
+      return { kind: "continue" };
+    }
+
+    state.plan = undefined;
+    state.stack = {
+      ...stack,
+      phase: "planning",
+      planRework: 1,
+      reworkFeedback: formatVerdict(aggregate.verdict),
+      fanout: undefined,
+      lastFanout: [...rest, summary],
+      fanoutGeneration: current.generation,
+    };
+    options.onProgress?.({ type: "phase-change", phase: "planning" });
+    persistRunState(runDir, state);
+    return { kind: "rework" };
+  };
+
+  const routeVerify = (
+    aggregate: { verdict: Verdict; aggregateHash: string; uncovered: CoverageGap[] },
+    current: FanoutManifest,
+  ): FanoutPhaseOutcome => {
+    const stack = live();
+    if (stack.phase !== "verifying") {
+      throw new FanoutCheckpointError("fanout verifying phase changed during routing");
+    }
+    const verdict = aggregate.verdict;
+    const summarize = (): { summary: FanoutSummary; rest: FanoutSummary[] } => ({
+      summary: buildFanoutSummary(current, aggregate, slotOf),
+      rest: (stack.lastFanout ?? []).filter(
+        (item) => !(item.phase === "verifying" && item.card === current.card),
+      ),
+    });
+    // R9: routing into blocked keeps the manifest aggregated and records no
+    // summary, so resume returns the same blocked verdict without sessions.
+    const keepBlocked = (message: string): FanoutPhaseOutcome => {
+      state.stack = {
+        ...stack,
+        fanout: current,
+        fanoutGeneration: current.generation,
+        verifiedPlanHash: checkedPlan.hash,
+      };
+      persistRunState(runDir, state);
+      return { kind: "return", result: finish("blocked", message) };
+    };
+
+    if (verdict.verdict === "blocked") {
+      return keepBlocked(formatVerdict(verdict));
+    }
+
+    if (verdict.verdict === "changes_requested") {
+      const defect = verdict.defect;
+      if (defect === "spec" || defect === "environment") {
+        return keepBlocked(`card verify defect: ${defect}\n\n${formatVerdict(verdict)}`);
+      }
+      if (defect === "plan") {
+        if (stack.cardPlanRework >= 1) {
+          return keepBlocked(`card plan rework limit reached\n\n${formatVerdict(verdict)}`);
+        }
+        const { summary, rest } = summarize();
+        state.stack = {
+          ...stack,
+          phase: "replanning",
+          currentCard: stack.currentCard,
+          cardPlanRework: 1,
+          reworkFeedback: formatVerdict(verdict),
+          fanout: undefined,
+          lastFanout: [...rest, summary],
+          fanoutGeneration: current.generation,
+        };
+        options.onProgress?.({ type: "phase-change", phase: "replanning" });
+        persistRunState(runDir, state);
+        return { kind: "rework" };
+      }
+      if (stack.cardRework === 1) {
+        return keepBlocked(`card rework limit reached\n\n${formatVerdict(verdict)}`);
+      }
+      const { summary, rest } = summarize();
+      state.stack = {
+        ...stack,
+        phase: "implementing",
+        cardRework: 1,
+        cardPlanRework: stack.cardPlanRework,
+        verifiedPlanHash: undefined,
+        gateAttempt: 0,
+        preCardFingerprint: stackFingerprint(state.workDir),
+        reworkFeedback: formatVerdict(verdict),
+        escalationFeedback: undefined,
+        gateFeedback: undefined,
+        fanout: undefined,
+        lastFanout: [...rest, summary],
+        fanoutGeneration: current.generation,
+      };
+      if (state.plan !== undefined) {
+        state.plan[stack.currentCard] = {
+          ...state.plan[stack.currentCard],
+          agent: options.agents.implementer,
+        };
+      }
+      options.onProgress?.({ type: "phase-change", phase: "implementing" });
+      persistRunState(runDir, state);
+      return { kind: "rework" };
+    }
+
+    const { summary, rest } = summarize();
+    const lastCard = stack.currentCard === checkedPlan.plan.cards.length - 1;
+    state.stack = {
+      ...stack,
+      phase: lastCard ? "closing" : "implementing",
+      currentCard: lastCard ? stack.currentCard : stack.currentCard + 1,
+      cardRework: 0,
+      cardPlanRework: 0,
+      cardEscalated: false,
+      verifiedPlanHash: undefined,
+      gateAttempt: 0,
+      preCardFingerprint: stackFingerprint(state.workDir),
+      reworkFeedback: undefined,
+      escalationFeedback: undefined,
+      gateFeedback: undefined,
+      fanout: undefined,
+      lastFanout: [...rest, summary],
+      fanoutGeneration: current.generation,
+      ...(lastCard ? { closedAt: undefined } : {}),
+    };
+    options.onProgress?.({ type: "phase-change", phase: lastCard ? "closing" : "implementing" });
+    persistRunState(runDir, state);
+    return { kind: "rework" };
+  };
+
+  const routing = verifying ? routeVerify : routePlanReview;
+
+  if (manifest.status === "aggregated") {
+    if (manifest.aggregate === undefined) {
+      throw new FanoutCheckpointError("fanout manifest is aggregated without an aggregate verdict");
+    }
+    assertFanoutAggregateSlot(
+      state,
+      live(),
+      aggregateStepId,
+      manifest,
+      verifying ? entry.card.id : undefined,
+    );
+    return routing(
+      {
+        verdict: manifest.aggregate.verdict,
+        aggregateHash: manifest.aggregate.aggregateHash,
+        uncovered: manifest.coverage ?? [],
+      },
+      manifest,
+    );
+  }
+
+  const runnable = manifest.nodes.filter((node) => {
+    const slot = slotOf(node.stepId);
+    return slot === undefined || slot.status !== "succeeded";
+  });
+
+  if (runnable.length > 0) {
+    const budget = clampBudget(options.budgetFor?.(agent), options.maxCost);
+    const usage = usageOf(live().agentUsage, agent);
+    if (budget?.maxSteps !== undefined && usage.sessions + runnable.length > budget.maxSteps) {
+      throw new FanoutInputError(
+        "invalid_input",
+        `${phaseLabel} needs ${runnable.length} ${role} session(s) but the step limit leaves ${Math.max(0, budget.maxSteps - usage.sessions)}`,
+      );
+    }
+    // Per-agent maxCost/unknown-cost check; the wave calls executor.run directly
+    // and would otherwise bypass executeStackStep's agentBudgetError.
+    const budgetError = agentBudgetError(budget, usage, agent, phaseLabel);
+    if (budgetError !== undefined) {
+      return { kind: "return", result: finish("failed", budgetError) };
+    }
+    if (options.maxCost !== undefined) {
+      if (!isRunCostKnown(state)) {
+        return {
+          kind: "return",
+          result: finish("failed", "checkpoint cost is unknown; --max-cost cannot be enforced safely"),
+        };
+      }
+      if (totalCost(state) >= options.maxCost) {
+        return {
+          kind: "return",
+          result: finish(
+            "failed",
+            `cost cap reached before ${phaseLabel}: ~$${totalCost(state).toFixed(4)} >= $${options.maxCost.toFixed(4)}`,
+          ),
+        };
+      }
+    }
+  }
+
+  if (manifest.status === "planned") {
+    manifest.status = "running";
+    state.stack = { ...live(), fanout: manifest };
+    persistRunState(runDir, state);
+  }
+
+  const wave = runnable.map((node) => {
+    const index = slotIndex(node.stepId);
+    const existing = index === -1 ? undefined : state.steps[index];
+    const firstRun = existing === undefined || existing.error === "fanout node pending";
+    const attempt = firstRun ? 1 : (existing.attempt ?? 1) + 1;
+    const priorCost = firstRun ? 0 : (existing.cost ?? 0) + (existing.priorCost ?? 0);
+    const priorCostKnown = firstRun ? true : isStepCostKnown(existing);
+    const step = nodeStep(node);
+    const now = new Date().toISOString();
+    const inflight: StepExecution = {
+      stepId: node.stepId,
+      agent,
+      role,
+      sessionID: "",
+      status: "failed",
+      text: "",
+      transcript: "",
+      error: "fanout node in-flight",
+      costKnown: false,
+      attempt,
+      priorCost,
+      priorCostKnown,
+      startedAt: now,
+      endedAt: now,
+      durationMs: 0,
+      permissionDecisions: [],
+    };
+    if (index === -1) state.steps.push(inflight);
+    else state.steps[index] = inflight;
+    node.state = "inflight";
+    state.stack = { ...live(), fanout: manifest };
+    persistRunState(runDir, state);
+
+    const stepIndex = slotIndex(node.stepId);
+    options.onProgress?.({
+      type: "fanout-node-start",
+      phase,
+      index: node.index,
+      n: manifest.n,
+      focus: [...node.focus],
+      card: manifest.card,
+    });
+
+    return (async () => {
+      const startedAt = new Date().toISOString();
+      const started = Date.now();
+      let result: StepExecution;
+      try {
+        result = await options.executor.run({
+          step,
+          prompt: step.task,
+          runId: options.runId,
+          index: stepIndex,
+          workDir: state.workDir,
+          timeoutMs: step.timeoutMs ?? options.timeoutMs,
+          signal: options.signal,
+        });
+      } catch (error) {
+        result = failedExecution(step, role, error instanceof Error ? error.message : String(error));
+      }
+      result.role = role;
+      result.attempt = attempt;
+      result.costKnown = isCostKnown(result);
+      result.priorCost = priorCost;
+      result.priorCostKnown = priorCostKnown;
+      if (result.status === "succeeded") {
+        try {
+          result.verdict = parseVerdict(result.text);
+        } catch (error) {
+          result.status = "failed";
+          result.error = `${role} returned invalid verdict: ${error instanceof Error ? error.message : String(error)}`;
+        }
+      }
+      if (options.signal?.aborted) {
+        result.status = "failed";
+        result.error = "run interrupted";
+      }
+      result.startedAt = result.startedAt ?? startedAt;
+      result.endedAt = new Date().toISOString();
+      result.durationMs = Date.now() - started;
+
+      state.steps[stepIndex] = result;
+      node.state = "done";
+      recordAgentUsage(state, result);
+      if (state.steps.every(isStepCostKnown)) state.costKnown = undefined;
+      writeStepArtifact(runDir, stepIndex, step, result, attempt > 1 ? `-attempt-${attempt}` : "");
+      state.stack = { ...live(), fanout: manifest };
+      persistRunState(runDir, state);
+      options.onProgress?.({
+        type: "fanout-node-end",
+        phase,
+        index: node.index,
+        n: manifest.n,
+        result,
+        card: manifest.card,
+      });
+    })();
+  });
+
+  await Promise.all(wave);
+
+  if (options.signal?.aborted) {
+    return { kind: "return", result: finish("interrupted", "run interrupted") };
+  }
+
+  if (options.maxCost !== undefined) {
+    const unknown = manifest.nodes.find((node) => {
+      const slot = slotOf(node.stepId);
+      return slot === undefined || !isStepCostKnown(slot);
+    });
+    if (unknown !== undefined) {
+      return {
+        kind: "return",
+        result: finish("failed", `fanout node ${unknown.index} cost is unknown; --max-cost cannot be enforced safely`),
+      };
+    }
+  }
+
+  const nodes = manifest.nodes.map((node) => {
+    const slot = slotOf(node.stepId);
+    if (slot === undefined || slot.status !== "succeeded") {
+      return {
+        kind: "failed" as const,
+        index: node.index,
+        focus: [...node.focus],
+        error: slot?.error ?? "fanout node produced no result",
+      };
+    }
+    if (slot.verdict === undefined) {
+      return {
+        kind: "failed" as const,
+        index: node.index,
+        focus: [...node.focus],
+        error: "fanout node produced no verdict",
+      };
+    }
+    return {
+      kind: "succeeded" as const,
+      index: node.index,
+      focus: [...node.focus],
+      verdict: slot.verdict,
+    };
+  });
+
+  const outcome = aggregateFanout({
+    phase,
+    partition: manifest.partition,
+    pool: manifest.pool,
+    nodes,
+  });
+  if (outcome.kind === "failed") {
+    return { kind: "return", result: finish("failed", outcome.error) };
+  }
+
+  let afterSpec: { text: string; hash: string };
+  let afterPlan: { plan: StackPlan; markdown: string; hash: string };
+  try {
+    afterSpec = readApprovedSpec(state);
+    afterPlan = readCheckedPlan(state);
+  } catch (error) {
+    return { kind: "return", result: finish("failed", error instanceof Error ? error.message : String(error)) };
+  }
+  if (afterSpec.hash !== manifest.hashBefore.spec || afterPlan.hash !== manifest.hashBefore.plan) {
+    return {
+      kind: "return",
+      result: finish("failed", "SPEC.md or PLAN.md changed during fan-out; restore it or start a new stack run"),
+    };
+  }
+
+  const fingerprintAfter = stackFingerprint(state.workDir);
+  if (fingerprintAfter === undefined) {
+    return {
+      kind: "return",
+      result: finish("failed", "read-only fingerprint is unavailable after fan-out"),
+    };
+  }
+  if (fingerprintAfter !== manifest.fingerprintBefore) {
+    return { kind: "return", result: finish("failed", "read-only violation: worktree changed during fan-out") };
+  }
+
+  manifest.status = "aggregated";
+  manifest.aggregate = { verdict: outcome.verdict, aggregateHash: outcome.aggregateHash };
+  manifest.hashAfter = { spec: afterSpec.hash, plan: afterPlan.hash };
+  manifest.fingerprintAfter = fingerprintAfter;
+  manifest.coverage = outcome.artifact.uncovered;
+  state.stack = { ...live(), fanout: manifest };
+  commitFanoutAggregate(options, state, runDir, manifest, outcome.verdict, outcome.text, afterPlan.hash, slotIndex, {
+    stepId: aggregateStepId,
+    agent,
+    role,
+    ...(entry.phase === "verifying"
+      ? {
+          verifyCard: entry.card,
+          verifyCardIndex: entry.cardIndex,
+          verifyGate: entry.gate,
+          verifyDiffArtifact: entry.diffArtifact,
+        }
+      : {}),
+  });
+  writeFanoutArtifacts(runDir, manifest, outcome.verdict, slotOf);
+  return routing(
+    { verdict: outcome.verdict, aggregateHash: outcome.aggregateHash, uncovered: outcome.artifact.uncovered },
+    manifest,
+  );
+}
+
+interface FanoutAggregateContext {
+  stepId: string;
+  agent: string;
+  role: StackRole;
+  verifyCard?: StackPlanCard;
+  verifyCardIndex?: number;
+  verifyGate?: GateResult;
+  verifyDiffArtifact?: string;
+}
+
+function commitFanoutAggregate(
+  options: RunStackOptions,
+  state: RunState,
+  runDir: string,
+  manifest: FanoutManifest,
+  verdict: Verdict,
+  text: string,
+  planHash: string,
+  slotIndex: (stepId: string) => number,
+  context: FanoutAggregateContext,
+): StepExecution {
+  const now = new Date().toISOString();
+  const firstNode = manifest.nodes[0];
+  const firstSlot = firstNode === undefined ? undefined : state.steps.find((step) => step.stepId === firstNode.stepId);
+  const model =
+    firstSlot?.model ??
+    options.modelFor?.({ id: context.stepId, agent: context.agent, task: "" }) ??
+    options.model;
+  const result: StepExecution = {
+    stepId: context.stepId,
+    agent: context.agent,
+    role: context.role,
+    model,
+    sessionID: "",
+    status: "succeeded",
+    text,
+    transcript: text,
+    verdict,
+    cost: 0,
+    costKnown: true,
+    attempt: manifest.generation,
+    priorCost: 0,
+    priorCostKnown: true,
+    startedAt: now,
+    endedAt: now,
+    durationMs: 0,
+    permissionDecisions: [],
+  };
+  const index = slotIndex(context.stepId);
+  if (index === -1) state.steps.push(result);
+  else state.steps[index] = result;
+  const aggregateStep: PipelineStepDef = {
+    id: context.stepId,
+    agent: context.agent,
+    task: "",
+    permissions: stackPermissions(context.role),
+  };
+  const aggregateIndex = slotIndex(context.stepId);
+  writeStepArtifact(runDir, aggregateIndex, aggregateStep, result, manifest.generation > 1 ? `-attempt-${manifest.generation}` : "");
+  if (
+    context.verifyCard !== undefined &&
+    context.verifyCardIndex !== undefined &&
+    context.verifyGate !== undefined &&
+    context.verifyDiffArtifact !== undefined
+  ) {
+    writeCardVerificationArtifact(
+      runDir,
+      context.verifyCardIndex,
+      context.verifyCard,
+      result,
+      verdict,
+      context.verifyGate,
+      context.verifyDiffArtifact,
+    );
+  } else {
+    writePlanReviewArtifact(runDir, result, verdict, planHash);
+  }
+  options.onProgress?.({ type: "fanout-aggregate", phase: manifest.phase, result, card: manifest.card });
+  return result;
+}
+
+function buildFanoutSummary(
+  manifest: FanoutManifest,
+  aggregate: { verdict: Verdict; aggregateHash: string; uncovered: CoverageGap[] },
+  slotOf: (stepId: string) => StepExecution | undefined,
+): FanoutSummary {
+  const nodes: FanoutSummaryNode[] = manifest.nodes.map((node) => {
+    const slot = slotOf(node.stepId);
+    return {
+      index: node.index,
+      focus: [...node.focus],
+      status: slot?.status === "succeeded" ? "succeeded" : "failed",
+      verdict: slot?.verdict?.verdict,
+      defect: slot?.verdict?.defect,
+      cost: slot?.cost,
+      costKnown: slot === undefined ? false : isStepCostKnown(slot),
+      model: slot?.model,
+      sessionID: slot?.sessionID,
+    };
+  });
+  return {
+    phase: manifest.phase,
+    ...(manifest.card !== undefined ? { card: manifest.card } : {}),
+    generation: manifest.generation,
+    n: manifest.n,
+    partition: manifest.partition,
+    seed: manifest.seed,
+    aggregate: aggregate.verdict,
+    aggregateHash: aggregate.aggregateHash,
+    nodes,
+    hashBefore: manifest.hashBefore,
+    hashAfter: manifest.hashAfter ?? manifest.hashBefore,
+    fingerprintBefore: manifest.fingerprintBefore,
+    fingerprintAfter: manifest.fingerprintAfter ?? manifest.fingerprintBefore,
+    coverage: aggregate.uncovered,
+  };
+}
+
+function writeFanoutArtifacts(
+  runDir: string,
+  manifest: FanoutManifest,
+  verdict: Verdict,
+  slotOf: (stepId: string) => StepExecution | undefined,
+): void {
+  const rows = manifest.nodes.map((node) => {
+    const slot = slotOf(node.stepId);
+    return {
+      index: node.index,
+      stepId: node.stepId,
+      focus: node.focus,
+      status: slot?.status ?? "missing",
+      verdict: slot?.verdict?.verdict,
+      defect: slot?.verdict?.defect,
+      cost: slot?.cost,
+      costKnown: slot === undefined ? false : isStepCostKnown(slot),
+      model: slot?.model,
+      sessionID: slot?.sessionID,
+    };
+  });
+  const document = {
+    phase: manifest.phase,
+    generation: manifest.generation,
+    n: manifest.n,
+    partition: manifest.partition,
+    seed: manifest.seed,
+    pool: manifest.pool,
+    nodes: rows,
+    aggregate: { verdict, aggregateHash: manifest.aggregate?.aggregateHash },
+    coverage: { complete: (manifest.coverage ?? []).length === 0, uncovered: manifest.coverage ?? [] },
+    hashBefore: manifest.hashBefore,
+    hashAfter: manifest.hashAfter,
+    fingerprintBefore: manifest.fingerprintBefore,
+    fingerprintAfter: manifest.fingerprintAfter,
+  };
+  const suffix = manifest.card !== undefined ? `-${manifest.card}` : "";
+  const base = `fanout-${manifest.phase}${suffix}`;
+  fs.writeFileSync(
+    path.join(runDir, `${base}.json`),
+    `${JSON.stringify(document, null, 2)}\n`,
+    "utf-8",
+  );
+  const table = rows.map(
+    (row) =>
+      `| ${row.index} | ${row.focus.join(", ") || "—"} | ${row.verdict ?? row.status} | ${row.defect ?? "—"} | ${row.costKnown ? (row.cost === undefined ? "unknown" : `$${row.cost.toFixed(4)}`) : "unknown"} | ${row.model ?? "unknown"} |`,
+  );
+  fs.writeFileSync(
+    path.join(runDir, `${base}.md`),
+    `${[
+      `# Fan-out ${manifest.phase}${manifest.card !== undefined ? ` — ${manifest.card}` : ""}`,
+      "",
+      `- Generation: ${manifest.generation}`,
+      `- Nodes: ${manifest.n}`,
+      `- Partition: ${manifest.partition} (seed ${manifest.seed})`,
+      `- Aggregate: **${verdict.verdict}** (\`${manifest.aggregate?.aggregateHash ?? "unknown"}\`)`,
+      `- SPEC hash: \`${manifest.hashBefore.spec}\``,
+      `- PLAN hash: \`${manifest.hashBefore.plan}\``,
+      "",
+      "| # | Focus | Verdict | Defect | Cost | Model |",
+      "|---|---|---|---|---|---|",
+      ...table,
+      "",
+    ].join("\n")}\n`,
+    "utf-8",
+  );
+}
+
 /** Owns stack checkpoint and transitions; no implementation starts before C5. */
 export async function runStack(options: RunStackOptions): Promise<StackResult> {
   const preflightSteps = [
@@ -1295,7 +2325,7 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
     if (options.resume.runId !== options.runId) {
       throw new Error("cannot resume: checkpoint run id does not match --resume");
     }
-    assertStackState(options.resume.stack);
+    assertStackState(options.resume.stack, options.resume.steps);
     state = {
       ...options.resume,
       model: options.model,
@@ -1626,6 +2656,32 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
   }
 
   if (state.stack?.phase === "plan_review") {
+    const reviewSettings = options.fanout?.review;
+    const reviewN = reviewSettings?.n ?? 1;
+    const activeManifest = state.stack.fanout;
+    if (activeManifest === undefined && reviewN <= 1) {
+      const hasSummary = (state.stack.lastFanout ?? []).some((summary) => summary.phase === "plan_review");
+      if (hasSummary) {
+        throw new FanoutInputError(
+          "invalid_input",
+          "cannot resume a completed fan-out plan_review phase with n=1; start a new stack run",
+        );
+      }
+    }
+    if (activeManifest !== undefined || reviewN > 1) {
+      const fanoutOutcome = await runFanoutPhase(
+        options,
+        state,
+        runDir,
+        { phase: "plan_review", settings: reviewSettings },
+        finish,
+      );
+      if (fanoutOutcome.kind === "return") return fanoutOutcome.result;
+      if (fanoutOutcome.kind === "rework") {
+        return runStack({ ...options, resume: state, approveSpec: false });
+      }
+      // `pass` moved the checkpoint to `implementing`; fall through to that branch.
+    } else {
     let spec: { text: string; hash: string };
     let checkedPlan: { plan: StackPlan; markdown: string; hash: string };
     try {
@@ -1706,6 +2762,7 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       options.onProgress?.({ type: "phase-change", phase: "planning" });
       persistRunState(runDir, state);
       return runStack({ ...options, resume: state, approveSpec: false });
+    }
     }
   }
 
@@ -2075,6 +3132,41 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       implement.gate,
       diff,
     );
+
+    const verifySettings = options.fanout?.verify;
+    const verifyN = verifySettings?.n ?? 1;
+    const activeManifest = state.stack.fanout;
+    if (activeManifest === undefined && verifyN <= 1) {
+      const hasSummary = (state.stack.lastFanout ?? []).some(
+        (summary) => summary.phase === "verifying" && summary.card === card.id,
+      );
+      if (hasSummary) {
+        throw new FanoutInputError(
+          "invalid_input",
+          `cannot resume a completed fan-out verifying phase for card ${card.id} with n=1; start a new stack run`,
+        );
+      }
+    }
+    if (activeManifest !== undefined || verifyN > 1) {
+      const fanoutOutcome = await runFanoutPhase(
+        options,
+        state,
+        runDir,
+        {
+          phase: "verifying",
+          settings: verifySettings,
+          card,
+          cardIndex: progress.currentCard,
+          gate: implement.gate,
+          diff,
+          diffArtifact,
+        },
+        finish,
+      );
+      if (fanoutOutcome.kind === "return") return fanoutOutcome.result;
+      return runStack({ ...options, resume: state, approveSpec: false });
+    }
+
     const step: PipelineStepDef = {
       id: `verify-${card.id}`,
       agent: options.agents.verifier,

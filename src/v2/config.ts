@@ -14,6 +14,34 @@ export interface SwarmSettings {
   nodeTimeoutMs?: number;
 }
 
+/** Resolved fan-out settings for a single phase (`plan_review` or `verify`). */
+export interface FanoutPhaseSettings {
+  /** Number of read-only sessions; 1 disables fan-out for the phase. */
+  n: number;
+  partition: "area" | "angle";
+  /** Layout rotation, not a model sampling seed. */
+  seed: number;
+  /** Angle pool; always present for `verify`, optional for `review`. */
+  angles?: string[];
+}
+
+/** Opt-in fan-out configuration from `deus.json`. */
+export interface FanoutSettings {
+  review: FanoutPhaseSettings;
+  verify: FanoutPhaseSettings;
+}
+
+/** Config errors that must fail closed before any session starts. */
+export class FanoutInputError extends Error {
+  constructor(
+    readonly code: "invalid_input",
+    message: string,
+  ) {
+    super(message);
+    this.name = "FanoutInputError";
+  }
+}
+
 export interface DeusConfig {
   model?: string;
   modelProfile?: ModelProfile;
@@ -23,6 +51,8 @@ export interface DeusConfig {
   pipelineAgents?: Record<string, string>;
   /** Bounded swarm limits; CLI flags take precedence. */
   swarm?: SwarmSettings;
+  /** Opt-in fan-out settings for `plan_review`/`verify`; absent means off. */
+  fanout?: FanoutSettings;
   timeoutSeconds?: number;
   maxCost?: number;
   pipeline?: string;
@@ -166,6 +196,151 @@ function parseSwarm(file: string, value: unknown): SwarmSettings | undefined {
   return settings;
 }
 
+const FANOUT_KEYS = ["review", "verify"] as const;
+const FANOUT_PHASE_KEYS = ["n", "partition", "seed", "angles"] as const;
+const MAX_FANOUT_N = 5;
+const MAX_FANOUT_ANGLES = 8;
+const DEFAULT_VERIFY_ANGLES = ["spec", "regressions", "state", "security"];
+
+function invalidFanout(message: string): FanoutInputError {
+  return new FanoutInputError("invalid_input", message);
+}
+
+function parseFanoutAngles(file: string, key: string, value: unknown): string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_FANOUT_ANGLES) {
+    throw invalidFanout(
+      `${file}: "${key}" must be an array of 1..${MAX_FANOUT_ANGLES} angles`,
+    );
+  }
+
+  const seen = new Set<string>();
+  const angles: string[] = [];
+  for (const raw of value) {
+    if (typeof raw !== "string" || raw.trim().length === 0) {
+      throw invalidFanout(`${file}: "${key}" angles must be non-empty strings`);
+    }
+    if (/[\r\n]/.test(raw)) {
+      throw invalidFanout(`${file}: "${key}" angles must not contain line breaks`);
+    }
+    const angle = raw.trim();
+    if (seen.has(angle)) {
+      throw invalidFanout(`${file}: "${key}" angles must be unique`);
+    }
+    seen.add(angle);
+    angles.push(angle);
+  }
+  return angles;
+}
+
+function parseFanoutN(file: string, key: string, value: unknown): number {
+  if (value === undefined) return 1;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > MAX_FANOUT_N) {
+    throw invalidFanout(`${file}: "${key}" must be an integer from 1 to ${MAX_FANOUT_N}`);
+  }
+  return value;
+}
+
+function parseFanoutSeed(file: string, key: string, value: unknown): number {
+  if (value === undefined || value === null) return 0;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw invalidFanout(`${file}: "${key}" must be null or a non-negative integer`);
+  }
+  return value;
+}
+
+function parseFanoutPartition(
+  file: string,
+  key: string,
+  value: unknown,
+  phase: "review" | "verify",
+  fallback: "area" | "angle",
+): "area" | "angle" {
+  if (value === undefined) return fallback;
+  if (phase === "verify") {
+    if (value !== "angle") {
+      throw invalidFanout(`${file}: "${key}.partition" must be "angle"`);
+    }
+    return "angle";
+  }
+  if (value !== "area" && value !== "angle") {
+    throw invalidFanout(`${file}: "${key}.partition" must be "area" or "angle"`);
+  }
+  return value;
+}
+
+function parseFanoutPhase(
+  file: string,
+  phase: "review" | "verify",
+  value: unknown,
+): FanoutPhaseSettings {
+  const key = `fanout.${phase}`;
+  const defaults =
+    phase === "review"
+      ? ({ partition: "area", angles: undefined } as const)
+      : ({ partition: "angle", angles: DEFAULT_VERIFY_ANGLES } as const);
+
+  if (value === undefined) {
+    return {
+      n: 1,
+      partition: defaults.partition,
+      seed: 0,
+      ...(defaults.angles ? { angles: [...defaults.angles] } : {}),
+    };
+  }
+  if (!isRecord(value)) {
+    throw invalidFanout(`${file}: "${key}" must be an object`);
+  }
+
+  for (const entry of Object.keys(value)) {
+    if (!(FANOUT_PHASE_KEYS as readonly string[]).includes(entry)) {
+      throw invalidFanout(`${file}: "${key}.${entry}" is not a known fanout key`);
+    }
+  }
+
+  const n = parseFanoutN(file, `${key}.n`, value.n);
+  const partition = parseFanoutPartition(file, key, value.partition, phase, defaults.partition);
+  const seed = parseFanoutSeed(file, `${key}.seed`, value.seed);
+  const angles =
+    value.angles === undefined
+      ? defaults.angles
+        ? [...defaults.angles]
+        : undefined
+      : parseFanoutAngles(file, `${key}.angles`, value.angles);
+
+  if (partition === "angle") {
+    if (n > 1 && angles === undefined) {
+      throw invalidFanout(
+        `${file}: "${key}.angles" is required when partition is "angle" and n > 1`,
+      );
+    }
+    if (n > 1 && angles !== undefined && n > angles.length) {
+      throw invalidFanout(
+        `${file}: "${key}.n" (${n}) must not exceed the angle pool size (${angles.length})`,
+      );
+    }
+  }
+
+  return { n, partition, seed, ...(angles !== undefined ? { angles } : {}) };
+}
+
+function parseFanout(file: string, value: unknown): FanoutSettings | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) {
+    throw invalidFanout(`${file}: "fanout" must be an object`);
+  }
+
+  for (const entry of Object.keys(value)) {
+    if (!(FANOUT_KEYS as readonly string[]).includes(entry)) {
+      throw invalidFanout(`${file}: "fanout.${entry}" is not a known fanout phase`);
+    }
+  }
+
+  return {
+    review: parseFanoutPhase(file, "review", value.review),
+    verify: parseFanoutPhase(file, "verify", value.verify),
+  };
+}
+
 function parseChecks(file: string, value: unknown): CheckCommand[] | undefined {
   if (value === undefined) return undefined;
   if (!isRecord(value)) {
@@ -221,6 +396,7 @@ export function loadConfig(projectDir: string): DeusConfig {
     stepModels: parseStepModels(CONFIG_FILE, raw.stepModels),
     pipelineAgents: parsePipelineAgents(CONFIG_FILE, raw.pipelineAgents),
     swarm: parseSwarm(CONFIG_FILE, raw.swarm),
+    fanout: parseFanout(CONFIG_FILE, raw.fanout),
     timeoutSeconds: optionalPositiveNumber(CONFIG_FILE, "timeoutSeconds", raw.timeoutSeconds),
     maxCost: optionalNumber(CONFIG_FILE, "maxCost", raw.maxCost),
     pipeline: optionalString(CONFIG_FILE, "pipeline", raw.pipeline),

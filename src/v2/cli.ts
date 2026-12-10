@@ -63,6 +63,7 @@ import {
   getPipeline,
   validatePipelineAgents,
 } from "./pipelines.ts";
+import { formatFanoutProgress } from "./fanout.ts";
 import { missingStackRoles, resolveStackAgents, STACK_ROLES } from "./roles.ts";
 import { assertStackDocumentsUnchanged, runStack, type StackProgress } from "./stack.ts";
 import { runSwarm, swarmExitCode, SwarmError, type SwarmLimits } from "./swarm.ts";
@@ -953,6 +954,11 @@ function printStackProgress(event: StackProgress): void {
       break;
     case "gate-end":
       log(`[stack] ${event.step.id} — checks ${event.gate.status} (${formatDuration(event.gate.durationMs)})`);
+      break;
+    case "fanout-node-start":
+    case "fanout-node-end":
+    case "fanout-aggregate":
+      log(formatFanoutProgress(event));
       break;
     case "phase-change":
       log(`[stack] phase: ${event.phase}`);
@@ -2763,6 +2769,7 @@ async function main(): Promise<void> {
           resume: state,
           approveSpec: options.approveSpec,
           modelFor,
+          fanout: config.fanout,
           signal: controller.signal,
           onProgress: printStackProgress,
         })

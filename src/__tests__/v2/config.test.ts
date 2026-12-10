@@ -4,7 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 
-import { detectChecks, loadConfig, resolveChecks } from "../../v2/config.ts";
+import {
+  detectChecks,
+  FanoutInputError,
+  loadConfig,
+  resolveChecks,
+} from "../../v2/config.ts";
 
 const tempDirs: string[] = [];
 
@@ -144,6 +149,180 @@ void describe("loadConfig", () => {
 
     fs.writeFileSync(path.join(dir, "deus.json"), JSON.stringify({ swarm: [] }));
     assert.throws(() => loadConfig(dir), /"swarm" must be an object/);
+  });
+
+  void it("reads and validates fan-out defaults", () => {
+    const dir = tempDir();
+    fs.writeFileSync(path.join(dir, "deus.json"), JSON.stringify({ fanout: {} }));
+
+    assert.deepEqual(loadConfig(dir).fanout, {
+      review: { n: 1, partition: "area", seed: 0 },
+      verify: {
+        n: 1,
+        partition: "angle",
+        seed: 0,
+        angles: ["spec", "regressions", "state", "security"],
+      },
+    });
+  });
+
+  void it("reads fan-out settings and normalizes null seed", () => {
+    const dir = tempDir();
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({
+        fanout: {
+          review: { n: 2, partition: "angle", angles: ["plan", "risks"], seed: 1 },
+          verify: { n: 2, partition: "angle", angles: ["spec", "state"], seed: null },
+        },
+      }),
+    );
+
+    assert.deepEqual(loadConfig(dir).fanout, {
+      review: { n: 2, partition: "angle", seed: 1, angles: ["plan", "risks"] },
+      verify: { n: 2, partition: "angle", seed: 0, angles: ["spec", "state"] },
+    });
+  });
+
+  void it("leaves fanout undefined when the block is absent", () => {
+    const dir = tempDir();
+    fs.writeFileSync(path.join(dir, "deus.json"), JSON.stringify({}));
+    assert.equal(loadConfig(dir).fanout, undefined);
+  });
+
+  void it("rejects an invalid fan-out n", () => {
+    const dir = tempDir();
+    for (const phase of ["review", "verify"] as const) {
+      for (const value of [0, 6, 1.5, "2"]) {
+        fs.writeFileSync(
+          path.join(dir, "deus.json"),
+          JSON.stringify({ fanout: { [phase]: { n: value } } }),
+        );
+        assert.throws(
+          () => loadConfig(dir),
+          (error) =>
+            error instanceof FanoutInputError &&
+            error.code === "invalid_input" &&
+            new RegExp(`fanout\\.${phase}\\.n`).test(error.message),
+        );
+      }
+    }
+  });
+
+  void it("rejects invalid fan-out partitions", () => {
+    const dir = tempDir();
+
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ fanout: { review: { partition: "cards" } } }),
+    );
+    assert.throws(() => loadConfig(dir), /fanout\.review\.partition/);
+
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ fanout: { verify: { partition: "area" } } }),
+    );
+    assert.throws(() => loadConfig(dir), /fanout\.verify\.partition/);
+  });
+
+  void it("rejects an invalid fan-out seed", () => {
+    const dir = tempDir();
+    for (const value of [-1, 1.5, "1"]) {
+      fs.writeFileSync(
+        path.join(dir, "deus.json"),
+        JSON.stringify({ fanout: { verify: { seed: value } } }),
+      );
+      assert.throws(() => loadConfig(dir), /fanout\.verify\.seed/);
+    }
+  });
+
+  void it("rejects malformed fan-out angles", () => {
+    const dir = tempDir();
+    const cases: unknown[] = [
+      [],
+      ["spec", ""],
+      ["spec", "spec"],
+      ["spec", 1],
+      ["spec\nstate"],
+      Array.from({ length: 9 }, (_value, index) => `angle-${index}`),
+    ];
+
+    for (const angles of cases) {
+      fs.writeFileSync(
+        path.join(dir, "deus.json"),
+        JSON.stringify({ fanout: { verify: { angles } } }),
+      );
+      assert.throws(() => loadConfig(dir), /fanout\.verify\.angles/);
+    }
+  });
+
+  void it("requires review angles for an angle partition with n > 1", () => {
+    const dir = tempDir();
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ fanout: { review: { n: 2, partition: "angle" } } }),
+    );
+    assert.throws(() => loadConfig(dir), /fanout\.review\.angles/);
+
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({
+        fanout: { review: { n: 2, partition: "angle", angles: ["plan", "risks"] } },
+      }),
+    );
+    assert.doesNotThrow(() => loadConfig(dir));
+
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ fanout: { review: { n: 1, partition: "angle" } } }),
+    );
+    assert.doesNotThrow(() => loadConfig(dir));
+  });
+
+  void it("rejects an angle pool smaller than n", () => {
+    const dir = tempDir();
+
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({
+        fanout: { review: { n: 3, partition: "angle", angles: ["plan", "risks"] } },
+      }),
+    );
+    assert.throws(() => loadConfig(dir), /fanout\.review\.n.*angle pool size/);
+
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ fanout: { verify: { n: 5 } } }),
+    );
+    assert.throws(() => loadConfig(dir), /fanout\.verify\.n.*angle pool size/);
+
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ fanout: { verify: { n: 4 } } }),
+    );
+    assert.doesNotThrow(() => loadConfig(dir));
+  });
+
+  void it("rejects unknown fan-out keys and phases", () => {
+    const dir = tempDir();
+    for (const payload of [
+      { fanout: { plan: { n: 2 } } },
+      { fanout: { implement: { n: 2 } } },
+      { fanout: { review: { foo: 1 } } },
+      { fanout: { verify: { angles: ["spec"], bar: 1 } } },
+    ]) {
+      fs.writeFileSync(path.join(dir, "deus.json"), JSON.stringify(payload));
+      assert.throws(() => loadConfig(dir), /not a known/);
+    }
+
+    fs.writeFileSync(path.join(dir, "deus.json"), JSON.stringify({ fanout: [] }));
+    assert.throws(() => loadConfig(dir), /"fanout" must be an object/);
+
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ fanout: { verify: "angle" } }),
+    );
+    assert.throws(() => loadConfig(dir), /fanout\.verify" must be an object/);
   });
 
   void it("rejects broken JSON", () => {

@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
+import { renderFanoutRunSummary } from "./fanout.ts";
 import { applyBaseline, runGate } from "./gate.ts";
 import { isCostKnown, isStepCostKnown, preflightCostCap } from "./pricing.ts";
 import { generatePlan, planToSteps, type PlannerInput } from "./planner.ts";
@@ -442,6 +443,9 @@ export function writeRunSummary(runDir: string, state: RunState): void {
       lines.push(`- \`${step.id}\` — ${step.agent} (${step.mode}): ${step.task.split("\n")[0]}`);
     }
   }
+
+  const fanoutLines = renderFanoutRunSummary(state.stack?.fanout, state.stack?.lastFanout ?? []);
+  if (fanoutLines.length > 0) lines.push("", ...fanoutLines);
 
   lines.push(
     "",

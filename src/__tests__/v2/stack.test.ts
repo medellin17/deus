@@ -6,7 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 
-import { loadRunState, runDirFor } from "../../v2/pipeline.ts";
+import { FanoutInputError, loadConfig, type FanoutPhaseSettings, type FanoutSettings } from "../../v2/config.ts";
+import { FanoutCheckpointError, type FanoutManifest } from "../../v2/fanout.ts";
+import { isRunCostKnown, loadRunState, runDirFor } from "../../v2/pipeline.ts";
 import type { StackAgents, StackRole } from "../../v2/roles.ts";
 import type { StackPlan, StackPlanCard } from "../../v2/stack-plan.ts";
 import {
@@ -25,8 +27,11 @@ import {
   parseArchitectDraft,
   runStack,
   type RunStackOptions,
+  type StackProgress,
 } from "../../v2/stack.ts";
 import type { Executor, ExecutorInput, RunState, StepExecution } from "../../v2/types.ts";
+import { parseVerdict } from "../../v2/verdict.ts";
+import { stackExitCode } from "../../v2/cli.ts";
 
 const tempDirs: string[] = [];
 const agents: Record<StackRole, string> = {
@@ -162,6 +167,7 @@ function review(
     : verdict === "blocked"
       ? "spec"
       : "plan",
+  severity: "critical" | "major" | "minor" | "info" = "major",
 ): string {
   return JSON.stringify({
     verdict,
@@ -171,7 +177,7 @@ function review(
         ? []
         : [
             {
-              severity: "major",
+              severity,
               file: "PLAN.md",
               line: 1,
               problem,
@@ -2587,5 +2593,2070 @@ void describe("runStack agent budgets", () => {
     assert.equal(result.state.stack?.agentUsage?.["implementer-local"]?.costKnown, false);
     assert.equal(result.state.stack?.agentUsage?.implementer?.costKnown, true);
     assert.ok(executor.calls.includes("close"));
+  });
+});
+
+void describe("runStack plan_review fanout", () => {
+  function fanout(review: Partial<FanoutPhaseSettings> = {}): FanoutSettings {
+    return {
+      review: { n: 3, partition: "area", seed: 0, ...review },
+      verify: { n: 1, partition: "angle", seed: 0, angles: ["spec", "regressions", "state", "security"] },
+    };
+  }
+
+  function threeCards(): string {
+    return stackPlan("Fan-out goal", [planCard("alpha"), planCard("beta"), planCard("gamma")]);
+  }
+
+  function fanoutOptions(
+    executor: Executor,
+    dir: string,
+    review: Partial<FanoutPhaseSettings> = {},
+    overrides: Partial<RunStackOptions> = {},
+  ): RunStackOptions {
+    return baseOptions(executor, {
+      projectDir: dir,
+      workDir: dir,
+      fanout: fanout(review),
+      ...overrides,
+    });
+  }
+
+  async function driveToReview(
+    options: RunStackOptions,
+    executor: Executor,
+    cardPlan = threeCards(),
+  ): Promise<Awaited<ReturnType<typeof runStack>>> {
+    const discoverExecutor = new FakeExecutor((input) =>
+      input.step.id === "discover" ? ok(input, draft("# approved spec")) : ok(input, cardPlan),
+    );
+    await runStack({ ...options, executor: discoverExecutor });
+    return runStack({
+      ...options,
+      executor,
+      resume: loadRunState(options.projectDir, options.runId),
+      approveSpec: true,
+    });
+  }
+
+  function nodeCalls(executor: FakeExecutor): ExecutorInput[] {
+    return executor.inputs.filter((input) => input.step.id.includes("-node-"));
+  }
+
+  function fanoutTables(runMd: string): number {
+    return runMd.split("| index | focus |").length - 1;
+  }
+
+  void it("passes deus.json fanout settings into runStack", async () => {
+    const dir = gitRepo();
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({
+        fanout: {
+          review: { n: 3, partition: "area", seed: 0 },
+          verify: { n: 1, partition: "angle", seed: 0, angles: ["spec", "regressions", "state", "security"] },
+        },
+      }),
+      "utf-8",
+    );
+    const config = loadConfig(dir);
+    assert.equal(config.fanout?.review?.n, 3);
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      if (input.step.agent === agents.implementer) return stopImplementation(input);
+      return ok(input, draft("# approved spec"));
+    });
+    const options = baseOptions(executor, {
+      projectDir: dir,
+      workDir: dir,
+      fanout: config.fanout,
+    });
+
+    const result = await driveToReview(options, executor);
+
+    assert.deepEqual(
+      nodeCalls(executor).map((input) => input.step.id),
+      ["plan-review-g1-node-0", "plan-review-g1-node-1", "plan-review-g1-node-2"],
+    );
+    assert.equal(result.state.stack?.lastFanout?.[0].n, 3);
+    const runMd = fs.readFileSync(path.join(runDirFor(dir, options.runId), "run.md"), "utf-8");
+    assert.equal(fanoutTables(runMd), 1);
+    assert.match(runMd, /\| aggregate \| — \| pass \| none \| — \| — \|/);
+  });
+
+  void it("emits fanout node and aggregate progress events through onProgress", async () => {
+    const dir = gitRepo();
+    const events: StackProgress[] = [];
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      if (input.step.agent === agents.implementer) return stopImplementation(input);
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir, {}, {
+      onProgress: (event) => events.push(event),
+    });
+
+    await driveToReview(options, executor);
+
+    const starts = events.filter((event) => event.type === "fanout-node-start");
+    assert.deepEqual(
+      starts.map((event) => ({
+        type: event.type,
+        phase: event.phase,
+        index: event.index,
+        n: event.n,
+        focus: event.focus,
+      })),
+      [
+        { type: "fanout-node-start", phase: "plan_review", index: 0, n: 3, focus: ["alpha"] },
+        { type: "fanout-node-start", phase: "plan_review", index: 1, n: 3, focus: ["beta"] },
+        { type: "fanout-node-start", phase: "plan_review", index: 2, n: 3, focus: ["gamma"] },
+      ],
+    );
+    const ends = events.filter((event) => event.type === "fanout-node-end");
+    assert.equal(ends.length, 3);
+    for (const event of ends) {
+      assert.equal(event.phase, "plan_review");
+      assert.equal(event.result.status, "succeeded");
+    }
+    const aggregates = events.filter((event) => event.type === "fanout-aggregate");
+    assert.equal(aggregates.length, 1);
+    assert.equal(aggregates[0].type, "fanout-aggregate");
+    if (aggregates[0].type === "fanout-aggregate") {
+      assert.equal(aggregates[0].result.verdict?.verdict, "pass");
+    }
+  });
+
+  void it("runs exactly n read-only node sessions and never a synthetic fourth", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      if (input.step.agent === agents.implementer) return stopImplementation(input);
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir);
+
+    const result = await driveToReview(options, executor);
+
+    const calls = nodeCalls(executor);
+    assert.deepEqual(
+      calls.map((input) => input.step.id),
+      ["plan-review-g1-node-0", "plan-review-g1-node-1", "plan-review-g1-node-2"],
+    );
+    for (const input of calls) {
+      assert.equal(input.step.agent, "reviewer");
+      for (const action of ["edit", "shell", "subagent"]) {
+        assert.ok(input.step.permissions?.some((rule) => rule.action === action && rule.effect === "deny"));
+      }
+      assert.match(input.prompt, /## Focus/);
+      assert.match(input.prompt, /outside focus/);
+    }
+    assert.equal(executor.calls.includes("plan-review"), false);
+    const aggregate = result.state.steps.find((step) => step.stepId === "plan-review");
+    assert.equal(aggregate?.sessionID, "");
+    assert.equal(aggregate?.cost, 0);
+    assert.equal(aggregate?.attempt, 1);
+    assert.equal(result.state.stack?.fanout, undefined);
+    assert.equal(result.state.stack?.lastFanout?.length, 1);
+    assert.equal(result.state.stack?.lastFanout?.[0].generation, 1);
+    assert.equal(result.state.stack?.lastFanout?.[0].nodes.length, 3);
+    const runDir = runDirFor(dir, options.runId);
+    assert.equal(fs.existsSync(path.join(runDir, "fanout-plan_review.json")), true);
+    assert.equal(fs.existsSync(path.join(runDir, "fanout-plan_review.md")), true);
+    assert.match(fs.readFileSync(path.join(runDir, "plan-review.md"), "utf-8"), /Verdict: pass/);
+    const runMd = fs.readFileSync(path.join(runDir, "run.md"), "utf-8");
+    assert.match(runMd, /\| index \| focus \| verdict \| defect \| cost \| model \|/);
+    assert.match(runMd, /\| aggregate \| — \| pass \| none \| — \| — \|/);
+    assert.equal(fanoutTables(runMd), 1);
+  });
+
+  void it("uses the accepted plan card ids in PLAN order as the area pool", async () => {
+    const dir = gitRepo();
+    let manifest: FanoutManifest | undefined;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id.startsWith("plan-review-g")) {
+        manifest = loadRunState(dir, "run-stack").stack?.fanout;
+        return ok(input, review("pass"));
+      }
+      if (input.step.agent === agents.implementer) return stopImplementation(input);
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir);
+
+    await driveToReview(options, executor);
+
+    assert.deepEqual(manifest?.pool, ["alpha", "beta", "gamma"]);
+    assert.deepEqual(
+      manifest?.nodes.map((node) => node.focus),
+      [["alpha"], ["beta"], ["gamma"]],
+    );
+  });
+
+  void it("persists pending slots and rewrites each one to in-flight before its session", async () => {
+    const dir = gitRepo();
+    const observed: Array<{ stepId: string; error?: string; costKnown?: boolean; pendingCount: number }> = [];
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id.startsWith("plan-review-g")) {
+        const disk = loadRunState(dir, "run-stack");
+        const slot = disk.steps.find((step) => step.stepId === input.step.id);
+        observed.push({
+          stepId: input.step.id,
+          error: slot?.error,
+          costKnown: slot?.costKnown,
+          pendingCount: disk.steps.filter((step) => step.error === "fanout node pending").length,
+        });
+        return ok(input, review("pass"));
+      }
+      if (input.step.agent === agents.implementer) return stopImplementation(input);
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir);
+
+    const result = await driveToReview(options, executor);
+
+    assert.equal(observed.length, 3);
+    for (const item of observed) {
+      assert.equal(item.error, "fanout node in-flight");
+      assert.equal(item.costKnown, false);
+    }
+    assert.equal(observed[0].pendingCount, 2);
+    for (const step of result.state.steps.filter((step) => step.stepId.includes("-node-"))) {
+      assert.equal(step.status, "succeeded");
+      assert.equal(step.costKnown, true);
+      assert.equal(step.attempt, 1);
+      assert.equal(step.priorCost, 0);
+      assert.equal(step.priorCostKnown, true);
+    }
+    assert.equal(result.state.costKnown, true);
+    assert.equal(isRunCostKnown(result.state), true);
+    assert.equal(result.state.stack?.agentUsage?.reviewer?.sessions, 3);
+  });
+
+  void it("routes an aggregate changes_requested to one plan rework, then a generation-2 pass", async () => {
+    const dir = gitRepo();
+    let planCalls = 0;
+    let reviewPasses = 0;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") {
+        planCalls += 1;
+        return ok(input, threeCards());
+      }
+      if (input.step.id.startsWith("plan-review-g1-")) return ok(input, review("changes_requested"));
+      if (input.step.id.startsWith("plan-review-g2-")) {
+        reviewPasses += 1;
+        return ok(input, review("pass"));
+      }
+      if (input.step.agent === agents.implementer) return stopImplementation(input);
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir);
+
+    const result = await driveToReview(options, executor);
+
+    assert.equal(planCalls, 2);
+    assert.equal(reviewPasses, 3);
+    assert.equal(result.state.stack?.phase, "implementing");
+    const nodeIds = nodeCalls(executor).map((input) => input.step.id);
+    assert.deepEqual(nodeIds, [
+      "plan-review-g1-node-0", "plan-review-g1-node-1", "plan-review-g1-node-2",
+      "plan-review-g2-node-0", "plan-review-g2-node-1", "plan-review-g2-node-2",
+    ]);
+    assert.equal(result.state.stack?.lastFanout?.length, 1);
+    assert.equal(result.state.stack?.lastFanout?.[0].generation, 2);
+    assert.equal(result.state.stack?.fanoutGeneration, 2);
+    const aggregate = result.state.steps.find((step) => step.stepId === "plan-review");
+    assert.equal(aggregate?.attempt, 2);
+    assert.equal(aggregate?.verdict?.verdict, "pass");
+    const runMd = fs.readFileSync(path.join(runDirFor(dir, options.runId), "run.md"), "utf-8");
+    assert.match(runMd, /### plan review generation 2/);
+    assert.doesNotMatch(runMd, /### plan review generation 1/);
+    assert.equal(fanoutTables(runMd), 1);
+  });
+
+  void it("blocks after a second changes_requested, keeps the manifest and resumes without sessions", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("changes_requested"));
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir);
+
+    const result = await driveToReview(options, executor);
+
+    assert.equal(result.state.status, "blocked");
+    assert.match(result.state.error ?? "", /rework limit reached/);
+    assert.equal(result.state.stack?.fanout?.status, "aggregated");
+    assert.equal(result.state.stack?.fanout?.generation, 2);
+    assert.equal(result.state.stack?.lastFanout?.length, 1);
+    const runMd = fs.readFileSync(path.join(runDirFor(dir, options.runId), "run.md"), "utf-8");
+    assert.match(runMd, /### plan review generation 2/);
+    assert.doesNotMatch(runMd, /### plan review generation 1/);
+    assert.equal(fanoutTables(runMd), 1);
+
+    const resumeExecutor = new FakeExecutor((input) => ok(input, review("pass")));
+    const resumed = await runStack({
+      ...options,
+      executor: resumeExecutor,
+      resume: loadRunState(dir, options.runId),
+    });
+    assert.equal(resumed.state.status, "blocked");
+    assert.deepEqual(resumeExecutor.calls, []);
+  });
+
+  void it("stops immediately on a blocked aggregate and keeps the manifest for a session-free resume", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("blocked", "environment"));
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir);
+
+    const result = await driveToReview(options, executor);
+
+    assert.equal(result.state.status, "blocked");
+    assert.equal(result.state.stack?.fanout?.status, "aggregated");
+    assert.equal(result.state.stack?.fanout?.aggregate?.verdict.verdict, "blocked");
+    assert.equal(result.state.stack?.lastFanout, undefined);
+    const blockedRunMd = fs.readFileSync(path.join(runDirFor(dir, options.runId), "run.md"), "utf-8");
+    assert.match(blockedRunMd, /\| aggregate \| — \| blocked \| spec \| — \| — \|/);
+    assert.equal(fanoutTables(blockedRunMd), 1);
+
+    const resumeExecutor = new FakeExecutor((input) => ok(input, review("pass")));
+    const resumed = await runStack({
+      ...options,
+      executor: resumeExecutor,
+      resume: loadRunState(dir, options.runId),
+    });
+    assert.equal(resumed.state.status, "blocked");
+    assert.deepEqual(resumeExecutor.calls, []);
+  });
+
+  void it("fails the phase on an invalid node verdict while keeping succeeded nodes", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id === "plan-review-g1-node-1") return ok(input, "not a verdict");
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir);
+
+    const result = await driveToReview(options, executor);
+
+    assert.equal(result.state.status, "failed");
+    assert.match(result.state.error ?? "", /invalid verdict/);
+    assert.equal(result.state.stack?.phase, "plan_review");
+    assert.equal(result.state.stack?.fanout?.status, "running");
+    const slots = result.state.steps.filter((step) => step.stepId.includes("-node-"));
+    assert.deepEqual(slots.map((step) => step.status).sort(), ["failed", "succeeded", "succeeded"]);
+  });
+
+  void it("fails the phase when the worktree fingerprint changes during the wave", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id === "plan-review-g1-node-2") {
+        fs.writeFileSync(path.join(dir, "mutation.txt"), "changed\n", "utf-8");
+      }
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir);
+
+    const result = await driveToReview(options, executor);
+
+    assert.equal(result.state.status, "failed");
+    assert.match(result.state.error ?? "", /read-only violation/);
+    assert.equal(result.state.stack?.phase, "plan_review");
+  });
+
+  void it("fails closed when SPEC.md, PLAN.md or plan.json changes during the wave", async () => {
+    const mutations: Array<{ name: string; apply: (dir: string) => void; pattern: RegExp }> = [
+      {
+        name: "SPEC.md",
+        apply: (dir) => fs.appendFileSync(path.join(dir, "SPEC.md"), "\ntampered\n", "utf-8"),
+        pattern: /SPEC\.md changed|SPEC\.md eager|changed after approval/,
+      },
+      {
+        name: "PLAN.md",
+        apply: (dir) => fs.appendFileSync(path.join(dir, "PLAN.md"), "\ntampered\n", "utf-8"),
+        pattern: /PLAN\.md/,
+      },
+      {
+        name: "plan.json",
+        apply: (dir) => {
+          const file = path.join(dir, "plan.json");
+          const plan = JSON.parse(fs.readFileSync(file, "utf-8")) as { goal: string };
+          plan.goal = "tampered";
+          fs.writeFileSync(file, `${JSON.stringify(plan, null, 2)}\n`, "utf-8");
+        },
+        pattern: /PLAN\.md does not match plan\.json|plan\.json is invalid|PLAN\.md/,
+      },
+    ];
+
+    for (const mutation of mutations) {
+      const dir = gitRepo();
+      const executor = new FakeExecutor((input) => {
+        if (input.step.id === "plan") return ok(input, threeCards());
+        if (input.step.id === "plan-review-g1-node-2") mutation.apply(dir);
+        if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+        return ok(input, draft("# approved spec"));
+      });
+      const options = fanoutOptions(executor, dir);
+
+      const result = await driveToReview(options, executor);
+
+      assert.equal(result.state.status, "failed", `${mutation.name} mutation was not caught`);
+      assert.match(result.state.error ?? "", mutation.pattern, `${mutation.name} error did not identify the file`);
+    }
+  });
+
+  void it("fails an aggregated blocked resume when the read-only contract broke meanwhile", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("blocked", "environment"));
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir);
+    await driveToReview(options, executor);
+
+    fs.writeFileSync(path.join(dir, "late-mutation.txt"), "x\n", "utf-8");
+    const resumeExecutor = new FakeExecutor((input) => ok(input, review("pass")));
+    const resumed = await runStack({
+      ...options,
+      executor: resumeExecutor,
+      resume: loadRunState(dir, options.runId),
+    });
+    assert.equal(resumed.state.status, "failed");
+    assert.match(resumed.state.error ?? "", /read-only violation/);
+    assert.deepEqual(resumeExecutor.calls, []);
+  });
+
+  void it("rejects n > plan cards before any fan-out session", async () => {
+    const dir = gitRepo();
+    const twoCards = stackPlan("Two", [planCard("alpha"), planCard("beta")]);
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, twoCards);
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir);
+
+    await assert.rejects(
+      () => driveToReview(options, executor, twoCards),
+      (error: unknown) => error instanceof FanoutInputError && error.code === "invalid_input",
+    );
+    assert.equal(nodeCalls(executor).length, 0);
+  });
+
+  void it("rejects maxSteps < n before the wave", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir, {}, {
+      budgetFor: (agent) => (agent === "reviewer" ? { maxSteps: 2 } : undefined),
+    });
+
+    await assert.rejects(
+      () => driveToReview(options, executor),
+      (error: unknown) => error instanceof FanoutInputError && /step limit/.test(error.message),
+    );
+    assert.equal(nodeCalls(executor).length, 0);
+  });
+
+  void it("stops before the wave when the reviewer maxCost budget is exhausted", async () => {
+    const dir = gitRepo();
+    const failing = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id === "plan-review-g1-node-2") {
+        return { ...ok(input, ""), status: "failed", error: "provider failed" };
+      }
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(failing, dir);
+    await driveToReview(options, failing);
+
+    const checkpoint = loadRunState(dir, options.runId);
+    if (checkpoint.stack?.agentUsage?.reviewer === undefined) assert.fail("expected reviewer usage");
+    checkpoint.stack.agentUsage.reviewer = { cost: 5, costKnown: true, sessions: 3 };
+    fs.writeFileSync(
+      path.join(runDirFor(dir, options.runId), "run.json"),
+      `${JSON.stringify(checkpoint, null, 2)}\n`,
+      "utf-8",
+    );
+
+    const resumeExecutor = new FakeExecutor((input) => ok(input, review("pass")));
+    const resumed = await runStack({
+      ...options,
+      executor: resumeExecutor,
+      budgetFor: (agent) => (agent === "reviewer" ? { maxCost: 1 } : undefined),
+      resume: loadRunState(dir, options.runId),
+    });
+
+    assert.deepEqual(resumeExecutor.calls, []);
+    assert.equal(resumed.state.status, "failed");
+    assert.match(resumed.state.error ?? "", /budget reached before fanout plan review/);
+  });
+
+  void it("stops before the wave when reviewer cost is unknown under an agent cap", async () => {
+    const dir = gitRepo();
+    const failing = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id === "plan-review-g1-node-2") {
+        return { ...ok(input, ""), status: "failed", error: "provider failed" };
+      }
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(failing, dir);
+    await driveToReview(options, failing);
+
+    const checkpoint = loadRunState(dir, options.runId);
+    if (checkpoint.stack?.agentUsage?.reviewer === undefined) assert.fail("expected reviewer usage");
+    checkpoint.stack.agentUsage.reviewer = { cost: 1, costKnown: false, sessions: 3 };
+    fs.writeFileSync(
+      path.join(runDirFor(dir, options.runId), "run.json"),
+      `${JSON.stringify(checkpoint, null, 2)}\n`,
+      "utf-8",
+    );
+
+    const resumeExecutor = new FakeExecutor((input) => ok(input, review("pass")));
+    const resumed = await runStack({
+      ...options,
+      executor: resumeExecutor,
+      budgetFor: (agent) => (agent === "reviewer" ? { maxCost: 1 } : undefined),
+      resume: loadRunState(dir, options.runId),
+    });
+
+    assert.deepEqual(resumeExecutor.calls, []);
+    assert.equal(resumed.state.status, "failed");
+    assert.match(resumed.state.error ?? "", /cost is unknown for reviewer before fanout plan review/);
+  });
+
+  void it("counts only remaining nodes on a partial resume (maxSteps = n)", async () => {
+    const dir = gitRepo();
+    const failing = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id === "plan-review-g1-node-2") {
+        return { ...ok(input, ""), status: "failed", error: "provider failed" };
+      }
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(failing, dir, {}, {
+      budgetFor: (agent) => (agent === "reviewer" ? { maxSteps: 3 } : undefined),
+    });
+    await driveToReview(options, failing);
+
+    const checkpoint = loadRunState(dir, options.runId);
+    const runDir = runDirFor(dir, options.runId);
+    const node = checkpoint.steps.find((step) => step.stepId === "plan-review-g1-node-2");
+    assert.ok(node);
+    node.status = "failed";
+    node.error = "fanout node pending";
+    node.cost = 0;
+    node.costKnown = true;
+    node.attempt = 1;
+    node.priorCost = undefined;
+    node.priorCostKnown = undefined;
+    if (checkpoint.stack?.agentUsage?.reviewer) checkpoint.stack.agentUsage.reviewer.sessions = 2;
+    fs.writeFileSync(path.join(runDir, "run.json"), `${JSON.stringify(checkpoint, null, 2)}\n`, "utf-8");
+
+    const resumeExecutor = new FakeExecutor((input) => {
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      return stopImplementation(input);
+    });
+    const resumed = await runStack({
+      ...options,
+      executor: resumeExecutor,
+      resume: loadRunState(dir, options.runId),
+    });
+
+    assert.deepEqual(nodeCalls(resumeExecutor).map((input) => input.step.id), ["plan-review-g1-node-2"]);
+    assert.equal(resumed.state.status, "failed");
+    assert.match(resumed.state.error ?? "", /implementation stopped/);
+  });
+
+  function failingNodeTwo(dir: string): FakeExecutor {
+    return new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id === "plan-review-g1-node-2") {
+        return { ...ok(input, ""), status: "failed", error: "provider failed" };
+      }
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      return ok(input, draft("# approved spec"));
+    });
+  }
+
+  void it("rejects a changed fan-out seed on resume without sessions", async () => {
+    const dir = gitRepo();
+    const options = fanoutOptions(failingNodeTwo(dir), dir);
+    await driveToReview(options, options.executor);
+
+    const resumeExecutor = new FakeExecutor((input) => ok(input, review("pass")));
+    await assert.rejects(
+      () =>
+        runStack({
+          ...options,
+          fanout: fanout({ seed: 1 }),
+          executor: resumeExecutor,
+          resume: loadRunState(dir, options.runId),
+        }),
+      (error: unknown) => error instanceof FanoutInputError && /partition\/seed/.test(error.message),
+    );
+    assert.deepEqual(resumeExecutor.calls, []);
+  });
+
+  void it("resumes only the failed node at attempt 2 and keeps the known wave cost", async () => {
+    const dir = gitRepo();
+    const options = fanoutOptions(failingNodeTwo(dir), dir);
+    const failed = await driveToReview(options, options.executor);
+    assert.equal(failed.state.status, "failed");
+
+    const resumeExecutor = new FakeExecutor((input) => {
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      return stopImplementation(input);
+    });
+    const resumed = await runStack({
+      ...options,
+      executor: resumeExecutor,
+      resume: loadRunState(dir, options.runId),
+    });
+
+    assert.deepEqual(nodeCalls(resumeExecutor).map((input) => input.step.id), ["plan-review-g1-node-2"]);
+    const node = resumed.state.steps.find((step) => step.stepId === "plan-review-g1-node-2");
+    assert.equal(node?.status, "succeeded");
+    assert.equal(node?.attempt, 2);
+    assert.equal(node?.priorCost, 0.001);
+    assert.equal(node?.priorCostKnown, true);
+    const untouched = resumed.state.steps.find((step) => step.stepId === "plan-review-g1-node-1");
+    assert.equal(untouched?.attempt, 1);
+    // One retry => attempt 2 for node 2; the succeeded nodes are not re-run.
+    assert.equal(resumed.state.stack?.agentUsage?.reviewer?.sessions, 4);
+    assert.equal(resumed.state.stack?.lastFanout?.[0].aggregate.verdict, "pass");
+    assert.equal(resumed.state.costKnown, true);
+    assert.equal(isRunCostKnown(resumed.state), true);
+    assert.match(resumed.state.error ?? "", /implementation stopped/);
+  });
+
+  void it("fails closed on an in-flight crash under a cap and retries it as unknown without one", async () => {
+    const dir = gitRepo();
+    const options = fanoutOptions(failingNodeTwo(dir), dir);
+    await driveToReview(options, options.executor);
+
+    const runDir = runDirFor(dir, options.runId);
+    const checkpoint = loadRunState(dir, options.runId);
+    const node = checkpoint.steps.find((step) => step.stepId === "plan-review-g1-node-2");
+    assert.ok(node);
+    node.status = "failed";
+    node.error = "fanout node in-flight";
+    node.cost = undefined;
+    node.costKnown = false;
+    node.attempt = 1;
+    node.priorCost = undefined;
+    node.priorCostKnown = undefined;
+    if (checkpoint.stack?.fanout === undefined) assert.fail("expected fanout manifest");
+    checkpoint.stack.fanout.nodes[2].state = "inflight";
+    checkpoint.costKnown = false;
+    fs.writeFileSync(path.join(runDir, "run.json"), `${JSON.stringify(checkpoint, null, 2)}\n`, "utf-8");
+
+    const capped = new FakeExecutor((input) => ok(input, review("pass")));
+    const blocked = await runStack({
+      ...options,
+      executor: capped,
+      maxCost: 5,
+      resume: loadRunState(dir, options.runId),
+    });
+    assert.equal(blocked.state.status, "failed");
+    assert.match(blocked.state.error ?? "", /checkpoint cost is unknown/);
+    assert.deepEqual(capped.calls, []);
+
+    const resumeExecutor = new FakeExecutor((input) => {
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      return stopImplementation(input);
+    });
+    const resumed = await runStack({
+      ...options,
+      executor: resumeExecutor,
+      resume: loadRunState(dir, options.runId),
+    });
+
+    assert.deepEqual(nodeCalls(resumeExecutor).map((input) => input.step.id), ["plan-review-g1-node-2"]);
+    const retried = resumed.state.steps.find((step) => step.stepId === "plan-review-g1-node-2");
+    assert.equal(retried?.status, "succeeded");
+    assert.equal(retried?.attempt, 2);
+    assert.equal(retried?.priorCost, 0);
+    assert.equal(retried?.priorCostKnown, false);
+    // R3a: an unknown prior attempt stays sticky even after a known retry.
+    assert.equal(isRunCostKnown(resumed.state), false);
+    assert.equal(resumed.state.costKnown, false);
+  });
+
+  void it("interrupts the wave on abort and resumes only the interrupted node", async () => {
+    const dir = gitRepo();
+    const controller = new AbortController();
+    const executor = new FakeExecutor(async (input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id === "plan-review-g1-node-1") {
+        // Let the other nodes commit first, then abort while this node is in flight.
+        await new Promise((resolve) => setImmediate(resolve));
+        controller.abort();
+        return ok(input, review("pass"));
+      }
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir, {}, { signal: controller.signal });
+    const result = await driveToReview(options, executor);
+
+    assert.equal(result.state.status, "interrupted");
+    const interrupted = result.state.steps.find((step) => step.stepId === "plan-review-g1-node-1");
+    assert.equal(interrupted?.status, "failed");
+    assert.equal(interrupted?.error, "run interrupted");
+    for (const stepId of ["plan-review-g1-node-0", "plan-review-g1-node-2"]) {
+      const succeeded = result.state.steps.find((step) => step.stepId === stepId);
+      assert.equal(succeeded?.status, "succeeded", `${stepId} should have committed before the abort`);
+    }
+
+    const resumeExecutor = new FakeExecutor((input) => {
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      return stopImplementation(input);
+    });
+    const resumed = await runStack({
+      ...options,
+      signal: undefined,
+      executor: resumeExecutor,
+      resume: loadRunState(dir, options.runId),
+    });
+
+    assert.deepEqual(nodeCalls(resumeExecutor).map((input) => input.step.id), ["plan-review-g1-node-1"]);
+    const retried = resumed.state.steps.find((step) => step.stepId === "plan-review-g1-node-1");
+    assert.equal(retried?.status, "succeeded");
+    assert.equal(retried?.attempt, 2);
+    assert.equal(retried?.priorCost, 0.001);
+    assert.equal(retried?.priorCostKnown, true);
+    assert.equal(resumed.state.stack?.lastFanout?.[0].aggregate.verdict, "pass");
+  });
+
+  void it("rejects a resumed aggregate slot whose text does not match the manifest", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("blocked", "environment"));
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir);
+    await driveToReview(options, executor);
+
+    const runDir = runDirFor(dir, options.runId);
+    const checkpoint = loadRunState(dir, options.runId);
+    const aggregate = checkpoint.steps.find((step) => step.stepId === "plan-review");
+    assert.ok(aggregate);
+    aggregate.text = review("pass");
+    fs.writeFileSync(path.join(runDir, "run.json"), `${JSON.stringify(checkpoint, null, 2)}\n`, "utf-8");
+
+    const resumeExecutor = new FakeExecutor((input) => ok(input, review("pass")));
+    await assert.rejects(
+      () =>
+        runStack({
+          ...options,
+          executor: resumeExecutor,
+          resume: loadRunState(dir, options.runId),
+        }),
+      (error: unknown) =>
+        error instanceof FanoutCheckpointError &&
+        error.code === "invalid_checkpoint" &&
+        /does not match/.test(error.message),
+    );
+    assert.deepEqual(resumeExecutor.calls, []);
+  });
+
+  void it("rejects a node slot of an orphan generation without a manifest", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      if (input.step.agent === agents.implementer) return stopImplementation(input);
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir);
+    await driveToReview(options, executor);
+
+    const runDir = runDirFor(dir, options.runId);
+    const checkpoint = loadRunState(dir, options.runId);
+    const base = checkpoint.steps.find((step) => step.stepId === "plan-review-g1-node-0");
+    assert.ok(base);
+    checkpoint.steps.push({ ...base, stepId: "plan-review-g9-node-0" });
+    fs.writeFileSync(path.join(runDir, "run.json"), `${JSON.stringify(checkpoint, null, 2)}\n`, "utf-8");
+
+    const resumeExecutor = new FakeExecutor((input) => ok(input, review("pass")));
+    await assert.rejects(
+      () =>
+        runStack({
+          ...options,
+          executor: resumeExecutor,
+          resume: loadRunState(dir, options.runId),
+        }),
+      (error: unknown) =>
+        error instanceof FanoutCheckpointError &&
+        error.code === "invalid_checkpoint" &&
+        /without a manifest/.test(error.message),
+    );
+    assert.deepEqual(resumeExecutor.calls, []);
+  });
+
+  void it("rejects enabling fan-out over a legacy plan-review slot without sessions", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.agent === agents.implementer) return stopImplementation(input);
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir, { n: 1 });
+    await driveToReview(options, executor);
+
+    const runDir = runDirFor(dir, options.runId);
+    const checkpoint = loadRunState(dir, options.runId);
+    if (checkpoint.stack === undefined) assert.fail("expected stack checkpoint");
+    (checkpoint.stack as unknown as { phase: string }).phase = "plan_review";
+    fs.writeFileSync(path.join(runDir, "run.json"), `${JSON.stringify(checkpoint, null, 2)}\n`, "utf-8");
+
+    const resumeExecutor = new FakeExecutor((input) => ok(input, review("pass")));
+    await assert.rejects(
+      () =>
+        runStack({
+          ...options,
+          fanout: fanout(),
+          executor: resumeExecutor,
+          resume: loadRunState(dir, options.runId),
+        }),
+      (error: unknown) => error instanceof FanoutInputError && /legacy plan-review/.test(error.message),
+    );
+    assert.deepEqual(resumeExecutor.calls, []);
+  });
+
+  void it("rejects n=1 re-entry after a completed fan-out plan_review", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      if (input.step.agent === agents.implementer) return stopImplementation(input);
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir);
+    await driveToReview(options, executor);
+
+    const runDir = runDirFor(dir, options.runId);
+    const checkpoint = loadRunState(dir, options.runId);
+    if (checkpoint.stack === undefined) assert.fail("expected stack checkpoint");
+    (checkpoint.stack as unknown as { phase: string; planRework?: number }).phase = "plan_review";
+    (checkpoint.stack as unknown as { planRework?: number }).planRework = 1;
+    fs.writeFileSync(path.join(runDir, "run.json"), `${JSON.stringify(checkpoint, null, 2)}\n`, "utf-8");
+
+    const resumeExecutor = new FakeExecutor((input) => ok(input, review("pass")));
+    await assert.rejects(
+      () =>
+        runStack({
+          ...options,
+          fanout: fanout({ n: 1 }),
+          executor: resumeExecutor,
+          resume: loadRunState(dir, options.runId),
+        }),
+      (error: unknown) => error instanceof FanoutInputError && /completed fan-out plan_review/.test(error.message),
+    );
+    assert.deepEqual(resumeExecutor.calls, []);
+  });
+
+  void it("does not count pending node slots as sessions when agentUsage is missing", async () => {
+    const dir = gitRepo();
+    const options = fanoutOptions(failingNodeTwo(dir), dir);
+    await driveToReview(options, options.executor);
+
+    const runDir = runDirFor(dir, options.runId);
+    const checkpoint = loadRunState(dir, options.runId);
+    const node = checkpoint.steps.find((step) => step.stepId === "plan-review-g1-node-2");
+    assert.ok(node);
+    node.status = "failed";
+    node.error = "fanout node pending";
+    node.cost = 0;
+    node.costKnown = true;
+    node.attempt = 1;
+    node.priorCost = undefined;
+    node.priorCostKnown = undefined;
+    if (checkpoint.stack?.fanout === undefined) assert.fail("expected fanout manifest");
+    checkpoint.stack.fanout.nodes[2].state = "pending";
+    delete checkpoint.stack.agentUsage;
+    fs.writeFileSync(path.join(runDir, "run.json"), `${JSON.stringify(checkpoint, null, 2)}\n`, "utf-8");
+
+    const resumeExecutor = new FakeExecutor((input) => {
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      return stopImplementation(input);
+    });
+    const resumed = await runStack({
+      ...options,
+      executor: resumeExecutor,
+      maxCost: 5,
+      budgetFor: (agent) => (agent === "reviewer" ? { maxSteps: 3 } : undefined),
+      resume: loadRunState(dir, options.runId),
+    });
+
+    // A pending (never started) slot is known-zero, so resume under --max-cost is allowed.
+    assert.deepEqual(nodeCalls(resumeExecutor).map((input) => input.step.id), ["plan-review-g1-node-2"]);
+    assert.match(resumed.state.error ?? "", /implementation stopped/);
+  });
+
+  void it("fails an aggregated blocked resume when SPEC.md changed meanwhile", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("blocked", "environment"));
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir);
+    await driveToReview(options, executor);
+
+    fs.appendFileSync(path.join(dir, "SPEC.md"), "\ntampered\n", "utf-8");
+    const resumeExecutor = new FakeExecutor((input) => ok(input, review("pass")));
+    const resumed = await runStack({
+      ...options,
+      executor: resumeExecutor,
+      resume: loadRunState(dir, options.runId),
+    });
+    assert.equal(resumed.state.status, "failed");
+    assert.match(resumed.state.error ?? "", /SPEC\.md/);
+    assert.deepEqual(resumeExecutor.calls, []);
+  });
+
+  void it("rejects a missing or extra node slot as invalid_checkpoint", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id === "plan-review-g1-node-2") return { ...ok(input, ""), status: "failed", error: "boom" };
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir);
+    await driveToReview(options, executor);
+
+    const runDir = runDirFor(dir, options.runId);
+    const missing = loadRunState(dir, options.runId);
+    missing.steps = missing.steps.filter((step) => step.stepId !== "plan-review-g1-node-0");
+    fs.writeFileSync(path.join(runDir, "run.json"), `${JSON.stringify(missing, null, 2)}\n`, "utf-8");
+    await assert.rejects(
+      () => runStack({ ...options, executor: new FakeExecutor((input) => ok(input, review("pass"))), resume: loadRunState(dir, options.runId) }),
+      (error: unknown) => error instanceof FanoutCheckpointError && error.code === "invalid_checkpoint",
+    );
+
+    const extraDir = gitRepo();
+    const extraExecutor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id === "plan-review-g1-node-2") return { ...ok(input, ""), status: "failed", error: "boom" };
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      return ok(input, draft("# approved spec"));
+    });
+    const extraOptions = fanoutOptions(extraExecutor, extraDir);
+    await driveToReview(extraOptions, extraExecutor);
+    const extraRunDir = runDirFor(extraDir, extraOptions.runId);
+    const extra = loadRunState(extraDir, extraOptions.runId);
+    extra.steps.push({ ...extra.steps.find((step) => step.stepId === "plan-review-g1-node-0")!, stepId: "plan-review-g1-node-9" });
+    fs.writeFileSync(path.join(extraRunDir, "run.json"), `${JSON.stringify(extra, null, 2)}\n`, "utf-8");
+    await assert.rejects(
+      () => runStack({ ...extraOptions, executor: new FakeExecutor((input) => ok(input, review("pass"))), resume: loadRunState(extraDir, extraOptions.runId) }),
+      (error: unknown) => error instanceof FanoutCheckpointError && error.code === "invalid_checkpoint",
+    );
+  });
+
+  void it("rejects a negative fanoutGeneration as invalid_checkpoint", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id === "plan-review-g1-node-2") return { ...ok(input, ""), status: "failed", error: "boom" };
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir);
+    await driveToReview(options, executor);
+
+    const runDir = runDirFor(dir, options.runId);
+    const checkpoint = loadRunState(dir, options.runId);
+    if (checkpoint.stack === undefined) assert.fail("expected stack checkpoint");
+    checkpoint.stack.fanoutGeneration = -1;
+    fs.writeFileSync(path.join(runDir, "run.json"), `${JSON.stringify(checkpoint, null, 2)}\n`, "utf-8");
+    await assert.rejects(
+      () => runStack({ ...options, executor: new FakeExecutor((input) => ok(input, review("pass"))), resume: loadRunState(dir, options.runId) }),
+      (error: unknown) => error instanceof FanoutCheckpointError && error.code === "invalid_checkpoint",
+    );
+  });
+
+  void it("rejects an active manifest when review.n drops to 1, without sessions", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id === "plan-review-g1-node-2") return { ...ok(input, ""), status: "failed", error: "boom" };
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir);
+    await driveToReview(options, executor);
+
+    const resumeExecutor = new FakeExecutor((input) => ok(input, review("pass")));
+    await assert.rejects(
+      () => runStack({
+        ...options,
+        fanout: fanout({ n: 1 }),
+        executor: resumeExecutor,
+        resume: loadRunState(dir, options.runId),
+      }),
+      (error: unknown) => error instanceof FanoutInputError && error.code === "invalid_input" && /manifest n=3/.test(error.message),
+    );
+    assert.deepEqual(resumeExecutor.calls, []);
+  });
+
+  void it("rejects n=1 after a completed fan-out phase instead of reusing the aggregate", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      if (input.step.agent === agents.implementer) return stopImplementation(input);
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir);
+    await driveToReview(options, executor);
+
+    const checkpoint = loadRunState(dir, options.runId);
+    if (checkpoint.stack === undefined) assert.fail("expected stack checkpoint");
+    // A later rework re-enters plan_review with n=1.
+    (checkpoint.stack as unknown as { phase: string; planRework?: number }).phase = "plan_review";
+    (checkpoint.stack as unknown as { planRework?: number }).planRework = 1;
+    fs.writeFileSync(path.join(runDirFor(dir, options.runId), "run.json"), `${JSON.stringify(checkpoint, null, 2)}\n`, "utf-8");
+
+    const resumeExecutor = new FakeExecutor((input) => ok(input, review("pass")));
+    await assert.rejects(
+      () => runStack({
+        ...options,
+        fanout: fanout({ n: 1 }),
+        executor: resumeExecutor,
+        resume: loadRunState(dir, options.runId),
+      }),
+      (error: unknown) => error instanceof FanoutInputError && /completed fan-out/.test(error.message),
+    );
+    assert.deepEqual(resumeExecutor.calls, []);
+  });
+
+  void it("keeps strict n=1 behavior when fan-out is configured off", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, stackPlan("One", [planCard("alpha")]));
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.agent === agents.implementer) return stopImplementation(input);
+      return ok(input, draft("# approved spec"));
+    });
+    const options = fanoutOptions(executor, dir, { n: 1 });
+
+    const result = await driveToReview(options, executor, stackPlan("One", [planCard("alpha")]));
+
+    assert.equal(nodeCalls(executor).length, 0);
+    assert.ok(executor.calls.includes("plan-review"));
+    assert.equal(result.state.stack?.fanout, undefined);
+    assert.equal(result.state.stack?.lastFanout, undefined);
+    const aggregate = result.state.steps.find((step) => step.stepId === "plan-review");
+    assert.equal(aggregate?.sessionID, "ses-plan-review");
+  });
+
+  void it("does not derive phantom reviewer sessions from pending or synthetic slots", async () => {
+    const dir = gitRepo();
+    const discover = new FakeExecutor((input) => ok(input, draft("# approved spec")));
+    const options = fanoutOptions(discover, dir);
+    await runStack(options);
+
+    const checkpoint = loadRunState(dir, options.runId);
+    if (checkpoint.stack === undefined) assert.fail("expected stack checkpoint");
+    delete checkpoint.stack.agentUsage;
+    const now = new Date().toISOString();
+    checkpoint.steps.push(
+      {
+        stepId: "plan-review-g1-node-0",
+        agent: "reviewer",
+        role: "reviewer",
+        sessionID: "",
+        status: "failed",
+        text: "",
+        transcript: "",
+        error: "fanout node pending",
+        cost: 0,
+        costKnown: true,
+        attempt: 1,
+        startedAt: now,
+        endedAt: now,
+        durationMs: 0,
+        permissionDecisions: [],
+      },
+      {
+        stepId: "plan-review",
+        agent: "reviewer",
+        role: "reviewer",
+        sessionID: "",
+        status: "succeeded",
+        text: "{}",
+        transcript: "{}",
+        cost: 0,
+        costKnown: true,
+        attempt: 1,
+        priorCost: 0,
+        priorCostKnown: true,
+        startedAt: now,
+        endedAt: now,
+        durationMs: 0,
+        permissionDecisions: [],
+      },
+    );
+    // C7 orphan rule: a generation slot must be backed by a summary of the same generation.
+    checkpoint.stack.lastFanout = [
+      {
+        phase: "plan_review",
+        generation: 1,
+        n: 1,
+        partition: "area",
+        seed: 0,
+        aggregate: JSON.parse(review("pass")),
+        aggregateHash: hash("aggregate"),
+        nodes: [{ index: 0, focus: ["alpha"], status: "succeeded", verdict: "pass", defect: "none" }],
+        hashBefore: { spec: hash("spec"), plan: hash("plan") },
+        hashAfter: { spec: hash("spec"), plan: hash("plan") },
+        fingerprintBefore: "fingerprint",
+        fingerprintAfter: "fingerprint",
+        coverage: [],
+      },
+    ];
+    fs.writeFileSync(
+      path.join(runDirFor(dir, options.runId), "run.json"),
+      `${JSON.stringify(checkpoint, null, 2)}\n`,
+      "utf-8",
+    );
+
+    const resumed = await runStack({
+      ...options,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+    const reviewerUsage = resumed.state.stack?.agentUsage?.reviewer;
+    assert.equal(reviewerUsage === undefined ? 0 : reviewerUsage.sessions, 0);
+  });
+});
+
+void describe("runStack verifying fanout", () => {
+  const defaultAngles = ["spec", "regressions", "state", "security"];
+
+  function verifyFanout(n: number, angles: string[] = defaultAngles): FanoutSettings {
+    return {
+      review: { n: 1, partition: "area", seed: 0 },
+      verify: { n, partition: "angle", seed: 0, angles: [...angles] },
+    };
+  }
+
+  function verifyOptions(
+    executor: Executor,
+    dir: string,
+    fanout: FanoutSettings = verifyFanout(3),
+    overrides: Partial<RunStackOptions> = {},
+  ): RunStackOptions {
+    return baseOptions(executor, {
+      projectDir: dir,
+      workDir: dir,
+      fanout,
+      ...overrides,
+    });
+  }
+
+  function oneCard(): string {
+    return stackPlan("Verify goal", [planCard("card-one")]);
+  }
+
+  async function driveVerify(
+    options: RunStackOptions,
+    executor: Executor,
+    plan = oneCard(),
+  ): Promise<Awaited<ReturnType<typeof runStack>>> {
+    const discover = new FakeExecutor(
+      (input) => ok(input, input.step.id === "discover" ? draft("# approved spec") : plan),
+    );
+    await runStack({ ...options, executor: discover });
+    return runStack({
+      ...options,
+      executor,
+      resume: loadRunState(options.projectDir, options.runId),
+      approveSpec: true,
+    });
+  }
+
+  function verifyNodeCalls(executor: FakeExecutor): ExecutorInput[] {
+    return executor.inputs.filter(
+      (input) => input.step.id.includes("-g") && input.step.id.includes("-node-"),
+    );
+  }
+
+  function baseBehavior(dir: string) {
+    return (input: ExecutorInput): StepExecution => {
+      if (input.step.id === "plan") return ok(input, oneCard());
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-card-one") {
+        fs.writeFileSync(path.join(dir, "implementation.txt"), "implemented\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id === "verify-card-one" || input.step.id.startsWith("verify-card-one-g")) {
+        return ok(input, verifyVerdict("pass"));
+      }
+      return ok(input, "Closed without additional docs changes");
+    };
+  }
+
+  void it("runs exactly n verifier sessions over all angles and finds the aggregate by the legacy id", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor(baseBehavior(dir));
+    const options = verifyOptions(executor, dir);
+
+    const result = await driveVerify(options, executor);
+
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    const calls = verifyNodeCalls(executor);
+    assert.deepEqual(
+      calls.map((input) => input.step.id),
+      ["verify-card-one-g1-node-0", "verify-card-one-g1-node-1", "verify-card-one-g1-node-2"],
+    );
+    for (const input of calls) {
+      assert.equal(input.step.agent, "verifier");
+      for (const action of ["edit", "shell", "subagent"]) {
+        assert.ok(input.step.permissions?.some((rule) => rule.action === action && rule.effect === "deny"));
+      }
+      assert.match(input.prompt, /## Focus/);
+      assert.match(input.prompt, /outside focus/);
+      assert.match(input.prompt, /## Gate evidence/);
+    }
+    assert.equal(executor.calls.includes("verify-card-one"), false);
+
+    const summary = result.state.stack?.lastFanout?.find((item) => item.phase === "verifying");
+    assert.ok(summary);
+    const assigned = new Set(summary!.nodes.flatMap((node) => node.focus));
+    assert.deepEqual([...assigned].sort(), [...defaultAngles].sort());
+    for (const node of summary!.nodes) assert.ok(node.focus.length > 0);
+    assert.equal(summary!.generation, 1);
+    assert.equal(summary!.card, "card-one");
+
+    const aggregate = result.state.steps.find((step) => step.stepId === "verify-card-one");
+    assert.equal(aggregate?.sessionID, "");
+    assert.equal(aggregate?.cost, 0);
+    assert.equal(aggregate?.attempt, 1);
+    assert.equal(aggregate?.verdict?.verdict, "pass");
+
+    const runDir = runDirFor(dir, options.runId);
+    assert.equal(fs.existsSync(path.join(runDir, "fanout-verifying-card-one.json")), true);
+    assert.equal(fs.existsSync(path.join(runDir, "fanout-verifying-card-one.md")), true);
+    assert.equal(fs.existsSync(path.join(runDir, "card-01-card-one-verification.md")), true);
+    assert.equal(fs.existsSync(path.join(runDir, "card-01-card-one-diff.md")), true);
+    const verification = fs.readFileSync(path.join(runDir, "card-01-card-one-verification.md"), "utf-8");
+    assert.match(verification, /Verdict: pass/);
+    const closeReport = fs.readFileSync(path.join(runDir, "close-report.md"), "utf-8");
+    assert.match(closeReport, /card-one \| pass/);
+  });
+
+  void it("stops the run on a blocked(environment) node without apply and resumes without sessions", async () => {
+    const dir = gitRepo();
+    let verifyCalls = 0;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, oneCard());
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-card-one") {
+        fs.writeFileSync(path.join(dir, "implementation.txt"), "implemented\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id.startsWith("verify-card-one-g")) {
+        verifyCalls += 1;
+        return ok(input, verifyCalls === 2 ? verifyVerdict("blocked", "Cannot inspect the gate", "environment") : verifyVerdict("pass"));
+      }
+      return ok(input, "must not close");
+    });
+    const options = verifyOptions(executor, dir);
+
+    const result = await driveVerify(options, executor);
+
+    assert.equal(result.state.status, "blocked");
+    assert.match(result.state.error ?? "", /Verdict: blocked/);
+    assert.equal(result.state.stack?.fanout?.status, "aggregated");
+    assert.equal(result.state.stack?.fanout?.aggregate?.verdict.verdict, "blocked");
+    assert.equal(result.state.stack?.lastFanout, undefined);
+    assert.equal(executor.calls.includes("close"), false);
+    assert.equal(result.state.apply, undefined);
+
+    const resumeExecutor = new FakeExecutor((input) => ok(input, verifyVerdict("pass")));
+    const resumed = await runStack({
+      ...options,
+      executor: resumeExecutor,
+      resume: loadRunState(dir, options.runId),
+    });
+    assert.equal(resumed.state.status, "blocked");
+    assert.deepEqual(resumeExecutor.calls, []);
+  });
+
+  void it("returns a changes_requested(code) to one card rework and verifies again at generation 2", async () => {
+    const dir = gitRepo();
+    let implementCalls = 0;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, oneCard());
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-card-one") {
+        implementCalls += 1;
+        fs.writeFileSync(path.join(dir, "implementation.txt"), `${implementCalls}\n`, "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id.startsWith("verify-card-one-g1-")) {
+        return ok(input, verifyVerdict("changes_requested", "Misses an acceptance check", "code"));
+      }
+      if (input.step.id.startsWith("verify-card-one-g2-")) return ok(input, verifyVerdict("pass"));
+      return ok(input, "Closed without additional docs changes");
+    });
+    const options = verifyOptions(executor, dir);
+
+    const result = await driveVerify(options, executor);
+
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    assert.equal(implementCalls, 2);
+    const nodeIds = verifyNodeCalls(executor).map((input) => input.step.id);
+    assert.deepEqual(nodeIds, [
+      "verify-card-one-g1-node-0", "verify-card-one-g1-node-1", "verify-card-one-g1-node-2",
+      "verify-card-one-g2-node-0", "verify-card-one-g2-node-1", "verify-card-one-g2-node-2",
+    ]);
+    assert.equal(result.state.stack?.lastFanout?.length, 1);
+    assert.equal(result.state.stack?.lastFanout?.[0].generation, 2);
+    assert.equal(result.state.stack?.lastFanout?.[0].card, "card-one");
+    assert.equal(result.state.stack?.fanoutGeneration, 2);
+    const aggregate = result.state.steps.find((step) => step.stepId === "verify-card-one");
+    assert.equal(aggregate?.attempt, 2);
+    assert.equal(aggregate?.verdict?.verdict, "pass");
+    const runDir = runDirFor(dir, options.runId);
+    assert.match(
+      fs.readFileSync(path.join(runDir, "fanout-verifying-card-one.json"), "utf-8"),
+      /"generation": 2/,
+    );
+    const runMd = fs.readFileSync(path.join(runDir, "run.md"), "utf-8");
+    assert.match(runMd, /### verify card-one generation 2/);
+    assert.doesNotMatch(runMd, /### verify card-one generation 1/);
+  });
+
+  void it("renders the plan_review summary and the latest verify summary after a card rework", async () => {
+    const dir = gitRepo();
+    const twoCards = stackPlan("Verify goal", [planCard("card-one"), planCard("card-two")]);
+    let implementsOne = 0;
+    let verifyOneWaves = 0;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, twoCards);
+      if (input.step.id.startsWith("plan-review-g")) return ok(input, review("pass"));
+      if (input.step.id.startsWith("implement-card-one")) {
+        implementsOne += 1;
+        fs.writeFileSync(path.join(dir, "card-one.txt"), `${implementsOne}\n`, "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id.startsWith("implement-card-two")) {
+        fs.writeFileSync(path.join(dir, "card-two.txt"), "implemented\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id.startsWith("verify-card-one-g")) {
+        verifyOneWaves += 1;
+        return ok(
+          input,
+          verifyOneWaves === 1
+            ? verifyVerdict("changes_requested", "Misses an acceptance check", "code")
+            : verifyVerdict("pass"),
+        );
+      }
+      if (input.step.id.startsWith("verify-card-two-g")) return ok(input, verifyVerdict("pass"));
+      return ok(input, "Closed without additional docs changes");
+    });
+    const settings: FanoutSettings = {
+      review: { n: 2, partition: "area", seed: 0 },
+      verify: { n: 3, partition: "angle", seed: 0, angles: [...defaultAngles] },
+    };
+    const options = verifyOptions(executor, dir, settings, { projectDir: dir, workDir: dir });
+
+    const result = await driveVerify(options, executor, twoCards);
+
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    assert.equal(implementsOne, 2);
+    // n=3 nodes per wave: the first verify wave requests changes and the
+    // re-entry wave passes, so six node sessions run in total.
+    assert.equal(verifyOneWaves, 6);
+    const phases = result.state.stack?.lastFanout?.map((item) => item.phase).sort();
+    assert.deepEqual(phases, ["plan_review", "verifying", "verifying"]);
+    // P2: `fanoutGeneration` is a monotonic counter incremented on every new
+    // fan-out manifest, not per phase. This run opens plan_review at g1, then
+    // verify card-one at g2 (changes_requested → rework), re-enters verify
+    // card-one at g3 (pass), and finally verifies card-two at g4.
+    const runMd = fs.readFileSync(path.join(runDirFor(dir, options.runId), "run.md"), "utf-8");
+    assert.match(runMd, /### plan review generation 1/);
+    assert.match(runMd, /### verify card-one generation 3/);
+    assert.doesNotMatch(runMd, /### verify card-one generation 2/);
+    assert.match(runMd, /### verify card-two generation 4/);
+  });
+
+  void it("blocks a repeated changes_requested(code) once cardRework is exhausted and resumes without sessions", async () => {
+    const dir = gitRepo();
+    let implementCalls = 0;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, oneCard());
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-card-one") {
+        implementCalls += 1;
+        fs.writeFileSync(path.join(dir, "implementation.txt"), `${implementCalls}\n`, "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id.startsWith("verify-card-one-g")) {
+        return ok(input, verifyVerdict("changes_requested", "Still misses an acceptance check", "code"));
+      }
+      return ok(input, "must not close");
+    });
+    const options = verifyOptions(executor, dir);
+
+    const result = await driveVerify(options, executor);
+
+    assert.equal(result.state.status, "blocked");
+    assert.match(result.state.error ?? "", /card rework limit reached/);
+    assert.equal(implementCalls, 2);
+    assert.deepEqual(
+      verifyNodeCalls(executor).map((input) => input.step.id),
+      [
+        "verify-card-one-g1-node-0", "verify-card-one-g1-node-1", "verify-card-one-g1-node-2",
+        "verify-card-one-g2-node-0", "verify-card-one-g2-node-1", "verify-card-one-g2-node-2",
+      ],
+    );
+    // R9: the second aggregate keeps the manifest; only generation 1 is summarized.
+    assert.equal(result.state.stack?.fanout?.status, "aggregated");
+    assert.equal(result.state.stack?.fanout?.generation, 2);
+    assert.equal(result.state.stack?.fanout?.aggregate?.verdict.verdict, "changes_requested");
+    assert.equal(result.state.stack?.fanout?.aggregate?.verdict.defect, "code");
+    assert.equal(result.state.stack?.lastFanout?.length, 1);
+    assert.equal(result.state.stack?.lastFanout?.[0].generation, 1);
+    assert.equal(executor.calls.includes("close"), false);
+    assert.equal(result.state.apply, undefined);
+
+    const resumeExecutor = new FakeExecutor((input) => ok(input, verifyVerdict("pass")));
+    const resumed = await runStack({
+      ...options,
+      executor: resumeExecutor,
+      resume: loadRunState(dir, options.runId),
+    });
+    assert.equal(resumed.state.status, "blocked");
+    assert.match(resumed.state.error ?? "", /card rework limit reached/);
+    assert.deepEqual(resumeExecutor.calls, []);
+  });
+
+  void it("returns a changes_requested(plan) to one replan and verifies the revised card at generation 2", async () => {
+    const dir = gitRepo();
+    const revised = stackPlan("Verify goal", [
+      { ...planCard("card-one"), what: "Use only the standard library" },
+    ]);
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, oneCard());
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-card-one") {
+        fs.writeFileSync(path.join(dir, "implementation.txt"), "implemented\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id.startsWith("verify-card-one-g1-")) {
+        return ok(input, verifyVerdict("changes_requested", "The card violates a SPEC acceptance", "plan"));
+      }
+      if (input.step.id === "card-plan-card-one") return ok(input, revised);
+      if (input.step.id === "card-plan-review-card-one") return ok(input, review("pass"));
+      if (input.step.id.startsWith("verify-card-one-g2-")) return ok(input, verifyVerdict("pass"));
+      return ok(input, "Closed without additional docs changes");
+    });
+    const options = verifyOptions(executor, dir);
+
+    const result = await driveVerify(options, executor);
+
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    assert.ok(executor.calls.includes("card-plan-card-one"));
+    assert.ok(executor.calls.includes("card-plan-review-card-one"));
+    assert.deepEqual(
+      verifyNodeCalls(executor).map((input) => input.step.id),
+      [
+        "verify-card-one-g1-node-0", "verify-card-one-g1-node-1", "verify-card-one-g1-node-2",
+        "verify-card-one-g2-node-0", "verify-card-one-g2-node-1", "verify-card-one-g2-node-2",
+      ],
+    );
+    assert.equal(result.state.stack?.lastFanout?.length, 1);
+    assert.equal(result.state.stack?.lastFanout?.[0].generation, 2);
+  });
+
+  void it("stops on a changes_requested(spec) aggregate and resumes without sessions", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, oneCard());
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-card-one") {
+        fs.writeFileSync(path.join(dir, "implementation.txt"), "implemented\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id.startsWith("verify-card-one-g")) {
+        return ok(input, verifyVerdict("changes_requested", "The SPEC contradicts itself", "spec"));
+      }
+      return ok(input, "must not close");
+    });
+    const options = verifyOptions(executor, dir);
+
+    const result = await driveVerify(options, executor);
+
+    assert.equal(result.state.status, "blocked");
+    assert.match(result.state.error ?? "", /card verify defect: spec/);
+    assert.equal(result.state.stack?.fanout?.status, "aggregated");
+    assert.equal(result.state.stack?.lastFanout, undefined);
+    assert.equal(executor.calls.includes("close"), false);
+
+    const resumeExecutor = new FakeExecutor((input) => ok(input, verifyVerdict("pass")));
+    const resumed = await runStack({
+      ...options,
+      executor: resumeExecutor,
+      resume: loadRunState(dir, options.runId),
+    });
+    assert.equal(resumed.state.status, "blocked");
+    assert.deepEqual(resumeExecutor.calls, []);
+  });
+
+  void it("fails the phase on an invalid verifier node verdict", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, oneCard());
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-card-one") {
+        fs.writeFileSync(path.join(dir, "implementation.txt"), "implemented\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id === "verify-card-one-g1-node-1") return ok(input, "Looks fine");
+      if (input.step.id.startsWith("verify-card-one-g")) return ok(input, verifyVerdict("pass"));
+      return ok(input, "must not close");
+    });
+    const options = verifyOptions(executor, dir);
+
+    const result = await driveVerify(options, executor);
+
+    assert.equal(result.state.status, "failed");
+    assert.match(result.state.error ?? "", /invalid verdict/);
+    assert.equal(result.state.stack?.phase, "verifying");
+    assert.equal(result.state.stack?.fanout?.status, "running");
+    assert.equal(executor.calls.includes("close"), false);
+    const statuses = result.state.steps
+      .filter((step) => step.stepId.includes("-node-"))
+      .map((step) => step.status)
+      .sort();
+    assert.deepEqual(statuses, ["failed", "succeeded", "succeeded"]);
+  });
+
+  void it("blocks when cardPlanRework is exhausted and resumes without sessions", async () => {
+    const dir = gitRepo();
+    const revised = stackPlan("Verify goal", [
+      { ...planCard("card-one"), what: "Use only the standard library" },
+    ]);
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, oneCard());
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-card-one") {
+        fs.writeFileSync(path.join(dir, "implementation.txt"), "implemented\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id.startsWith("verify-card-one-g")) {
+        return ok(input, verifyVerdict("changes_requested", "The card violates a SPEC acceptance", "plan"));
+      }
+      if (input.step.id === "card-plan-card-one") return ok(input, revised);
+      if (input.step.id === "card-plan-review-card-one") return ok(input, review("pass"));
+      return ok(input, "must not close");
+    });
+    const options = verifyOptions(executor, dir);
+
+    const result = await driveVerify(options, executor);
+
+    assert.equal(result.state.status, "blocked");
+    assert.match(result.state.error ?? "", /card plan rework limit reached/);
+    assert.equal(result.state.stack?.fanout?.status, "aggregated");
+    assert.equal(executor.calls.includes("close"), false);
+
+    const resumeExecutor = new FakeExecutor((input) => ok(input, verifyVerdict("pass")));
+    const resumed = await runStack({
+      ...options,
+      executor: resumeExecutor,
+      resume: loadRunState(dir, options.runId),
+    });
+    assert.equal(resumed.state.status, "blocked");
+    assert.deepEqual(resumeExecutor.calls, []);
+  });
+
+  void it("rejects n=1 re-entry after a completed fan-out verify without sessions", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor(baseBehavior(dir));
+    const options = verifyOptions(executor, dir);
+    await driveVerify(options, executor);
+
+    const runDir = runDirFor(dir, options.runId);
+    const checkpoint = loadRunState(dir, options.runId);
+    if (checkpoint.stack === undefined) assert.fail("expected stack checkpoint");
+    (checkpoint.stack as unknown as { phase: string }).phase = "verifying";
+    fs.writeFileSync(path.join(runDir, "run.json"), `${JSON.stringify(checkpoint, null, 2)}\n`, "utf-8");
+
+    const resumeExecutor = new FakeExecutor((input) => ok(input, verifyVerdict("pass")));
+    await assert.rejects(
+      () =>
+        runStack({
+          ...options,
+          fanout: verifyFanout(1),
+          executor: resumeExecutor,
+          resume: loadRunState(dir, options.runId),
+        }),
+      (error: unknown) => error instanceof FanoutInputError && /completed fan-out verifying/.test(error.message),
+    );
+    assert.deepEqual(resumeExecutor.calls, []);
+  });
+
+  void it("rejects enabling fan-out over a legacy single verifier slot without sessions", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor(baseBehavior(dir));
+    const options = verifyOptions(executor, dir, verifyFanout(1));
+    const result = await driveVerify(options, executor);
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    assert.ok(executor.calls.includes("verify-card-one"));
+
+    const runDir = runDirFor(dir, options.runId);
+    const checkpoint = loadRunState(dir, options.runId);
+    if (checkpoint.stack === undefined) assert.fail("expected stack checkpoint");
+    (checkpoint.stack as unknown as { phase: string }).phase = "verifying";
+    fs.writeFileSync(path.join(runDir, "run.json"), `${JSON.stringify(checkpoint, null, 2)}\n`, "utf-8");
+
+    const resumeExecutor = new FakeExecutor((input) => ok(input, verifyVerdict("pass")));
+    await assert.rejects(
+      () =>
+        runStack({
+          ...options,
+          fanout: verifyFanout(3),
+          executor: resumeExecutor,
+          resume: loadRunState(dir, options.runId),
+        }),
+      (error: unknown) => error instanceof FanoutInputError && /legacy verify-card-one/.test(error.message),
+    );
+    assert.deepEqual(resumeExecutor.calls, []);
+  });
+
+  void it("stops before the verifier wave when its maxCost budget is exhausted or unknown", async () => {
+    for (const costKnown of [true, false]) {
+      const dir = gitRepo();
+      const failing = new FakeExecutor((input) => {
+        if (input.step.id === "plan") return ok(input, oneCard());
+        if (input.step.id === "plan-review") return ok(input, review("pass"));
+        if (input.step.id === "implement-card-one") {
+          fs.writeFileSync(path.join(dir, "implementation.txt"), "implemented\n", "utf-8");
+          return ok(input, "implemented");
+        }
+        if (input.step.id === "verify-card-one-g1-node-2") {
+          return { ...ok(input, ""), status: "failed", error: "provider failed" };
+        }
+        if (input.step.id.startsWith("verify-card-one-g")) return ok(input, verifyVerdict("pass"));
+        return ok(input, "must not close");
+      });
+      const options = verifyOptions(failing, dir);
+      const result = await driveVerify(options, failing);
+      assert.equal(result.state.status, "failed");
+
+      const checkpoint = loadRunState(dir, options.runId);
+      if (checkpoint.stack?.agentUsage?.verifier === undefined) assert.fail("expected verifier usage");
+      checkpoint.stack.agentUsage.verifier = { cost: costKnown ? 5 : 1, costKnown, sessions: 3 };
+      fs.writeFileSync(
+        path.join(runDirFor(dir, options.runId), "run.json"),
+        `${JSON.stringify(checkpoint, null, 2)}\n`,
+        "utf-8",
+      );
+
+      const resumeExecutor = new FakeExecutor((input) => ok(input, verifyVerdict("pass")));
+      const resumed = await runStack({
+        ...options,
+        executor: resumeExecutor,
+        budgetFor: (agent) => (agent === "verifier" ? { maxCost: 1 } : undefined),
+        resume: loadRunState(dir, options.runId),
+      });
+
+      assert.deepEqual(resumeExecutor.calls, []);
+      assert.equal(resumed.state.status, "failed");
+      assert.match(
+        resumed.state.error ?? "",
+        costKnown
+          ? /budget reached before fanout verify/
+          : /cost is unknown for verifier before fanout verify/,
+      );
+    }
+  });
+
+  void it("keeps the legacy single verifier session when verify.n=1", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor(baseBehavior(dir));
+    const options = verifyOptions(executor, dir, verifyFanout(1));
+
+    const result = await driveVerify(options, executor);
+
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    assert.deepEqual(verifyNodeCalls(executor), []);
+    assert.ok(executor.calls.includes("verify-card-one"));
+    assert.equal(result.state.stack?.fanout, undefined);
+    assert.equal(result.state.stack?.lastFanout, undefined);
+    const runDir = runDirFor(dir, options.runId);
+    assert.equal(fs.existsSync(path.join(runDir, "fanout-verifying-card-one.json")), false);
+  });
+});
+
+void describe("runStack fanout DoD fixtures", () => {
+  const defaultAngles = ["spec", "regressions", "state", "security"];
+
+  function fixtureFanout(reviewN: number, verifyN = 1): FanoutSettings {
+    return {
+      review: { n: reviewN, partition: "area", seed: 0 },
+      verify: { n: verifyN, partition: "angle", seed: 0, angles: [...defaultAngles] },
+    };
+  }
+
+  function threeCards(): string {
+    return stackPlan("Fan-out DoD goal", [planCard("alpha"), planCard("beta"), planCard("gamma")]);
+  }
+
+  function oneCard(): string {
+    return stackPlan("Fan-out DoD verify goal", [planCard("card-one")]);
+  }
+
+  function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async function driveToReview(
+    options: RunStackOptions,
+    executor: Executor,
+    plan = threeCards(),
+  ): Promise<Awaited<ReturnType<typeof runStack>>> {
+    const discover = new FakeExecutor((input) =>
+      ok(input, input.step.id === "discover" ? draft("# approved spec") : plan),
+    );
+    await runStack({ ...options, executor: discover });
+    return runStack({
+      ...options,
+      executor,
+      resume: loadRunState(options.projectDir, options.runId),
+      approveSpec: true,
+    });
+  }
+
+  async function driveToVerify(
+    options: RunStackOptions,
+    executor: Executor,
+    plan = oneCard(),
+  ): Promise<Awaited<ReturnType<typeof runStack>>> {
+    const discover = new FakeExecutor((input) =>
+      ok(input, input.step.id === "discover" ? draft("# approved spec") : plan),
+    );
+    await runStack({ ...options, executor: discover });
+    return runStack({
+      ...options,
+      executor,
+      resume: loadRunState(options.projectDir, options.runId),
+      approveSpec: true,
+    });
+  }
+
+  function nodeSlots(result: Awaited<ReturnType<typeof runStack>>): StepExecution[] {
+    return result.state.steps.filter((step) => step.stepId.includes("-node-"));
+  }
+
+  function activeManifest(result: Awaited<ReturnType<typeof runStack>>): FanoutManifest {
+    const manifest = result.state.stack?.fanout;
+    if (manifest === undefined) assert.fail("expected an active fan-out manifest");
+    return manifest;
+  }
+
+  async function reviewFixture(order: number[]): Promise<{
+    result: Awaited<ReturnType<typeof runStack>>;
+    executor: FakeExecutor;
+    options: RunStackOptions;
+  }> {
+    const dir = gitRepo();
+    const executor = new FakeExecutor(async (input) => {
+      if (input.step.id === "plan") return ok(input, threeCards());
+      const node = /^plan-review-g1-node-(\d+)$/.exec(input.step.id);
+      if (node !== null) {
+        const index = Number(node[1]);
+        await sleep(order[index]);
+        if (index === 0) return ok(input, review("pass"));
+        if (index === 1) {
+          // M7/R3: a critical finding outside the node focus must still reach the aggregate.
+          return ok(input, review("changes_requested", "Critical regression outside focus in alpha", "code", "critical"));
+        }
+        return ok(input, review("blocked", "Beta area cannot be inspected without the provider", "environment"));
+      }
+      if (input.step.agent === agents.implementer) return stopImplementation(input);
+      return ok(input, draft("# approved spec"));
+    });
+    const options = baseOptions(executor, {
+      projectDir: dir,
+      workDir: dir,
+      fanout: fixtureFanout(3),
+    });
+    const result = await driveToReview(options, executor);
+    return { result, executor, options };
+  }
+
+  void it("reviews three areas with three read-only sessions and a deterministic blocked aggregate", async () => {
+    const first = await reviewFixture([0, 10, 20]);
+    const second = await reviewFixture([20, 0, 10]);
+
+    for (const fixture of [first, second]) {
+      const { result, executor } = fixture;
+      assert.equal(result.state.status, "blocked", result.state.error ?? "unexpected status");
+      const manifest = activeManifest(result);
+      assert.equal(manifest.phase, "plan_review");
+      assert.equal(manifest.status, "aggregated");
+      assert.equal(manifest.partition, "area");
+      assert.equal(manifest.n, 3);
+      assert.equal(manifest.generation, 1);
+      assert.deepEqual(manifest.pool, ["alpha", "beta", "gamma"]);
+      assert.deepEqual(manifest.nodes.map((node) => node.focus), [["alpha"], ["beta"], ["gamma"]]);
+
+      const aggregate = manifest.aggregate;
+      if (aggregate === undefined) assert.fail("expected an aggregate verdict");
+      assert.equal(aggregate.verdict.verdict, "blocked");
+      assert.equal(aggregate.verdict.defect, "environment");
+      assert.ok(
+        aggregate.verdict.findings.some(
+          (finding) => finding.severity === "critical" && /outside focus/.test(finding.problem),
+        ),
+        "the outside-focus critical finding is missing from the aggregate",
+      );
+
+      // Aggregate is valid JSON verdict and available at the legacy slot id.
+      const slot = result.state.steps.find((step) => step.stepId === "plan-review");
+      if (slot === undefined) assert.fail("expected the legacy plan-review aggregate slot");
+      assert.equal(slot.sessionID, "");
+      assert.equal(slot.cost, 0);
+      assert.equal(slot.attempt, 1);
+      assert.deepEqual(parseVerdict(slot.text), aggregate.verdict);
+
+      // Read-only evidence must be recorded and unchanged before/after.
+      assert.ok(manifest.fingerprintBefore);
+      assert.equal(manifest.fingerprintBefore, manifest.fingerprintAfter);
+      assert.deepEqual(manifest.hashBefore, manifest.hashAfter);
+
+      // Exactly three node sessions, each with its own cost/model/sessionID.
+      const slots = nodeSlots(result);
+      assert.equal(slots.length, 3);
+      for (const step of slots) {
+        assert.equal(step.status, "succeeded");
+        assert.equal(step.cost, 0.001);
+        assert.equal(step.costKnown, true);
+        assert.equal(step.model, "test/model#high");
+        assert.equal(step.sessionID, `ses-${step.stepId}`);
+      }
+      assert.equal(executor.inputs.filter((input) => input.step.id.includes("-node-")).length, 3);
+      assert.equal(executor.calls.includes("plan-review"), false);
+    }
+
+    assert.equal(
+      first.result.state.stack?.fanout?.aggregate?.aggregateHash,
+      second.result.state.stack?.fanout?.aggregate?.aggregateHash,
+    );
+  });
+
+  async function verifyBlockedFixture(order: number[]): Promise<{
+    result: Awaited<ReturnType<typeof runStack>>;
+    executor: FakeExecutor;
+  }> {
+    const dir = gitRepo();
+    const executor = new FakeExecutor(async (input) => {
+      if (input.step.id === "plan") return ok(input, oneCard());
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-card-one") {
+        fs.writeFileSync(path.join(dir, "implementation.txt"), "implemented\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      const node = /^verify-card-one-g1-node-(\d+)$/.exec(input.step.id);
+      if (node !== null) {
+        const index = Number(node[1]);
+        await sleep(order[index]);
+        return ok(input, index === 1 ? verifyVerdict("blocked") : verifyVerdict("pass"));
+      }
+      return ok(input, "must not close");
+    });
+    const options = baseOptions(executor, {
+      projectDir: dir,
+      workDir: dir,
+      fanout: fixtureFanout(1, 3),
+    });
+    const result = await driveToVerify(options, executor);
+    return { result, executor };
+  }
+
+  void it("verifies four angles on three nodes and blocks on [pass, blocked(environment)]", async () => {
+    const first = await verifyBlockedFixture([0, 10, 20]);
+    const second = await verifyBlockedFixture([20, 0, 10]);
+
+    for (const fixture of [first, second]) {
+      const { result, executor } = fixture;
+      assert.equal(result.state.status, "blocked", result.state.error ?? "unexpected status");
+      assert.match(result.state.error ?? "", /Verdict: blocked/);
+      assert.equal(stackExitCode(result.state), 2);
+      assert.equal(result.state.apply, undefined);
+      assert.equal(executor.calls.includes("close"), false);
+      assert.equal(executor.calls.includes("apply"), false);
+
+      const manifest = activeManifest(result);
+      assert.equal(manifest.phase, "verifying");
+      assert.equal(manifest.card, "card-one");
+      assert.equal(manifest.n, 3);
+      assert.equal(manifest.status, "aggregated");
+      const aggregate = manifest.aggregate;
+      if (aggregate === undefined) assert.fail("expected an aggregate verdict");
+      assert.equal(aggregate.verdict.verdict, "blocked");
+      assert.equal(aggregate.verdict.defect, "environment");
+      assert.ok((manifest.coverage ?? []).length > 0, "blocked(environment) must record an uncovered angle");
+
+      const assigned = manifest.nodes.flatMap((node) => node.focus);
+      assert.equal(manifest.nodes.length, 3);
+      for (const node of manifest.nodes) assert.ok(node.focus.length > 0);
+      assert.deepEqual([...assigned].sort(), [...defaultAngles].sort());
+
+      const slot = result.state.steps.find((step) => step.stepId === "verify-card-one");
+      if (slot === undefined) assert.fail("expected the legacy verify-card-one aggregate slot");
+      assert.equal(slot.sessionID, "");
+      assert.equal(slot.cost, 0);
+      assert.deepEqual(parseVerdict(slot.text), aggregate.verdict);
+
+      assert.equal(nodeSlots(result).length, 3);
+      assert.equal(executor.inputs.filter((input) => input.step.id.includes("-node-")).length, 3);
+      assert.equal(executor.calls.includes("verify-card-one"), false);
+    }
+
+    assert.equal(
+      first.result.state.stack?.fanout?.aggregate?.aggregateHash,
+      second.result.state.stack?.fanout?.aggregate?.aggregateHash,
+    );
+  });
+
+  void it("takes a verify pass into closing with aggregate evidence in the close report", async () => {
+    const dir = gitRepo();
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") return ok(input, oneCard());
+      if (input.step.id === "plan-review") return ok(input, review("pass"));
+      if (input.step.id === "implement-card-one") {
+        fs.writeFileSync(path.join(dir, "implementation.txt"), "implemented\n", "utf-8");
+        return ok(input, "implemented");
+      }
+      if (input.step.id.startsWith("verify-card-one-g")) return ok(input, verifyVerdict("pass"));
+      if (input.step.id === "close") return ok(input, "Documentation and invariants are current");
+      return ok(input, draft("# approved spec"));
+    });
+    const options = baseOptions(executor, {
+      projectDir: dir,
+      workDir: dir,
+      fanout: fixtureFanout(1, 3),
+    });
+
+    const result = await driveToVerify(options, executor);
+
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "unexpected status");
+    assert.equal(result.state.stack?.phase, "closing");
+    assert.equal(result.state.apply, undefined);
+    const aggregate = result.state.steps.find((step) => step.stepId === "verify-card-one");
+    assert.equal(aggregate?.verdict?.verdict, "pass");
+    assert.equal(aggregate?.sessionID, "");
+
+    const closeInput = executor.inputs.find((input) => input.step.id === "close");
+    if (closeInput === undefined) assert.fail("expected a close session");
+    assert.match(closeInput.prompt, /Verdict: pass/);
+    assert.match(closeInput.prompt, /### 1\. card-one/);
+    assert.doesNotMatch(closeInput.prompt, /Verdict evidence is missing/);
+
+    const runDir = runDirFor(dir, options.runId);
+    const report = fs.readFileSync(path.join(runDir, "close-report.md"), "utf-8");
+    assert.match(report, /\| 1 \| card-one \| pass \|/);
+    assert.match(report, /test\/model#high/);
+    assert.doesNotMatch(report, /missing|unknown/);
+
+    const runMd = fs.readFileSync(path.join(runDir, "run.md"), "utf-8");
+    assert.match(runMd, /### verify card-one generation 1/);
+    assert.equal(runMd.split("| index | focus |").length - 1, 1);
+    assert.match(runMd, /Closed at:/);
+  });
+
+  void it("fails a non-git plan_review resume before any fan-out session (M8/R3)", async () => {
+    const dir = gitRepo();
+    const firstExecutor = new FakeExecutor((input) => {
+      if (input.step.id === "discover") return ok(input, draft("# approved spec"));
+      if (input.step.id === "plan") return ok(input, threeCards());
+      if (input.step.id === "plan-review") {
+        return { ...ok(input, ""), status: "failed", error: "reviewer unavailable" };
+      }
+      return ok(input, draft("# approved spec"));
+    });
+    const options = baseOptions(firstExecutor, {
+      projectDir: dir,
+      workDir: dir,
+      fanout: fixtureFanout(1),
+    });
+    await runStack(options);
+    const first = await runStack({
+      ...options,
+      resume: loadRunState(dir, options.runId),
+      approveSpec: true,
+    });
+    assert.equal(first.state.stack?.phase, "plan_review");
+    assert.equal(first.state.stack?.fanout, undefined);
+
+    // Crafted resume: SPEC.md, PLAN.md and plan.json (with hashes) already exist,
+    // but the work directory is not a git worktree.
+    const nonGit = tempDir();
+    fs.cpSync(dir, nonGit, {
+      recursive: true,
+      filter: (source) => path.basename(source) !== ".git",
+    });
+    const runFile = path.join(runDirFor(nonGit, options.runId), "run.json");
+    const checkpoint = JSON.parse(fs.readFileSync(runFile, "utf-8")) as RunState;
+    checkpoint.workDir = nonGit;
+    checkpoint.projectDir = nonGit;
+    // The single reviewer slot was never part of a fan-out generation; drop it so
+    // the crafted checkpoint is a clean pre-fan-out plan_review state.
+    checkpoint.steps = checkpoint.steps.filter((step) => step.stepId !== "plan-review");
+    fs.writeFileSync(runFile, `${JSON.stringify(checkpoint, null, 2)}\n`, "utf-8");
+
+    assert.equal(fs.existsSync(path.join(nonGit, "SPEC.md")), true);
+    assert.equal(fs.existsSync(path.join(nonGit, "PLAN.md")), true);
+    assert.equal(fs.existsSync(path.join(nonGit, "plan.json")), true);
+
+    const resumeExecutor = new FakeExecutor((input) => ok(input, review("pass")));
+    const resumed = await runStack({
+      ...options,
+      projectDir: nonGit,
+      workDir: nonGit,
+      fanout: fixtureFanout(3),
+      executor: resumeExecutor,
+      resume: loadRunState(nonGit, options.runId),
+    });
+
+    assert.equal(resumed.state.status, "failed");
+    assert.match(
+      resumed.state.error ?? "",
+      /read-only fingerprint is unavailable|fan-out requires a git worktree/,
+    );
+    assert.equal(resumed.state.stack?.fanout, undefined);
+    assert.equal(resumeExecutor.calls.filter((id) => id.includes("-node-")).length, 0);
   });
 });
