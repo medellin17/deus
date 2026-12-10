@@ -27,6 +27,7 @@ sessions.
 | `team.ts` / `board.ts` | Board-driven coding team, worktree и serialized merge |
 | `team-state.ts` | Team checkpoint `.deus/runs/<runId>/team.json` для resume и audit |
 | `swarm.ts` | Bounded read-only swarm: allowlist, handoffs, лимиты, отчёт и git fingerprint |
+| `fanout.ts` | Mode A: раскладка read-only узлов `plan_review`/`verify`, манифест и слоты, детерминированный code fan-in, рендер `## Fan-out` |
 
 Stack pipeline выполняет одну карточку за раз: implementer меняет файлы, runner
 запускает gate, verifier получает SPEC/PLAN/diff/gate evidence и возвращает strict
@@ -38,7 +39,7 @@ verdict с классом дефекта. `defect: plan` уходит в `replan
 успешного apply. `run.md` и artifacts в `.deus/runs/<runId>/` содержат фазу, hashes,
 текущую карточку, модели, verdict и evidence. `state.stack.agentUsage` хранит расход
 и число сессий по каждому агенту, чтобы эскалация не приписывала траты локала
-платному.
+платному. При `fanout.<phase>.n > 1` фаза выполняется N read-only сессиями одной волной и сводится кодом, а не LLM-сессией.
 
 CLI использует коды `0` (успех), `2` (SPEC approval, block или ожидающий мерж) и
 `1` (failed/interrupted). `printHumanResult` печатает точную resume-команду, а

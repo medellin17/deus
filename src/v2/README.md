@@ -1573,12 +1573,15 @@ npm run v2:smoke
 | `src/v2/permissions.ts` | Политика разрешений |
 | `src/v2/registry.ts` | Реестр агентов: чтение шапки `.opencode/agents/*.md`, роли, бюджеты, модель на агента |
 | `src/v2/board.ts` | Доска задач: SQLite, статусы, flow/stack_run, CAS-аренда, зависимости, события |
+| `src/v2/board-graph.ts` | Чистый построитель графа team-задач для `--board-graph`: узлы, слои, ready/waiting, циклы |
+| `src/v2/board-ready.ts` | Единый предикат готовности задачи для `selectReadyTasks` и графа доски |
 | `src/v2/card-checkpoint.ts` | Единственный writer `card.json`: атомарная запись, CAS, валидация фаз/status/usage |
 | `src/v2/card-stack.ts` | Mini-stack phase 2b: discover, approval/hash, planning, plan review, implementing/verifying/closing |
 | `src/v2/stack-card.ts` | Чистые helpers mini-stack: fingerprint/diff worktree, роутинг и модель карточки, артефакты |
 | `src/v2/team.ts` | Coding team: claim, worktree, gate, serialized merge, auto-lead, stack-маршрут и recovery |
 | `src/v2/team-state.ts` | Team checkpoint `.deus/runs/<runId>/team.json`: resume и audit |
 | `src/v2/swarm.ts` | Bounded read-only swarm: handoffs, лимиты, loop detection, отчёт |
+| `src/v2/fanout.ts` | Mode A: раскладка пула, манифест и слоты чекпоинта, детерминированный code fan-in, progress и блок `## Fan-out` в `run.md` |
 | `src/v2/store.ts` | Владелец `board.db`: WAL, busy timeout, идемпотентные миграции |
 | `src/v2/wake.ts` | Outbox пробуждений: dedup, аренда, волна, потолки, kill-switch |
 | `src/v2/sessions.ts` | Адрес сессии, follow-up, резолв задачи доски в сессию |

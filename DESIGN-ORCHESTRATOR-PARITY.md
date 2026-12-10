@@ -23,7 +23,7 @@
 
 | # | Тема | В deus уже есть | Решение для `gemini-skills` |
 |---|---|---|---|
-| 1 | Fan-out | режим A (SPEC+PLAN в работе): read-only review/verify ×N + code fan-in | read-only роли — **по умолчанию**, когда есть осмысленное деление; `planner`/`implementer` — только по явной просьбе |
+| 1 | Fan-out | режим A (реализован 2026-12-10, C17): read-only review/verify ×N + code fan-in | read-only роли — **по умолчанию**, когда есть осмысленное деление; `planner`/`implementer` — только по явной просьбе |
 | 2 | Gate | да: раннер гоняет проверки проекта в worktree | добавить дешёвый строгий отсев перед `verifier`; evidence обязателен |
 | 3 | Durable state | да: `run.json`, чекпоинт после шага, resume | выводить состояние из артефактов (`PLAN.md`, `.context/`); узкий `write` — только если без него никак |
 

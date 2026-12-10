@@ -1,6 +1,6 @@
 # Deus: параллельный fan-out (режимы A/B/C)
 
-> Статус: **дизайн-заметка, кода нет.** Ревью 2026-12-09: 4 Critical / 10 Major
+> Статус: **A реализован (C17, commit 8dc45a9); B и C1 — дизайн, кода нет.** Ревью 2026-12-09: 4 Critical / 10 Major
 > учтены (см. §12 «Что исправлено после ревью»).
 > Дата: 2026-12-09.
 > Решение: нужны все три режима — A (read-only review/verify), B (best-of-N план),
@@ -23,7 +23,7 @@
 
 | Кирпич | Где | Что реально даёт |
 |---|---|---|
-| Stack с вердиктами | `stack.ts`, `card-stack.ts` | фазы `plan_review` и `verify` уже парсят strict verdict (`parseVerdict` только в `stack.ts:1658,2006,2112`, `card-stack.ts:1269,1886,2137`); overlay read-only (`stackPermissions("reviewer"|"verifier")` → `READ_ONLY_RULES`, `roles.ts:30`) |
+| Stack с вердиктами | `stack.ts`, `card-stack.ts` | фазы `plan_review` и `verify` уже парсят strict verdict (`parseVerdict` только в `stack.ts` и `card-stack.ts`); overlay read-only (`stackPermissions("reviewer"|"verifier")` → `READ_ONLY_RULES`, `src/v2/roles.ts`) |
 | Параллельные change-карточки | `team.ts:84-85` | `DEFAULT_MAX_PARALLEL=3`, `MAX_PARALLEL=8`, свой worktree на задачу, serial `mergeLock`, post-merge gate на HEAD |
 | Swarm | `swarm.ts:589-624` | **последовательные** read-only узлы (один `executor.run` за итерацию, `maxIterations`), JSON-отчёт; переиспользуемы `READ_ONLY_RULES`, `gitFingerprint`, sweep артефактов |
 | План | `stack-plan.ts` | `StackPlan { goal, cards[] }`, `MAX_CARDS=8`; карточка: `id/title/why/what/how/dependsOn/degradation/checks/rollback/kind?` — **нет** `acceptance`/`risks`/`workspace` |
@@ -183,6 +183,9 @@ C, B+A (внутри stack), B→C как handoff.
 
 ## 9. Config и валидация
 
+> Реализован только A. Ключи `fanout.plan` и `fanout.implement` в текущем срезе
+> отклоняются как `invalid_input` (`src/v2/config.ts`); актуальная схема — `src/v2/README.md` §«Fan-out режим A».
+
 ```jsonc
 {
   "fanout": {
@@ -202,7 +205,7 @@ C, B+A (внутри stack), B→C как handoff.
 ## 10. Инварианты, которые режим не ломает
 
 - Один writer на worktree; параллельный change — только в разных worktree.
-- Reviewer/verifier в stack read-only (`SYSTEM_INVARIANTS.md:110`).
+- Reviewer/verifier в stack read-only (`SYSTEM_INVARIANTS.md`, C1).
 - SPEC/PLAN/plan.json runner-owned + hash guard до/после fan-out.
 - Вердикты — strict JSON, fail-closed (`verdict.ts:83`).
 - C12: `spec`/`environment` останавливают run.
@@ -241,5 +244,4 @@ C, B+A (внутри stack), B→C как handoff.
 
 ## 14. Следующие шаги
 
-Приоритет: **A → B → C1**. Первым — SPEC на A (stack `plan_review`/`verify`,
-fan-out + code fan-in + C12). C2 не включать.
+Приоритет: **B → C1**. A закрыт: SPEC/PLAN и evidence — tasks/2026-12-10-fanout-modeA/, поведение — src/v2/README.md §«Fan-out режим A» и SYSTEM_INVARIANTS.md C17. C2 не включать.
