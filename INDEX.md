@@ -42,10 +42,12 @@
 
 | Документ | Назначение / Содержание | Когда читать агенту (Триггер) |
 |---|---|---|
-| `SPEC.md`, `PLAN.md` в корне | Активной задачи нет: 2b закрыта и архивирована; следующий этап — 2c planning | Перед новой задачей |
+| `SPEC.md`, `PLAN.md` в корне | Активной задачи нет: доска (phase 1 → 2a → 2b → 2c) и follow-ups закрыты и архивированы; следующий кандидат — SPEC на fan-out режим A (`DESIGN-FANOUT.md` §14) | Перед новой задачей |
 | [tasks/2026-12-07-board-phase1/](tasks/2026-12-07-board-phase1/) | Закрытая phase 1 board core: граф, заметки, awaiting_spec, schema v6, C9 evidence | История решений по доске |
 | [tasks/2026-12-07-board-phase2a/](tasks/2026-12-07-board-phase2a/) | Закрытый этап 2a: schema v7, card.json, planning, staging; evidence C1–C12 | История решений по mini-stack |
 | [tasks/2026-12-07-board-phase2b/](tasks/2026-12-07-board-phase2b/) | Закрытый этап 2b: lock+CAS, implementing, resume, cancel, external merge; evidence C1–C13 | История решений по mini-stack |
+| [tasks/2026-12-08-board-phase2c/](tasks/2026-12-08-board-phase2c/) | Закрытый этап 2c: card cost ledger, reconciliation, `--max-cost` cap, live CLI + live evidence | История решений по mini-stack |
+| [tasks/2026-12-09-board-phase2c-followups/](tasks/2026-12-09-board-phase2c-followups/) | Закрытые follow-ups S1–S5: preflight↔stepModels, required `modelFor`, cold-start retry, README, mid-run fail-closed e2e | История follow-up фиксов 2c |
 | [tasks/2026-12-03-reliability/](tasks/2026-12-03-reliability/) | Закрытая задача reliability: team cost on resume + SPEC approval; SPEC/PLAN, review, verification, live matrix | История решений по надёжности |
 | [tasks/2026-12-06-doc-cleanup/](tasks/2026-12-06-doc-cleanup/) | Чистка доков: V1 frozen, drift, архивная гигиена; отчёт верификации | История doc-cleanup |
 | [tasks/](tasks/) | Архив задач: `STATUS.md`, SPEC/PLAN и отчёты | Ищешь причину прошлого решения или «не делать» |
