@@ -26,15 +26,15 @@
 - Не добавлять ретрай «до успеха» или вне условия S3 (выбранные stack-задачи + отсутствие обязательной роли).
 - Не трогать V1, `DESIGN-DECISIONS.md`, архив 2c, `deus.json`, `.opencode/**`, новые зависимости.
 
-## Resume (2026-12-09)
+## Resume / закрытие (2026-12-10)
 
-- **Готово:** C1–C4 — `[x] done`, все прошли verify (`pass`).
-- **Осталось:** **C5** (mid-run fail-closed e2e) — единственная незакрытая карточка (`[ ] planned`).
-- **База:** `git rev-parse --short HEAD` = `91d1b52`. В рабочем дереве незакоммичены
-  C1–C4 (код + тесты) + `SPEC.md`/`PLAN.md`.
-- **Тесты на момент:** `npm test` — 1167/1167, `tsc --noEmit` (typecheck) — 0.
-- **Следующий шаг:** C5 → verify (`verifier`) → финальный гейт
-  (`npm test` / `typecheck` / `git diff --check`) → коммит **только по команде пользователя**.
+- **Готово:** C1–C5 — `[x] done`. Каждая прошла независимый verify (`pass`);
+  отчёты — `reports/code-verification-report-c1-followups.md` … `c5-followups.md`.
+- **База:** `91d1b52`; изменения C1–C5 + `SPEC.md`/`PLAN.md` закоммичены одним коммитом
+  `feat(v2): follow-up fixes — …` и запушены в `master`.
+- **Тесты на закрытие:** `npm test` — 1168/1168, `npm run typecheck` — 0.
+- **Следующий шаг:** нет — задача закрыта и заархивирована в
+  `tasks/2026-12-09-board-phase2c-followups/`.
 
 ## OQ3 — зафиксированные решения (PLAN-level)
 
