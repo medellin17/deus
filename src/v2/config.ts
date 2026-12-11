@@ -25,10 +25,18 @@ export interface FanoutPhaseSettings {
   angles?: string[];
 }
 
+/** Resolved plan fan-out settings for the `planning` phase (mode B). */
+export interface FanoutPlanSettings {
+  /** Number of planner sessions; 1 disables fan-out for planning. */
+  n: number;
+  select: "rubric" | "off";
+}
+
 /** Opt-in fan-out configuration from `deus.json`. */
 export interface FanoutSettings {
   review: FanoutPhaseSettings;
   verify: FanoutPhaseSettings;
+  plan?: FanoutPlanSettings;
 }
 
 /** Config errors that must fail closed before any session starts. */
@@ -196,7 +204,8 @@ function parseSwarm(file: string, value: unknown): SwarmSettings | undefined {
   return settings;
 }
 
-const FANOUT_KEYS = ["review", "verify"] as const;
+const FANOUT_KEYS = ["review", "verify", "plan"] as const;
+const FANOUT_PLAN_KEYS = ["n", "select"] as const;
 const FANOUT_PHASE_KEYS = ["n", "partition", "seed", "angles"] as const;
 const MAX_FANOUT_N = 5;
 const MAX_FANOUT_ANGLES = 8;
@@ -323,6 +332,37 @@ function parseFanoutPhase(
   return { n, partition, seed, ...(angles !== undefined ? { angles } : {}) };
 }
 
+function parseFanoutPlan(file: string, value: unknown): FanoutPlanSettings {
+  const key = "fanout.plan";
+  if (!isRecord(value)) {
+    throw invalidFanout(`${file}: "${key}" must be an object`);
+  }
+
+  for (const entry of Object.keys(value)) {
+    if (!(FANOUT_PLAN_KEYS as readonly string[]).includes(entry)) {
+      throw invalidFanout(`${file}: "${key}.${entry}" is not a known fanout key`);
+    }
+  }
+
+  const n = parseFanoutN(file, `${key}.n`, value.n);
+  let select: FanoutPlanSettings["select"] = "rubric";
+  if (value.select !== undefined) {
+    if (value.select !== "rubric" && value.select !== "off") {
+      throw invalidFanout(
+        `${file}: "${key}.select" must be "rubric" or "off"`,
+      );
+    }
+    select = value.select;
+  }
+  if (n > 1 && select === "off") {
+    throw invalidFanout(
+      `${file}: "${key}.select" must be "rubric" when n > 1`,
+    );
+  }
+
+  return { n, select };
+}
+
 function parseFanout(file: string, value: unknown): FanoutSettings | undefined {
   if (value === undefined) return undefined;
   if (!isRecord(value)) {
@@ -338,6 +378,7 @@ function parseFanout(file: string, value: unknown): FanoutSettings | undefined {
   return {
     review: parseFanoutPhase(file, "review", value.review),
     verify: parseFanoutPhase(file, "verify", value.verify),
+    ...(value.plan !== undefined ? { plan: parseFanoutPlan(file, value.plan) } : {}),
   };
 }
 

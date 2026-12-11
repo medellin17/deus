@@ -28,6 +28,7 @@ sessions.
 | `team-state.ts` | Team checkpoint `.deus/runs/<runId>/team.json` для resume и audit |
 | `swarm.ts` | Bounded read-only swarm: allowlist, handoffs, лимиты, отчёт и git fingerprint |
 | `fanout.ts` | Mode A: раскладка read-only узлов `plan_review`/`verify`, манифест и слоты, детерминированный code fan-in, рендер `## Fan-out` |
+| `plan-fanout.ts` | Mode B: best-of-N кандидаты `planning`, манифест волны/судьи, rubric scores и выбор winner кодом, рендер `## Plan fan-out` |
 
 Stack pipeline выполняет одну карточку за раз: implementer меняет файлы, runner
 запускает gate, verifier получает SPEC/PLAN/diff/gate evidence и возвращает strict
@@ -39,7 +40,7 @@ verdict с классом дефекта. `defect: plan` уходит в `replan
 успешного apply. `run.md` и artifacts в `.deus/runs/<runId>/` содержат фазу, hashes,
 текущую карточку, модели, verdict и evidence. `state.stack.agentUsage` хранит расход
 и число сессий по каждому агенту, чтобы эскалация не приписывала траты локала
-платному. При `fanout.<phase>.n > 1` фаза выполняется N read-only сессиями одной волной и сводится кодом, а не LLM-сессией.
+платному. При `fanout.<phase>.n > 1` фаза выполняется N read-only сессиями одной волной и сводится кодом, а не LLM-сессией. При `fanout.plan.n > 1` initial-фаза `planning` идёт волной N планеров-кандидатов, судья-rubric возвращает строгие scores, а код выбирает winner (max `total`, tie-break — меньший `index`) и пишет ровно один `PLAN.md`/`plan.json`; resume-семантику волны, судьи и манифеста — см. [fanout.md](src/v2/docs/fanout.md) «Режим B» (здесь не дублируется).
 
 CLI использует коды `0` (успех), `2` (SPEC approval, block или ожидающий мерж) и
 `1` (failed/interrupted). `printHumanResult` печатает точную resume-команду, а

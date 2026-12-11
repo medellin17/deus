@@ -8,8 +8,14 @@ import { after, describe, it } from "node:test";
 
 import { FanoutInputError, loadConfig, type FanoutPhaseSettings, type FanoutSettings } from "../../v2/config.ts";
 import { FanoutCheckpointError, type FanoutManifest } from "../../v2/fanout.ts";
-import { isRunCostKnown, loadRunState, runDirFor } from "../../v2/pipeline.ts";
-import type { StackAgents, StackRole } from "../../v2/roles.ts";
+import {
+  PLAN_FANOUT_ACCENTS,
+  PLAN_FANOUT_PENDING_ERROR,
+  planAccentBlock,
+  type PlanFanoutManifest,
+} from "../../v2/plan-fanout.ts";
+import { isRunCostKnown, loadRunState, runDirFor, totalCost } from "../../v2/pipeline.ts";
+import { stackPermissions, type StackAgents, type StackRole } from "../../v2/roles.ts";
 import type { StackPlan, StackPlanCard } from "../../v2/stack-plan.ts";
 import {
   assertSingleCardRevision,
@@ -4658,5 +4664,1403 @@ void describe("runStack fanout DoD fixtures", () => {
     );
     assert.equal(resumed.state.stack?.fanout, undefined);
     assert.equal(resumeExecutor.calls.filter((id) => id.includes("-node-")).length, 0);
+  });
+});
+
+void describe("runStack plan fanout mode B", () => {
+  const runId = "run-stack";
+
+  function planOf(state: RunState): { hash: string } | undefined {
+    return (state.stack as { plan?: { hash: string } } | undefined)?.plan;
+  }
+  function planLimitOf(state: RunState): boolean | undefined {
+    return (state.stack as { planLimitRework?: boolean } | undefined)?.planLimitRework;
+  }
+  function planReworkOf(state: RunState): number | undefined {
+    return (state.stack as { planRework?: number } | undefined)?.planRework;
+  }
+
+  function planText(goal: string, cardId: string): string {
+    return stackPlan(goal, [planCard(cardId)]);
+  }
+
+  function judgeText(entries: [number, number, number, number, number][]): string {
+    return JSON.stringify({
+      scores: entries.map(([index, specCoverage, atomicity, verifiability, riskAndRollback]) => ({
+        index,
+        specCoverage,
+        atomicity,
+        verifiability,
+        riskAndRollback,
+        comment: `candidate ${index} assessed`,
+      })),
+    });
+  }
+
+  function bSettings(n: number, select: "rubric" | "off" = "rubric"): FanoutSettings {
+    return {
+      review: { n: 1, partition: "area", seed: 0 },
+      verify: { n: 1, partition: "angle", seed: 0, angles: ["spec", "regressions", "state", "security"] },
+      plan: { n, select },
+    };
+  }
+
+  function bOptions(
+    executor: Executor,
+    dir: string,
+    n: number,
+    overrides: Partial<RunStackOptions> = {},
+    select: "rubric" | "off" = "rubric",
+  ): RunStackOptions {
+    return baseOptions(executor, {
+      projectDir: dir,
+      workDir: dir,
+      fanout: bSettings(n, select),
+      ...overrides,
+    });
+  }
+
+  async function discoverOnly(options: RunStackOptions): Promise<void> {
+    const discover = new FakeExecutor((input) =>
+      input.step.id === "discover" ? ok(input, draft("# approved spec")) : ok(input, stackPlan()),
+    );
+    await runStack({ ...options, executor: discover });
+  }
+
+  async function runApproved(options: RunStackOptions, executor: Executor) {
+    return runStack({
+      ...options,
+      executor,
+      resume: loadRunState(options.projectDir, options.runId),
+      approveSpec: true,
+    });
+  }
+
+  function bBehavior(
+    texts: ReadonlyMap<string, string>,
+    judge: string,
+    reviewText: string = review("pass"),
+  ): (input: ExecutorInput) => StepExecution {
+    return (input) => {
+      const text = texts.get(input.step.id);
+      if (text !== undefined) return ok(input, text);
+      if (input.step.id.startsWith("plan-g") && input.step.id.endsWith("-judge"))
+        return ok(input, judge);
+      if (input.step.id === "plan-review") return ok(input, reviewText);
+      if (input.step.agent === agents.implementer) return stopImplementation(input);
+      return ok(input, draft("# approved spec"));
+    };
+  }
+
+  function nodeTexts(...texts: string[]): Map<string, string> {
+    return new Map(texts.map((text, index) => [`plan-g1-node-${index}`, text]));
+  }
+
+  function threePlans(): Map<string, string> {
+    return nodeTexts(
+      planText("Goal A", "alpha"),
+      planText("Goal B", "beta"),
+      planText("Goal C", "gamma"),
+    );
+  }
+
+  const equalJudge = judgeText([
+    [0, 3, 3, 3, 3],
+    [1, 3, 3, 3, 3],
+    [2, 3, 3, 3, 3],
+  ]);
+
+  function plannerInputs(executor: FakeExecutor): ExecutorInput[] {
+    return executor.inputs.filter((input) => /^plan-g\d+-node-/.test(input.step.id));
+  }
+
+  function judgeInputs(executor: FakeExecutor): ExecutorInput[] {
+    return executor.inputs.filter((input) => /^plan-g\d+-judge$/.test(input.step.id));
+  }
+
+  void it("runs exactly n planner sessions with deterministic accents and one model", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3);
+    await discoverOnly(options);
+    const executor = new FakeExecutor(bBehavior(threePlans(), equalJudge));
+    const result = await runApproved(options, executor);
+
+    const calls = plannerInputs(executor);
+    assert.deepEqual(
+      calls.map((input) => input.step.id),
+      ["plan-g1-node-0", "plan-g1-node-1", "plan-g1-node-2"],
+    );
+    for (const input of calls) {
+      assert.equal(input.step.agent, agents.planner);
+      assert.deepEqual(input.step.permissions, stackPermissions("planner"));
+    }
+    const models = new Set(
+      result.state.steps
+        .filter((step) => /^plan-g\d+-node-/.test(step.stepId))
+        .map((step) => step.model),
+    );
+    assert.equal(models.size, 1);
+    const prompts = calls.map((input) => input.prompt);
+    assert.equal(prompts[0].includes("Акцент кандидата:"), false);
+    assert.equal(prompts[1].replace(planAccentBlock(1), ""), prompts[0]);
+    assert.equal(prompts[2].replace(planAccentBlock(2), ""), prompts[0]);
+    assert.match(prompts[1], /Акцент кандидата: Акцент: минимальность и откат/);
+    assert.match(prompts[2], /Акцент кандидата: Акцент: проверяемость/);
+    const persisted = JSON.parse(
+      fs.readFileSync(path.join(runDirFor(dir, runId), "run.json"), "utf-8"),
+    ) as RunState;
+    assert.equal(persisted.steps.filter((step) => /^plan-g\d+-node-/.test(step.stepId)).length, 3);
+  });
+
+  void it("writes only the winner plan and its hash", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3);
+    await discoverOnly(options);
+    const judge = judgeText([
+      [0, 2, 2, 2, 2],
+      [1, 3, 3, 3, 3],
+      [2, 5, 5, 5, 5],
+    ]);
+    const executor = new FakeExecutor(bBehavior(threePlans(), judge));
+    const result = await runApproved(options, executor);
+
+    assert.equal(result.state.stack?.lastPlanFanout?.winner, 2);
+    const planJson = JSON.parse(fs.readFileSync(path.join(dir, "plan.json"), "utf-8")) as { goal: string };
+    assert.equal(planJson.goal, "Goal C");
+    const markdown = fs.readFileSync(path.join(dir, "PLAN.md"), "utf-8");
+    assert.match(markdown, /Goal C/);
+    assert.doesNotMatch(markdown, /Goal [AB]/);
+    assert.equal(planOf(result.state)?.hash, hash(markdown));
+    assert.equal(result.state.stack?.planFanout, undefined);
+  });
+
+  void it("excludes invalid candidates while at least one is valid", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3);
+    await discoverOnly(options);
+    const tooMany = stackPlan(
+      "Goal too many",
+      Array.from({ length: 9 }, (_unused, index) => planCard(`card-${index}`)),
+    );
+    const texts = nodeTexts(planText("Goal A", "alpha"), "this is not a plan", tooMany);
+    const executor = new FakeExecutor(bBehavior(texts, judgeText([[0, 4, 4, 4, 4]])));
+    const result = await runApproved(options, executor);
+
+    assert.equal(result.state.stack?.lastPlanFanout?.winner, 0);
+    assert.deepEqual(
+      result.state.stack?.lastPlanFanout?.nodes.map((node) => node.valid),
+      [true, false, false],
+    );
+    assert.ok(result.state.stack?.lastPlanFanout?.nodes[1].invalidReason);
+    assert.ok(result.state.stack?.lastPlanFanout?.nodes[2].invalidReason);
+    assert.notEqual(planLimitOf(result.state), true);
+    const planJson = JSON.parse(fs.readFileSync(path.join(dir, "plan.json"), "utf-8")) as { goal: string };
+    assert.equal(planJson.goal, "Goal A");
+  });
+
+  void it("continues selection when one candidate session fails and others are valid", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3);
+    await discoverOnly(options);
+    const base = bBehavior(threePlans(), judgeText([
+      [0, 2, 2, 2, 2],
+      [2, 5, 5, 5, 5],
+    ]));
+    const executor = new FakeExecutor((input) =>
+      input.step.id === "plan-g1-node-1"
+        ? { ...ok(input, ""), status: "failed" as const, error: "planner exploded" }
+        : base(input),
+    );
+    const result = await runApproved(options, executor);
+
+    assert.equal(result.state.stack?.lastPlanFanout?.winner, 2);
+    const failedSlot = result.state.steps.find((step) => step.stepId === "plan-g1-node-1");
+    assert.equal(failedSlot?.status, "failed");
+    assert.equal(failedSlot?.error, "planner exploded");
+    assert.equal(judgeInputs(executor).length, 1);
+    assert.match(judgeInputs(executor)[0].prompt, /### Кандидат 0/);
+    assert.match(judgeInputs(executor)[0].prompt, /### Кандидат 2/);
+    assert.doesNotMatch(judgeInputs(executor)[0].prompt, /### Кандидат 1/);
+    assert.notEqual(planLimitOf(result.state), true);
+  });
+
+  void it("fails the phase when every candidate is invalid without touching PLAN.md", async () => {
+    const dir = tempDir();
+    fs.writeFileSync(path.join(dir, "PLAN.md"), "OLD PLAN\n", "utf-8");
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3);
+    await discoverOnly(options);
+    const tooMany = stackPlan(
+      "Goal too many",
+      Array.from({ length: 9 }, (_unused, index) => planCard(`card-${index}`)),
+    );
+    const texts = nodeTexts("prose one", "prose two", tooMany);
+    const executor = new FakeExecutor(bBehavior(texts, equalJudge));
+    const result = await runApproved(options, executor);
+
+    assert.equal(result.state.status, "failed");
+    assert.match(result.state.error ?? "", /no valid candidate/);
+    assert.equal(fs.readFileSync(path.join(dir, "PLAN.md"), "utf-8"), "OLD PLAN\n");
+    assert.equal(fs.existsSync(path.join(dir, "plan.json")), false);
+    assert.equal(judgeInputs(executor).length, 0);
+    assert.notEqual(planLimitOf(result.state), true);
+  });
+
+  void it("fails the phase on invalid judge scores", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3);
+    await discoverOnly(options);
+    const missing = judgeText([
+      [0, 3, 3, 3, 3],
+      [1, 3, 3, 3, 3],
+    ]);
+    const executor = new FakeExecutor(bBehavior(threePlans(), missing));
+    const result = await runApproved(options, executor);
+
+    assert.equal(result.state.status, "failed");
+    assert.match(result.state.error ?? "", /invalid scores/);
+    assert.equal(fs.existsSync(path.join(dir, "PLAN.md")), false);
+    assert.equal(result.state.stack?.planFanout?.scores, undefined);
+    assert.equal(result.state.stack?.lastPlanFanout, undefined);
+  });
+
+  void it("aborts before any session when the planner price is unknown under --max-cost", async () => {
+    const dir = tempDir();
+    const modelFor = (step: { id: string }): string =>
+      /^plan-g\d+-node-/.test(step.id) ? "unknown/model" : "opencode-go/deepseek-v4.1-flash#max";
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3, { maxCost: 5, modelFor });
+    await discoverOnly(options);
+    const executor = new FakeExecutor(bBehavior(threePlans(), equalJudge));
+    await assert.rejects(
+      () => runApproved(options, executor),
+      /cost is unknown for model unknown\/model/,
+    );
+    assert.equal(executor.calls.length, 0);
+  });
+
+  void it("aborts before any session when the judge price is unknown under --max-cost", async () => {
+    const dir = tempDir();
+    const modelFor = (step: { id: string }): string =>
+      /^plan-g\d+-judge$/.test(step.id) ? "unknown/model" : "opencode-go/deepseek-v4.1-flash#max";
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3, { maxCost: 5, modelFor });
+    await discoverOnly(options);
+    const executor = new FakeExecutor(bBehavior(threePlans(), equalJudge));
+    await assert.rejects(
+      () => runApproved(options, executor),
+      /cost is unknown for model unknown\/model/,
+    );
+    assert.equal(executor.calls.length, 0);
+  });
+
+  void it("rejects a wave when maxSteps leaves fewer sessions than runnable", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3, {
+      budgetFor: (agent) => (agent === "planner" ? { maxSteps: 2 } : undefined),
+    });
+    await discoverOnly(options);
+    const executor = new FakeExecutor(bBehavior(threePlans(), equalJudge));
+    await assert.rejects(
+      () => runApproved(options, executor),
+      (error: unknown) => error instanceof FanoutInputError && error.code === "invalid_input",
+    );
+    assert.equal(executor.calls.length, 0);
+  });
+
+  void it("fails the phase when the judge session cost is unknown under --max-cost", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3, { maxCost: 5 });
+    await discoverOnly(options);
+    const base = bBehavior(threePlans(), equalJudge);
+    const executor = new FakeExecutor((input) =>
+      /^plan-g\d+-judge$/.test(input.step.id)
+        ? { ...ok(input, equalJudge), cost: undefined, costKnown: false }
+        : base(input),
+    );
+    const result = await runApproved(options, executor);
+
+    assert.equal(result.state.status, "failed");
+    assert.match(result.state.error ?? "", /cost is unknown/);
+    assert.equal(result.state.stack?.planFanout?.scores, undefined);
+    assert.equal(fs.existsSync(path.join(dir, "PLAN.md")), false);
+    const judgeSlot = result.state.steps.find((step) => step.stepId === "plan-g1-judge");
+    assert.equal(judgeSlot?.status, "failed");
+  });
+
+  void it("sums candidate and judge cost and keeps unknown distinct from zero", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3, { maxCost: 10 });
+    await discoverOnly(options);
+    const base = bBehavior(threePlans(), equalJudge);
+    const costByPattern = (stepId: string): number => {
+      if (/^plan-g\d+-node-/.test(stepId)) return 0.01;
+      if (/^plan-g\d+-judge$/.test(stepId)) return 0.02;
+      if (stepId === "plan-review") return 0.01;
+      return 0.001;
+    };
+    const executor = new FakeExecutor((input) => ({
+      ...base(input),
+      cost: costByPattern(input.step.id),
+    }));
+    const result = await runApproved(options, executor);
+
+    // Happy path under --max-cost: wave -> judge -> selected -> plan written
+    // -> first plan_review step launched with sticky costKnown cleared.
+    assert.equal(executor.calls.includes("plan-review"), true);
+    assert.equal(result.state.stack?.lastPlanFanout?.winner, 0);
+    assert.equal(fs.existsSync(path.join(dir, "PLAN.md")), true);
+    assert.equal(isRunCostKnown(result.state), true);
+    const expected = result.state.steps.reduce(
+      (sum, step) => sum + costByPattern(step.stepId),
+      0,
+    );
+    assert.ok(Math.abs(totalCost(result.state) - expected) < 1e-9);
+
+    // Unknown cost stays unknown, never rendered as a known zero.
+    const dir2 = tempDir();
+    const options2 = bOptions(new FakeExecutor((input) => ok(input, "")), dir2, 3);
+    await discoverOnly(options2);
+    const base2 = bBehavior(threePlans(), equalJudge);
+    const executor2 = new FakeExecutor((input) =>
+      input.step.id === "plan-g1-node-1"
+        ? { ...base2(input), cost: undefined, costKnown: false }
+        : base2(input),
+    );
+    const unknownRun = await runApproved(options2, executor2);
+    assert.equal(isRunCostKnown(unknownRun.state), false);
+    assert.equal(unknownRun.state.stack?.lastPlanFanout?.winner, 0);
+    const artifact = JSON.parse(
+      fs.readFileSync(path.join(runDirFor(dir2, runId), "plan-candidate-1.json"), "utf-8"),
+    ) as { costKnown: boolean };
+    assert.equal(artifact.costKnown, false);
+  });
+
+  void it("counts paid candidate sessions in agent usage", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3);
+    await discoverOnly(options);
+    const executor = new FakeExecutor(bBehavior(threePlans(), equalJudge));
+    const result = await runApproved(options, executor);
+
+    assert.deepEqual(result.state.stack?.agentUsage?.planner, {
+      cost: 0.003,
+      costKnown: true,
+      sessions: 3,
+    });
+    assert.equal(result.state.stack?.agentUsage?.reviewer?.sessions, 2);
+  });
+
+  void it("writes candidate and phase artifacts with validation reasons and chosen scores", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3);
+    await discoverOnly(options);
+    const texts = threePlans();
+    const executor = new FakeExecutor(bBehavior(texts, equalJudge));
+    const result = await runApproved(options, executor);
+    assert.equal(result.state.stack?.lastPlanFanout?.winner, 0);
+
+    const runDir = runDirFor(dir, runId);
+    for (let index = 0; index < 3; index += 1) {
+      const artifact = JSON.parse(
+        fs.readFileSync(path.join(runDir, `plan-candidate-${index}.json`), "utf-8"),
+      ) as Record<string, unknown>;
+      assert.equal(artifact.index, index);
+      assert.equal(artifact.accent, PLAN_FANOUT_ACCENTS[index]);
+      assert.equal(artifact.text, texts.get(`plan-g1-node-${index}`));
+      assert.equal(artifact.valid, true);
+      assert.equal(artifact.sessionID, `ses-plan-g1-node-${index}`);
+      assert.equal(artifact.cost, 0.001);
+      assert.equal(artifact.costKnown, true);
+      assert.equal(artifact.attempt, 1);
+      assert.equal((artifact.plan as { goal: string }).goal, `Goal ${"ABC"[index]}`);
+    }
+    const phase = JSON.parse(fs.readFileSync(path.join(runDir, "plan-fanout.json"), "utf-8")) as {
+      judge: { stepId: string };
+      scores: unknown[];
+      winner: number;
+      tieBreak: string;
+      hashBefore: { spec: string };
+    };
+    assert.equal(phase.judge.stepId, "plan-g1-judge");
+    assert.equal(phase.scores.length, 3);
+    assert.equal(phase.winner, 0);
+    assert.equal(phase.tieBreak, "lowest-index");
+    assert.equal(phase.hashBefore.spec, hash(fs.readFileSync(path.join(dir, "SPEC.md"), "utf-8")));
+    assert.equal(fs.existsSync(path.join(runDir, "plan-fanout.md")), true);
+  });
+
+  void it("routes a changes_requested plan to one single-planner rework", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3);
+    await discoverOnly(options);
+    const texts = threePlans();
+    texts.set("plan", planText("Revised goal", "alpha"));
+    const base = bBehavior(texts, equalJudge, review("changes_requested"));
+    const executor = new FakeExecutor(base);
+    const result = await runApproved(options, executor);
+
+    assert.equal(result.state.status, "blocked");
+    assert.equal(stackExitCode(result.state), 2);
+    assert.deepEqual(
+      executor.calls.filter((id) => id === "plan"),
+      ["plan"],
+    );
+    assert.equal(plannerInputs(executor).length, 3);
+    assert.equal(judgeInputs(executor).length, 1);
+    assert.equal(planReworkOf(result.state), 1);
+    assert.equal(result.state.stack?.lastPlanFanout?.winner, 0);
+  });
+
+  void it("keeps the planner prompt byte-identical without an accent", () => {
+    const base = buildStackPlannerPrompt("task", "# spec");
+    assert.equal(buildStackPlannerPrompt("task", "# spec", undefined, [], planAccentBlock(0)), base);
+    const withAccent = buildStackPlannerPrompt("task", "# spec", undefined, [], planAccentBlock(1));
+    assert.equal(withAccent.replace(planAccentBlock(1), ""), base);
+    assert.ok(withAccent.indexOf("Акцент кандидата:") < withAccent.indexOf("## Формат ответа"));
+    assert.equal(withAccent.split("Акцент кандидата:").length - 1, 1);
+  });
+
+  void it("keeps strict n=1 behavior when plan fan-out is configured off", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 1, {}, "off");
+    await discoverOnly(options);
+    const texts = new Map([["plan", planText("Single goal", "alpha")]]);
+    const executor = new FakeExecutor(bBehavior(texts, equalJudge));
+    const result = await runApproved(options, executor);
+
+    assert.deepEqual(
+      executor.calls.filter((id) => id === "plan"),
+      ["plan"],
+    );
+    assert.equal(plannerInputs(executor).length, 0);
+    assert.equal(judgeInputs(executor).length, 0);
+    assert.equal(result.state.stack?.planFanout, undefined);
+    assert.equal(result.state.stack?.lastPlanFanout, undefined);
+    const planJson = JSON.parse(fs.readFileSync(path.join(dir, "plan.json"), "utf-8")) as { goal: string };
+    assert.equal(planJson.goal, "Single goal");
+  });
+
+  void it("rebuilds valid candidates and the winner from candidate slots on resume", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 2);
+    await discoverOnly(options);
+    const texts = nodeTexts(planText("Goal A", "alpha"), "this is not a plan");
+    const badJudge = judgeText([[1, 5, 5, 5, 5]]);
+    const first = new FakeExecutor(bBehavior(texts, badJudge));
+    const firstRun = await runApproved(options, first);
+    assert.equal(firstRun.state.status, "failed");
+
+    const runDir = runDirFor(dir, runId);
+    const checkpoint = loadRunState(dir, runId);
+    const stack = checkpoint.stack;
+    if (stack?.phase !== "planning" || stack.planFanout === undefined) {
+      assert.fail("expected a planning checkpoint with a plan fan-out manifest");
+    }
+    stack.planFanout.status = "running";
+    delete stack.planFanout.judge;
+    checkpoint.steps = checkpoint.steps.filter((step) => step.stepId !== "plan-g1-judge");
+    fs.writeFileSync(path.join(runDir, "run.json"), `${JSON.stringify(checkpoint, null, 2)}\n`, "utf-8");
+    for (const index of [0, 1]) {
+      fs.rmSync(path.join(runDir, `plan-candidate-${index}.json`), { force: true });
+    }
+    assert.equal(fs.existsSync(path.join(runDir, "plan-candidate-0.json")), false);
+
+    // A damaged valid slot is a broken checkpoint, not an empty candidate list.
+    const damaged = loadRunState(dir, runId);
+    const validSlot = damaged.steps.find((step) => step.stepId === "plan-g1-node-0");
+    assert.ok(validSlot);
+    const originalText = validSlot.text;
+    validSlot.text = "{{{ broken";
+    fs.writeFileSync(path.join(runDir, "run.json"), `${JSON.stringify(damaged, null, 2)}\n`, "utf-8");
+    const brokenExecutor = new FakeExecutor((input) => ok(input, judgeText([[0, 4, 4, 4, 4]])));
+    await assert.rejects(
+      () =>
+        runStack({
+          ...options,
+          executor: brokenExecutor,
+          resume: loadRunState(dir, runId),
+        }),
+      (error: unknown) => error instanceof FanoutCheckpointError && error.code === "invalid_checkpoint",
+    );
+    assert.equal(brokenExecutor.calls.length, 0);
+
+    validSlot.text = originalText;
+    fs.writeFileSync(path.join(runDir, "run.json"), `${JSON.stringify(damaged, null, 2)}\n`, "utf-8");
+    const resumeExecutor = new FakeExecutor(
+      bBehavior(new Map(), judgeText([[0, 4, 4, 4, 4]])),
+    );
+    const resumed = await runStack({
+      ...options,
+      executor: resumeExecutor,
+      resume: loadRunState(dir, runId),
+    });
+
+    assert.equal(plannerInputs(resumeExecutor).length, 0);
+    assert.equal(judgeInputs(resumeExecutor).length, 1);
+    assert.equal(resumed.state.stack?.lastPlanFanout?.winner, 0);
+    const planJson = JSON.parse(fs.readFileSync(path.join(dir, "plan.json"), "utf-8")) as { goal: string };
+    assert.equal(planJson.goal, "Goal A");
+  });
+
+  // ---- C4: checkpoint / resume / mixed-mode helpers ----
+
+  type MutableStack = {
+    phase: string;
+    planFanout?: PlanFanoutManifest;
+    planFanoutGeneration?: number;
+    lastPlanFanout?: unknown;
+    plan?: unknown;
+    planRework?: number;
+    reworkFeedback?: string;
+  };
+
+  function mutableStack(state: RunState): MutableStack {
+    assert.ok(state.stack);
+    return state.stack as unknown as MutableStack;
+  }
+
+  function saveCheckpoint(dir: string, state: RunState): void {
+    fs.writeFileSync(
+      path.join(runDirFor(dir, runId), "run.json"),
+      `${JSON.stringify(state, null, 2)}\n`,
+      "utf-8",
+    );
+  }
+
+  function resumeFrom(dir: string, options: RunStackOptions, executor: Executor) {
+    return runStack({ ...options, executor, resume: loadRunState(dir, runId) });
+  }
+
+  function judgeFails(input: ExecutorInput): StepExecution {
+    return { ...ok(input, ""), status: "failed" as const, error: "judge exploded" };
+  }
+
+  /** First run whose wave finishes but whose judge session fails (status `judging`). */
+  async function judgeFailedRun(
+    dir: string,
+    options: RunStackOptions,
+    texts: Map<string, string>,
+  ) {
+    const base = bBehavior(texts, equalJudge);
+    const executor = new FakeExecutor((input) =>
+      /^plan-g\d+-judge$/.test(input.step.id) ? judgeFails(input) : base(input),
+    );
+    const result = await runApproved(options, executor);
+    assert.equal(result.state.status, "failed");
+    assert.equal(mutableStack(result.state).planFanout?.status, "judging");
+    return result;
+  }
+
+  /** Rewind a judging checkpoint to a terminal wave (`running`, no judge slot). */
+  function rewindToWave(dir: string): RunState {
+    const checkpoint = loadRunState(dir, runId);
+    const stack = mutableStack(checkpoint);
+    assert.ok(stack.planFanout);
+    stack.planFanout.status = "running";
+    delete stack.planFanout.judge;
+    delete stack.planFanout.scores;
+    delete stack.planFanout.winner;
+    delete stack.planFanout.tieBreak;
+    checkpoint.steps = checkpoint.steps.filter((step) => step.stepId !== "plan-g1-judge");
+    saveCheckpoint(dir, checkpoint);
+    return checkpoint;
+  }
+
+  /** Leave a succeeded judge slot with `text` and no scores, as after a crash. */
+  function storeJudgeText(dir: string, text: string): RunState {
+    const checkpoint = loadRunState(dir, runId);
+    const stack = mutableStack(checkpoint);
+    const slot = checkpoint.steps.find((step) => step.stepId === "plan-g1-judge");
+    assert.ok(slot);
+    slot.status = "succeeded";
+    slot.text = text;
+    slot.costKnown = true;
+    delete slot.error;
+    assert.ok(stack.planFanout?.judge);
+    stack.planFanout.judge = {
+      ...stack.planFanout.judge,
+      sessionID: slot.sessionID,
+      cost: slot.cost ?? 0,
+      costKnown: true,
+    };
+    saveCheckpoint(dir, checkpoint);
+    return checkpoint;
+  }
+
+  /** Rebuild an active `selected` manifest over a completed wave, plan files removed. */
+  function restoreSelected(dir: string, tamper?: (manifest: PlanFanoutManifest) => void): void {
+    const checkpoint = loadRunState(dir, runId);
+    const stack = mutableStack(checkpoint);
+    const summary = stack.lastPlanFanout as {
+      generation: number;
+      n: number;
+      specHash: string;
+      nodes: { index: number; accent: string; valid: boolean; invalidReason?: string }[];
+      scores: PlanFanoutManifest["scores"];
+      winner: number;
+      tieBreak: "unique" | "lowest-index";
+    };
+    const judgeSlot = checkpoint.steps.find((step) => step.stepId === "plan-g1-judge");
+    const manifest: PlanFanoutManifest = {
+      generation: summary.generation,
+      n: summary.n,
+      select: "rubric",
+      nodes: summary.nodes.map((node) => ({
+        index: node.index,
+        stepId: `plan-g${summary.generation}-node-${node.index}`,
+        accent: node.accent,
+        state: "done",
+        valid: node.valid,
+        ...(node.invalidReason !== undefined ? { invalidReason: node.invalidReason } : {}),
+      })),
+      status: "selected",
+      hashBefore: { spec: summary.specHash },
+      judge: {
+        stepId: "plan-g1-judge",
+        model: judgeSlot?.model ?? "test/model#high",
+        attempt: 1,
+        sessionID: judgeSlot?.sessionID ?? "ses-plan-g1-judge",
+        cost: judgeSlot?.cost ?? 0.001,
+        costKnown: true,
+      },
+      scores: summary.scores,
+      winner: summary.winner,
+      tieBreak: summary.tieBreak,
+      selectedAt: new Date().toISOString(),
+    };
+    tamper?.(manifest);
+    stack.phase = "planning";
+    delete stack.plan;
+    stack.planFanout = manifest;
+    saveCheckpoint(dir, checkpoint);
+    fs.rmSync(path.join(dir, "PLAN.md"), { force: true });
+    fs.rmSync(path.join(dir, "plan.json"), { force: true });
+  }
+
+  async function completedWave(dir: string, options: RunStackOptions, executor: Executor) {
+    const result = await runApproved(options, executor);
+    assert.ok(result.state.stack?.lastPlanFanout);
+    return result;
+  }
+
+  void it("resumes a wave without repeating succeeded candidates", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3);
+    await discoverOnly(options);
+    const base = bBehavior(threePlans(), equalJudge);
+    const first = new FakeExecutor((input) => {
+      if (input.step.id === "plan-g1-judge") return judgeFails(input);
+      if (input.step.id === "plan-g1-node-2")
+        return { ...ok(input, ""), status: "failed" as const, error: "planner exploded" };
+      return base(input);
+    });
+    const firstRun = await runApproved(options, first);
+    assert.equal(firstRun.state.status, "failed");
+    rewindToWave(dir);
+
+    const judge = judgeText([
+      [0, 2, 2, 2, 2],
+      [1, 5, 5, 5, 5],
+    ]);
+    const resumeExecutor = new FakeExecutor(bBehavior(new Map(), judge));
+    const resumed = await resumeFrom(dir, options, resumeExecutor);
+
+    assert.equal(plannerInputs(resumeExecutor).length, 0);
+    assert.equal(judgeInputs(resumeExecutor).length, 1);
+    assert.equal(resumed.state.stack?.lastPlanFanout?.winner, 1);
+    const failedSlot = resumed.state.steps.find((step) => step.stepId === "plan-g1-node-2");
+    assert.equal(failedSlot?.status, "failed");
+    assert.equal(failedSlot?.attempt, 1);
+    assert.equal(failedSlot?.error, "planner exploded");
+    assert.equal(resumed.state.steps.find((step) => step.stepId === "plan-g1-node-0")?.cost, 0.001);
+  });
+
+  void it("retries only pending and in-flight candidates when a valid candidate exists", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3);
+    await discoverOnly(options);
+    const base = bBehavior(threePlans(), equalJudge);
+    const first = new FakeExecutor((input) => {
+      if (input.step.id === "plan-g1-judge") return judgeFails(input);
+      if (input.step.id === "plan-g1-node-2")
+        return { ...ok(input, ""), status: "failed" as const, error: "planner exploded" };
+      return base(input);
+    });
+    await runApproved(options, first);
+    const checkpoint = rewindToWave(dir);
+    const stack = mutableStack(checkpoint);
+    assert.ok(stack.planFanout);
+    const node1 = stack.planFanout.nodes[1];
+    node1.state = "pending";
+    delete node1.valid;
+    delete node1.invalidReason;
+    const slotIndex = checkpoint.steps.findIndex((step) => step.stepId === "plan-g1-node-1");
+    assert.ok(slotIndex >= 0);
+    checkpoint.steps[slotIndex] = {
+      ...checkpoint.steps[slotIndex],
+      status: "failed",
+      text: "",
+      error: PLAN_FANOUT_PENDING_ERROR,
+      sessionID: "",
+      cost: 0,
+      costKnown: true,
+      attempt: 1,
+    };
+    delete checkpoint.steps[slotIndex].priorCost;
+    delete checkpoint.steps[slotIndex].priorCostKnown;
+    saveCheckpoint(dir, checkpoint);
+
+    const texts = new Map([["plan-g1-node-1", planText("Goal B", "beta")]]);
+    const judge = judgeText([
+      [0, 2, 2, 2, 2],
+      [1, 5, 5, 5, 5],
+    ]);
+    const resumeExecutor = new FakeExecutor(bBehavior(texts, judge));
+    const resumed = await resumeFrom(dir, options, resumeExecutor);
+
+    assert.deepEqual(
+      plannerInputs(resumeExecutor).map((input) => input.step.id),
+      ["plan-g1-node-1"],
+    );
+    assert.equal(resumed.state.steps.find((step) => step.stepId === "plan-g1-node-1")?.attempt, 1);
+    const failedSlot = resumed.state.steps.find((step) => step.stepId === "plan-g1-node-2");
+    assert.equal(failedSlot?.status, "failed");
+    assert.equal(failedSlot?.attempt, 1);
+    assert.equal(failedSlot?.error, "planner exploded");
+    assert.equal(judgeInputs(resumeExecutor).length, 1);
+    assert.equal(resumed.state.stack?.lastPlanFanout?.winner, 1);
+  });
+
+  void it("retries a failed judge session and only the judge", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 2);
+    await discoverOnly(options);
+    await judgeFailedRun(dir, options, nodeTexts(planText("Goal A", "alpha"), planText("Goal B", "beta")));
+
+    const judge = judgeText([
+      [0, 5, 5, 5, 5],
+      [1, 2, 2, 2, 2],
+    ]);
+    const resumeExecutor = new FakeExecutor(bBehavior(new Map(), judge));
+    const resumed = await resumeFrom(dir, options, resumeExecutor);
+
+    assert.equal(plannerInputs(resumeExecutor).length, 0);
+    assert.equal(judgeInputs(resumeExecutor).length, 1);
+    const judgeSlots = resumed.state.steps.filter((step) => step.stepId === "plan-g1-judge");
+    assert.equal(judgeSlots.length, 1);
+    assert.equal(judgeSlots[0].attempt, 2);
+    assert.equal(judgeSlots[0].priorCost, 0.001);
+    assert.equal(judgeSlots[0].status, "succeeded");
+    const judgeIndex = resumed.state.steps.findIndex((step) => step.stepId === "plan-g1-judge");
+    const artifact = `step-${String(judgeIndex).padStart(2, "0")}-plan-g1-judge-attempt-2.md`;
+    assert.equal(fs.existsSync(path.join(runDirFor(dir, runId), artifact)), true);
+    assert.equal(resumed.state.stack?.lastPlanFanout?.winner, 0);
+  });
+
+  void it("reparses stored judge text instead of a new judge session", async () => {
+    const storedText = judgeText([
+      [0, 2, 2, 2, 2],
+      [1, 5, 5, 5, 5],
+    ]);
+    async function setup(dir: string): Promise<RunStackOptions> {
+      const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 2);
+      await discoverOnly(options);
+      await judgeFailedRun(dir, options, nodeTexts(planText("Goal A", "alpha"), planText("Goal B", "beta")));
+      storeJudgeText(dir, storedText);
+      return options;
+    }
+
+    const dir = tempDir();
+    const options = await setup(dir);
+    const resumeExecutor = new FakeExecutor(
+      bBehavior(new Map(), judgeText([
+        [0, 5, 5, 5, 5],
+        [1, 2, 2, 2, 2],
+      ])),
+    );
+    const resumed = await resumeFrom(dir, options, resumeExecutor);
+    assert.equal(plannerInputs(resumeExecutor).length, 0);
+    assert.equal(judgeInputs(resumeExecutor).length, 0);
+    assert.equal(resumed.state.stack?.lastPlanFanout?.winner, 1);
+    const planJson = JSON.parse(fs.readFileSync(path.join(dir, "plan.json"), "utf-8")) as { goal: string };
+    assert.equal(planJson.goal, "Goal B");
+
+    // Exhausted budgets: reparse still happens before any budget gate.
+    const dir2 = tempDir();
+    const options2 = await setup(dir2);
+    const exhausted: RunStackOptions = {
+      ...options2,
+      budgetFor: (agent) => (agent === "reviewer" ? { maxSteps: 1 } : undefined),
+      maxCost: totalCost(loadRunState(dir2, runId)),
+    };
+    const resumeExecutor2 = new FakeExecutor(bBehavior(new Map(), storedText));
+    const resumed2 = await resumeFrom(dir2, exhausted, resumeExecutor2);
+    assert.equal(resumeExecutor2.calls.length, 0);
+    assert.equal(resumed2.state.stack?.lastPlanFanout?.winner, 1);
+  });
+
+  void it("fails closed on invalid stored judge text", async () => {
+    async function setup(dir: string): Promise<RunStackOptions> {
+      const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 2);
+      await discoverOnly(options);
+      await judgeFailedRun(dir, options, nodeTexts(planText("Goal A", "alpha"), planText("Goal B", "beta")));
+      storeJudgeText(dir, "these are not judge scores");
+      return options;
+    }
+
+    const dir = tempDir();
+    const options = await setup(dir);
+    const resumeExecutor = new FakeExecutor(bBehavior(new Map(), equalJudge));
+    const failed = await resumeFrom(dir, options, resumeExecutor);
+    assert.equal(resumeExecutor.calls.length, 0);
+    assert.equal(failed.state.status, "failed");
+    assert.match(failed.state.error ?? "", /invalid scores/);
+    const judgeSlot = failed.state.steps.find((step) => step.stepId === "plan-g1-judge");
+    assert.equal(judgeSlot?.status, "failed");
+    assert.equal(mutableStack(failed.state).planFanout?.status, "judging");
+    assert.equal(mutableStack(failed.state).planFanout?.scores, undefined);
+
+    const retryExecutor = new FakeExecutor(
+      bBehavior(new Map(), judgeText([
+        [0, 5, 5, 5, 5],
+        [1, 2, 2, 2, 2],
+      ])),
+    );
+    const retried = await resumeFrom(dir, options, retryExecutor);
+    assert.equal(plannerInputs(retryExecutor).length, 0);
+    assert.equal(judgeInputs(retryExecutor).length, 1);
+    assert.equal(retried.state.steps.find((step) => step.stepId === "plan-g1-judge")?.attempt, 2);
+    assert.equal(retried.state.stack?.lastPlanFanout?.winner, 0);
+
+    // Exhausted budgets: converting the stored text to failed is not masked by a budget refusal.
+    const dir2 = tempDir();
+    const options2 = await setup(dir2);
+    const exhausted: RunStackOptions = {
+      ...options2,
+      budgetFor: (agent) => (agent === "reviewer" ? { maxSteps: 1 } : undefined),
+      maxCost: totalCost(loadRunState(dir2, runId)),
+    };
+    const resumeExecutor2 = new FakeExecutor(bBehavior(new Map(), equalJudge));
+    const failed2 = await resumeFrom(dir2, exhausted, resumeExecutor2);
+    assert.equal(resumeExecutor2.calls.length, 0);
+    assert.equal(failed2.state.status, "failed");
+    assert.match(failed2.state.error ?? "", /invalid scores/);
+    assert.equal(failed2.state.steps.find((step) => step.stepId === "plan-g1-judge")?.status, "failed");
+  });
+
+  void it("resumes selected scores without a new judge session", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3);
+    await discoverOnly(options);
+    const judge = judgeText([
+      [0, 2, 2, 2, 2],
+      [1, 3, 3, 3, 3],
+      [2, 5, 5, 5, 5],
+    ]);
+    await completedWave(dir, options, new FakeExecutor(bBehavior(threePlans(), judge)));
+    restoreSelected(dir);
+
+    const resumeExecutor = new FakeExecutor(bBehavior(new Map(), judge));
+    const resumed = await resumeFrom(dir, options, resumeExecutor);
+    assert.equal(plannerInputs(resumeExecutor).length, 0);
+    assert.equal(judgeInputs(resumeExecutor).length, 0);
+    assert.equal(resumed.state.stack?.lastPlanFanout?.winner, 2);
+    const planJson = JSON.parse(fs.readFileSync(path.join(dir, "plan.json"), "utf-8")) as { goal: string };
+    assert.equal(planJson.goal, "Goal C");
+  });
+
+  void it("rejects stored scores whose recomputed winner differs", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3);
+    await discoverOnly(options);
+    const judge = judgeText([
+      [0, 2, 2, 2, 2],
+      [1, 3, 3, 3, 3],
+      [2, 5, 5, 5, 5],
+    ]);
+    await completedWave(dir, options, new FakeExecutor(bBehavior(threePlans(), judge)));
+    restoreSelected(dir, (manifest) => {
+      manifest.winner = 0;
+    });
+
+    const resumeExecutor = new FakeExecutor(bBehavior(new Map(), judge));
+    await assert.rejects(
+      () => resumeFrom(dir, options, resumeExecutor),
+      (error: unknown) => error instanceof FanoutCheckpointError && error.code === "invalid_checkpoint",
+    );
+    assert.equal(resumeExecutor.calls.length, 0);
+  });
+
+  void it("rejects scores for candidates outside the valid set", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3);
+    await discoverOnly(options);
+    const texts = nodeTexts(planText("Goal A", "alpha"), "this is not a plan", planText("Goal C", "gamma"));
+    const judge = judgeText([
+      [0, 2, 2, 2, 2],
+      [2, 5, 5, 5, 5],
+    ]);
+    await completedWave(dir, options, new FakeExecutor(bBehavior(texts, judge)));
+    restoreSelected(dir, (manifest) => {
+      assert.ok(manifest.scores);
+      manifest.scores = [
+        manifest.scores[0],
+        { index: 1, specCoverage: 0, atomicity: 0, verifiability: 0, riskAndRollback: 0, comment: "invalid candidate" },
+        manifest.scores[1],
+      ];
+    });
+
+    const resumeExecutor = new FakeExecutor(bBehavior(new Map(), judge));
+    await assert.rejects(
+      () => resumeFrom(dir, options, resumeExecutor),
+      (error: unknown) => error instanceof FanoutCheckpointError && error.code === "invalid_checkpoint",
+    );
+    assert.equal(resumeExecutor.calls.length, 0);
+  });
+
+  void it("rejects a plan manifest outside the planning phase", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 2);
+    await discoverOnly(options);
+    await judgeFailedRun(dir, options, nodeTexts(planText("Goal A", "alpha"), planText("Goal B", "beta")));
+    const checkpoint = loadRunState(dir, runId);
+    mutableStack(checkpoint).phase = "plan_review";
+    saveCheckpoint(dir, checkpoint);
+
+    const resumeExecutor = new FakeExecutor(bBehavior(new Map(), equalJudge));
+    await assert.rejects(
+      () => resumeFrom(dir, options, resumeExecutor),
+      (error: unknown) => error instanceof FanoutCheckpointError && error.code === "invalid_checkpoint",
+    );
+    assert.equal(resumeExecutor.calls.length, 0);
+  });
+
+  void it("rejects enabling plan fan-out over a legacy planning slot", async () => {
+    const dir = tempDir();
+    const single = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 1, {}, "off");
+    await discoverOnly(single);
+    const failing = new FakeExecutor((input) =>
+      input.step.id === "plan"
+        ? { ...ok(input, ""), status: "failed" as const, error: "planner exploded" }
+        : ok(input, ""),
+    );
+    const firstRun = await runApproved(single, failing);
+    assert.equal(firstRun.state.status, "failed");
+    assert.ok(firstRun.state.steps.some((step) => step.stepId === "plan"));
+
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 2);
+    const resumeExecutor = new FakeExecutor(bBehavior(threePlans(), equalJudge));
+    await assert.rejects(
+      () => resumeFrom(dir, options, resumeExecutor),
+      (error: unknown) => error instanceof FanoutInputError && error.code === "invalid_input",
+    );
+    assert.equal(resumeExecutor.calls.length, 0);
+  });
+
+  void it("rejects a changed plan fan-out config on resume", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 2);
+    await discoverOnly(options);
+    await judgeFailedRun(dir, options, nodeTexts(planText("Goal A", "alpha"), planText("Goal B", "beta")));
+
+    const variants: RunStackOptions[] = [
+      bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3),
+      bOptions(new FakeExecutor((input) => ok(input, "")), dir, 2, {}, "off"),
+      bOptions(new FakeExecutor((input) => ok(input, "")), dir, 1),
+    ];
+    for (const variant of variants) {
+      const resumeExecutor = new FakeExecutor(bBehavior(new Map(), equalJudge));
+      await assert.rejects(
+        () => resumeFrom(dir, variant, resumeExecutor),
+        (error: unknown) => error instanceof FanoutInputError && error.code === "invalid_input",
+      );
+      assert.equal(resumeExecutor.calls.length, 0);
+    }
+  });
+
+  void it("runs one planner rework even when fan-out is configured", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3);
+    await discoverOnly(options);
+    await completedWave(dir, options, new FakeExecutor(bBehavior(threePlans(), equalJudge)));
+
+    const checkpoint = loadRunState(dir, runId);
+    const stack = mutableStack(checkpoint);
+    stack.phase = "planning";
+    delete stack.plan;
+    stack.planRework = 1;
+    stack.reworkFeedback = "Please fix the plan";
+    saveCheckpoint(dir, checkpoint);
+
+    const texts = new Map([["plan", planText("Revised goal", "alpha")]]);
+    const resumeExecutor = new FakeExecutor(bBehavior(texts, equalJudge));
+    const resumed = await resumeFrom(dir, options, resumeExecutor);
+
+    assert.deepEqual(
+      resumeExecutor.calls.filter((id) => id === "plan"),
+      ["plan"],
+    );
+    assert.equal(plannerInputs(resumeExecutor).length, 0);
+    assert.equal(judgeInputs(resumeExecutor).length, 0);
+    assert.equal(planReworkOf(resumed.state), 1);
+    const planJson = JSON.parse(fs.readFileSync(path.join(dir, "plan.json"), "utf-8")) as { goal: string };
+    assert.equal(planJson.goal, "Revised goal");
+  });
+
+  void it("retries only failed candidates after an all-invalid failure", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3);
+    await discoverOnly(options);
+    const texts = nodeTexts("prose one", planText("Goal B", "beta"), planText("Goal C", "gamma"));
+    const base = bBehavior(texts, equalJudge);
+    const first = new FakeExecutor((input) =>
+      input.step.id === "plan-g1-node-0"
+        ? ok(input, "prose one")
+        : { ...base(input), status: "failed" as const, error: "planner exploded" },
+    );
+    const firstRun = await runApproved(options, first);
+    assert.equal(firstRun.state.status, "failed");
+    assert.match(firstRun.state.error ?? "", /no valid candidate/);
+
+    const resumeTexts = new Map([
+      ["plan-g1-node-1", planText("Goal B", "beta")],
+      ["plan-g1-node-2", planText("Goal C", "gamma")],
+    ]);
+    const judge = judgeText([
+      [1, 2, 2, 2, 2],
+      [2, 5, 5, 5, 5],
+    ]);
+    const resumeExecutor = new FakeExecutor(bBehavior(resumeTexts, judge));
+    const resumed = await resumeFrom(dir, options, resumeExecutor);
+
+    assert.deepEqual(
+      plannerInputs(resumeExecutor).map((input) => input.step.id),
+      ["plan-g1-node-1", "plan-g1-node-2"],
+    );
+    const untouched = resumed.state.steps.find((step) => step.stepId === "plan-g1-node-0");
+    assert.equal(untouched?.attempt, 1);
+    assert.equal(untouched?.text, "prose one");
+    assert.equal(resumed.state.steps.find((step) => step.stepId === "plan-g1-node-1")?.attempt, 2);
+    assert.equal(resumed.state.steps.find((step) => step.stepId === "plan-g1-node-2")?.attempt, 2);
+    assert.equal(resumed.state.stack?.lastPlanFanout?.winner, 2);
+  });
+
+  void it("keeps mode A fan-out working after a mode B wave", async () => {
+    const dir = gitRepo();
+    const fanout: FanoutSettings = {
+      review: { n: 2, partition: "area", seed: 0 },
+      verify: { n: 1, partition: "angle", seed: 0, angles: ["spec", "regressions", "state", "security"] },
+      plan: { n: 3, select: "rubric" },
+    };
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3, { fanout });
+    await discoverOnly(options);
+    const twoCardTexts = nodeTexts(
+      stackPlan("Goal A", [planCard("alpha"), planCard("beta")]),
+      stackPlan("Goal B", [planCard("alpha"), planCard("beta")]),
+      stackPlan("Goal C", [planCard("alpha"), planCard("beta")]),
+    );
+    const base = bBehavior(twoCardTexts, equalJudge);
+    const first = new FakeExecutor((input) => {
+      if (input.step.id === "plan-review-g1-node-1") return ok(input, "not a verdict");
+      if (input.step.id.startsWith("plan-review-g1-")) return ok(input, review("pass"));
+      return base(input);
+    });
+    const firstRun = await runApproved(options, first);
+    assert.equal(firstRun.state.status, "failed");
+    assert.equal(firstRun.state.stack?.fanout?.phase, "plan_review");
+    assert.equal(firstRun.state.stack?.lastPlanFanout?.winner, 0);
+
+    const resumeExecutor = new FakeExecutor((input) => {
+      if (input.step.id.startsWith("plan-review-g1-")) return ok(input, review("pass"));
+      return base(input);
+    });
+    const resumed = await resumeFrom(dir, options, resumeExecutor);
+
+    assert.deepEqual(
+      resumeExecutor.calls.filter((id) => id.startsWith("plan-review-g1-")),
+      ["plan-review-g1-node-1"],
+    );
+    assert.equal(resumed.state.stack?.fanout, undefined);
+    assert.ok(
+      (resumed.state.stack?.lastFanout ?? []).some((item) => item.phase === "plan_review"),
+    );
+    assert.equal(
+      resumed.state.steps.filter((step) => /^plan-g\d+-node-/.test(step.stepId)).length,
+      3,
+    );
+    assert.equal(resumed.state.stack?.lastPlanFanout?.winner, 0);
+  });
+
+  void it("rejects an orphan candidate generation without a manifest", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3);
+    await discoverOnly(options);
+    await completedWave(dir, options, new FakeExecutor(bBehavior(threePlans(), equalJudge)));
+
+    const checkpoint = loadRunState(dir, runId);
+    const template = checkpoint.steps.find((step) => step.stepId === "plan-g1-node-0");
+    assert.ok(template);
+    checkpoint.steps.push({ ...template, stepId: "plan-g9-node-0" });
+    saveCheckpoint(dir, checkpoint);
+
+    const resumeExecutor = new FakeExecutor(bBehavior(new Map(), equalJudge));
+    await assert.rejects(
+      () => resumeFrom(dir, options, resumeExecutor),
+      (error: unknown) => error instanceof FanoutCheckpointError && error.code === "invalid_checkpoint",
+    );
+    assert.equal(resumeExecutor.calls.length, 0);
+  });
+
+  void it("keeps planFanoutGeneration equal to the active manifest", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 2);
+    await discoverOnly(options);
+    await judgeFailedRun(dir, options, nodeTexts(planText("Goal A", "alpha"), planText("Goal B", "beta")));
+
+    const broken = loadRunState(dir, runId);
+    mutableStack(broken).planFanoutGeneration = 0;
+    saveCheckpoint(dir, broken);
+    const brokenExecutor = new FakeExecutor(bBehavior(new Map(), equalJudge));
+    await assert.rejects(
+      () => resumeFrom(dir, options, brokenExecutor),
+      (error: unknown) => error instanceof FanoutCheckpointError && error.code === "invalid_checkpoint",
+    );
+    assert.equal(brokenExecutor.calls.length, 0);
+
+    const fixed = loadRunState(dir, runId);
+    mutableStack(fixed).planFanoutGeneration = 1;
+    saveCheckpoint(dir, fixed);
+    const judge = judgeText([
+      [0, 5, 5, 5, 5],
+      [1, 2, 2, 2, 2],
+    ]);
+    const fixedExecutor = new FakeExecutor(bBehavior(new Map(), judge));
+    const resumed = await resumeFrom(dir, options, fixedExecutor);
+    assert.equal(judgeInputs(fixedExecutor).length, 1);
+    assert.equal(resumed.state.stack?.lastPlanFanout?.winner, 0);
+    // Closed-wave slots are evidence at the summary generation, not orphans.
+    const evidenceExecutor = new FakeExecutor(bBehavior(new Map(), judge));
+    const afterEvidence = await resumeFrom(dir, options, evidenceExecutor);
+    assert.equal(afterEvidence.state.stack?.lastPlanFanout?.generation, 1);
+    assert.equal(plannerInputs(evidenceExecutor).length, 0);
+    assert.equal(judgeInputs(evidenceExecutor).length, 0);
+
+    const dir2 = tempDir();
+    const options2 = bOptions(new FakeExecutor((input) => ok(input, "")), dir2, 3);
+    await discoverOnly(options2);
+    await completedWave(dir2, options2, new FakeExecutor(bBehavior(threePlans(), equalJudge)));
+    const noSummary = loadRunState(dir2, runId);
+    delete mutableStack(noSummary).lastPlanFanout;
+    saveCheckpoint(dir2, noSummary);
+    const orphanExecutor = new FakeExecutor(bBehavior(new Map(), equalJudge));
+    await assert.rejects(
+      () => resumeFrom(dir2, options2, orphanExecutor),
+      (error: unknown) => error instanceof FanoutCheckpointError && error.code === "invalid_checkpoint",
+    );
+    assert.equal(orphanExecutor.calls.length, 0);
+  });
+
+  void it("rejects a judging manifest with a pending candidate before any session", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 2);
+    await discoverOnly(options);
+    await judgeFailedRun(dir, options, nodeTexts(planText("Goal A", "alpha"), planText("Goal B", "beta")));
+
+    // Probe A (verify F1): judging + one valid done candidate + one pending
+    // candidate. From `judging` candidates must never run (PLAN §1.1(г)).
+    const checkpoint = loadRunState(dir, runId);
+    const stack = mutableStack(checkpoint);
+    assert.ok(stack.planFanout);
+    assert.equal(stack.planFanout.status, "judging");
+    const node1 = stack.planFanout.nodes[1];
+    node1.state = "pending";
+    delete node1.valid;
+    delete node1.invalidReason;
+    const slotIndex = checkpoint.steps.findIndex((step) => step.stepId === "plan-g1-node-1");
+    assert.ok(slotIndex >= 0);
+    checkpoint.steps[slotIndex] = {
+      ...checkpoint.steps[slotIndex],
+      status: "failed",
+      text: "",
+      error: PLAN_FANOUT_PENDING_ERROR,
+      sessionID: "",
+      cost: 0,
+      costKnown: true,
+      attempt: 1,
+    };
+    saveCheckpoint(dir, checkpoint);
+
+    const resumeExecutor = new FakeExecutor(bBehavior(threePlans(), equalJudge));
+    await assert.rejects(
+      () => resumeFrom(dir, options, resumeExecutor),
+      (error: unknown) => error instanceof FanoutCheckpointError && error.code === "invalid_checkpoint",
+    );
+    assert.equal(resumeExecutor.calls.length, 0);
+  });
+
+  void it("rejects a judging manifest with no valid candidate before any session", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 2);
+    await discoverOnly(options);
+    await judgeFailedRun(dir, options, nodeTexts(planText("Goal A", "alpha"), planText("Goal B", "beta")));
+
+    // Judging + every candidate done-but-failed (0 valid): the failed slots
+    // must not be rerun from `judging`; the checkpoint is ambiguous.
+    const checkpoint = loadRunState(dir, runId);
+    const stack = mutableStack(checkpoint);
+    assert.ok(stack.planFanout);
+    assert.equal(stack.planFanout.status, "judging");
+    for (const node of stack.planFanout.nodes) {
+      node.state = "done";
+      node.valid = false;
+      node.invalidReason = "planner exploded";
+    }
+    for (const step of checkpoint.steps) {
+      if (/^plan-g\d+-node-/.test(step.stepId)) {
+        step.status = "failed";
+        step.text = "";
+        step.error = "planner exploded";
+      }
+    }
+    saveCheckpoint(dir, checkpoint);
+
+    const resumeExecutor = new FakeExecutor(bBehavior(threePlans(), equalJudge));
+    await assert.rejects(
+      () => resumeFrom(dir, options, resumeExecutor),
+      (error: unknown) => error instanceof FanoutCheckpointError && error.code === "invalid_checkpoint",
+    );
+    assert.equal(resumeExecutor.calls.length, 0);
+  });
+
+  void it("runs the full best-of-N fixture through plan_review with fake sessions", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3);
+    await discoverOnly(options);
+    const texts = threePlans();
+    const judge = judgeText([
+      [0, 2, 2, 2, 2],
+      [1, 5, 5, 5, 5],
+      [2, 3, 3, 3, 3],
+    ]);
+    const executor = new FakeExecutor(bBehavior(texts, judge, review("pass")));
+    const result = await runApproved(options, executor);
+
+    assert.equal(result.state.stack?.phase, "implementing");
+    const plannerCalls = plannerInputs(executor);
+    assert.deepEqual(
+      plannerCalls.map((input) => input.step.id),
+      ["plan-g1-node-0", "plan-g1-node-1", "plan-g1-node-2"],
+    );
+    for (const input of plannerCalls) {
+      assert.equal(input.step.agent, agents.planner);
+      assert.deepEqual(input.step.permissions, stackPermissions("planner"));
+    }
+    const judgeCalls = judgeInputs(executor);
+    assert.equal(judgeCalls.length, 1);
+    assert.equal(judgeCalls[0].step.id, "plan-g1-judge");
+    assert.equal(judgeCalls[0].step.agent, agents.reviewer);
+    assert.deepEqual(judgeCalls[0].step.permissions, stackPermissions("reviewer"));
+
+    assert.equal(result.state.stack?.lastPlanFanout?.winner, 1);
+    const markdown = fs.readFileSync(path.join(dir, "PLAN.md"), "utf-8");
+    const planJson = JSON.parse(fs.readFileSync(path.join(dir, "plan.json"), "utf-8")) as { goal: string };
+    assert.equal(planJson.goal, "Goal B");
+    assert.match(markdown, /Goal B/);
+    assert.doesNotMatch(markdown, /Goal [AC]/);
+    assert.equal(planOf(result.state)?.hash, hash(markdown));
+
+    const summary = fs.readFileSync(path.join(runDirFor(dir, runId), "run.md"), "utf-8");
+    assert.match(summary, /## Plan fan-out/);
+    assert.match(summary, /\| idx \| accent \| valid \| score \| cost \| model \|/);
+    assert.match(summary, /\| 1 \| .* \| true \| 20 \|/);
+    assert.match(summary, /- Winner: candidate 2 \(score 20\/20, tie-break unique\)/);
+  });
+
+  void it("picks the same winner for three shuffled completion orders", async () => {
+    const orders: readonly (readonly number[])[] = [
+      [0, 1, 2],
+      [2, 0, 1],
+      [1, 2, 0],
+    ];
+    const judge = judgeText([
+      [0, 2, 2, 2, 2],
+      [1, 3, 3, 3, 3],
+      [2, 5, 5, 5, 5],
+    ]);
+    const winners: number[] = [];
+    const planHashes: string[] = [];
+
+    for (const order of orders) {
+      const dir = tempDir();
+      const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3);
+      await discoverOnly(options);
+      const texts = threePlans();
+      const base = bBehavior(texts, judge);
+      const resolvers: Array<((execution: StepExecution) => void) | undefined> = [
+        undefined,
+        undefined,
+        undefined,
+      ];
+      const completionOrder: number[] = [];
+      const executor = new FakeExecutor((input) => {
+        const match = /^plan-g1-node-(\d+)$/.exec(input.step.id);
+        if (match === null) return base(input);
+        const index = Number(match[1]);
+        return new Promise<StepExecution>((resolve) => {
+          resolvers[index] = (execution) => {
+            completionOrder.push(index);
+            resolve(execution);
+          };
+        });
+      });
+
+      const pending = runApproved(options, executor);
+      void pending.catch(() => undefined);
+      for (let spins = 0; plannerInputs(executor).length < 3; spins += 1) {
+        assert.ok(spins < 1000, "candidate sessions did not all start");
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
+      const started = plannerInputs(executor);
+      for (const index of order) {
+        const resolveCandidate = resolvers[index];
+        assert.ok(resolveCandidate, `candidate ${index} session did not start`);
+        const input = started.find((candidate) => candidate.step.id === `plan-g1-node-${index}`);
+        assert.ok(input, `candidate ${index} input missing`);
+        resolveCandidate(ok(input, texts.get(`plan-g1-node-${index}`) ?? ""));
+        // Let this candidate commit before resolving the next one, so the
+        // resolution order really is the completion/commit order.
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      const result = await pending;
+
+      assert.deepEqual(completionOrder, [...order]);
+      assert.equal(result.state.stack?.phase, "implementing");
+      winners.push(result.state.stack?.lastPlanFanout?.winner ?? -1);
+      planHashes.push(hash(fs.readFileSync(path.join(dir, "PLAN.md"), "utf-8")));
+    }
+
+    assert.deepEqual(winners, [2, 2, 2]);
+    assert.equal(new Set(planHashes).size, 1);
+  });
+
+  void it("fails before writing the plan when SPEC.md changes during the wave", async () => {
+    const dir = tempDir();
+    const options = bOptions(new FakeExecutor((input) => ok(input, "")), dir, 3);
+    await discoverOnly(options);
+    const base = bBehavior(threePlans(), equalJudge);
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan-g1-node-0") {
+        fs.writeFileSync(path.join(dir, "SPEC.md"), "# SPEC tampered during the wave\n", "utf-8");
+      }
+      return base(input);
+    });
+    const result = await runApproved(options, executor);
+
+    assert.equal(result.state.status, "failed");
+    assert.match(result.state.error ?? "", /SPEC\.md changed (during plan fan-out|after approval)/);
+    assert.equal(stackExitCode(result.state), 1);
+    assert.equal(fs.existsSync(path.join(dir, "PLAN.md")), false);
+    assert.equal(fs.existsSync(path.join(dir, "plan.json")), false);
+    assert.equal(plannerInputs(executor).length, 3);
+    assert.equal(judgeInputs(executor).length, 0);
+    assert.equal(executor.inputs.filter((input) => input.step.agent === agents.reviewer).length, 0);
   });
 });

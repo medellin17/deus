@@ -64,6 +64,7 @@ import {
   validatePipelineAgents,
 } from "./pipelines.ts";
 import { formatFanoutProgress } from "./fanout.ts";
+import { formatPlanFanoutProgress } from "./plan-fanout.ts";
 import { missingStackRoles, resolveStackAgents, STACK_ROLES } from "./roles.ts";
 import { assertStackDocumentsUnchanged, runStack, type StackProgress } from "./stack.ts";
 import { runSwarm, swarmExitCode, SwarmError, type SwarmLimits } from "./swarm.ts";
@@ -890,7 +891,7 @@ function printProgress(event: PipelineProgress): void {
   }
 }
 
-function printStackProgress(event: StackProgress): void {
+export function printStackProgress(event: StackProgress): void {
   switch (event.type) {
     case "discover-start":
       log(`[stack] discover — attempt ${event.attempt} ...`);
@@ -960,6 +961,12 @@ function printStackProgress(event: StackProgress): void {
     case "fanout-node-end":
     case "fanout-aggregate":
       log(formatFanoutProgress(event));
+      break;
+    case "plan-fanout-node-start":
+    case "plan-fanout-node-end":
+    case "plan-fanout-judge":
+    case "plan-fanout-selected":
+      log(formatPlanFanoutProgress(event));
       break;
     case "phase-change":
       log(`[stack] phase: ${event.phase}`);

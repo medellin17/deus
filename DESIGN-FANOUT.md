@@ -1,6 +1,6 @@
 # Deus: параллельный fan-out (режимы A/B/C)
 
-> Статус: **A реализован (C17, commit 8dc45a9); B и C1 — дизайн, кода нет.** Ревью 2026-12-09: 4 Critical / 10 Major
+> Статус: **A реализован (C17, commit 8dc45a9); B реализован (C19); C1 — дизайн, кода нет; C2 исключён.** Ревью 2026-12-09: 4 Critical / 10 Major
 > учтены (см. §12 «Что исправлено после ревью»).
 > Дата: 2026-12-09.
 > Решение: нужны все три режима — A (read-only review/verify), B (best-of-N план),
@@ -184,13 +184,13 @@ B→C как handoff; «B+C+A одним прогоном» в DoD не вход
 
 ## 9. Config и валидация
 
-> Реализован только A. Ключи `fanout.plan` и `fanout.implement` в текущем срезе
-> отклоняются как `invalid_input` (`src/v2/config.ts`); актуальная схема — [`src/v2/docs/fanout.md`](src/v2/docs/fanout.md).
+> Реализованы A (C17) и B (C19): `fanout.plan` принимается, но `select` при `n>1` — только `rubric` (остальные значения — `invalid_input` до сессии). Ключ `fanout.implement` в текущем срезе
+> отклоняется как `invalid_input` (`src/v2/config.ts`); актуальная схема — [`src/v2/docs/fanout.md`](src/v2/docs/fanout.md).
 
 ```jsonc
 {
   "fanout": {
-    "plan":      { "n": 1, "select": "off|rubric|synthesis|human" },
+    "plan":      { "n": 1, "select": "rubric" },
     "review":    { "n": 1, "partition": "area|angle", "seed": null },
     "verify":    { "n": 1, "partition": "angle", "angles": ["spec", "regressions", "state", "security"] },
     "implement": { "mode": "off|C1", "maxParallel": 3 }
@@ -239,11 +239,11 @@ B→C как handoff; «B+C+A одним прогоном» в DoD не вход
 
 1. ~~A: разделение `seed` и раскладка `angles` по N.~~ Закрыт: `seed` только
    ротирует раскладку, пул `angles` — 1–8 (C17; `tasks/2026-12-10-fanout-modeA/`).
-2. B: `rubric` vs `synthesis` vs `human`; репродуцируемость судьи.
+2. ~~B: `rubric` vs `synthesis` vs `human`; репродуцируемость судьи.~~ Закрыт: выбран только `rubric`, воспроизводимость судьи-модели не обещается (C19; tasks/2026-12-11-fanout-modeB/ — каталог появится после архивации задачи).
 3. C1: mapping plan→board (`session` vs `stack`) и источник file-overlap.
 4. Handoff stack→team и хост A-verify после C.
 5. Метрика до/после на фикстуре (качество находок и latency).
 
 ## 14. Следующие шаги
 
-Приоритет: **B → C1**. A закрыт: SPEC/PLAN и evidence — tasks/2026-12-10-fanout-modeA/, поведение — [src/v2/docs/fanout.md](src/v2/docs/fanout.md) и [invariants/fanout.md](invariants/fanout.md) (C17). C2 не включать.
+Приоритет **B → C1** выполнен в части B: B реализован (C19) — поведение в [src/v2/docs/fanout.md](src/v2/docs/fanout.md), инвариант C19 в [invariants/fanout.md](invariants/fanout.md). A закрыт: SPEC/PLAN и evidence — `tasks/2026-12-10-fanout-modeA/` (C17). Следующая задача — C1 (дизайн, кода нет). C2 исключён, не включать.

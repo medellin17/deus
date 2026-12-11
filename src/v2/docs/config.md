@@ -74,6 +74,33 @@ Step id, промпт, permissions, checkpoint и артефакты не мен
 Явный `--model` отключает override задачи и агента. `assignee` задачи — id агента;
 неизвестный assignee и невалидная модель падают до claim и первой сессии.
 
+## `fanout`
+
+Fan-out настраивается только здесь, CLI-флагов нет. Подробно — в
+[fanout.md](fanout.md).
+
+```json
+{
+  "fanout": {
+    "review": { "n": 3, "partition": "area", "seed": 0 },
+    "verify": { "n": 3, "partition": "angle", "angles": ["spec", "regressions", "state", "security"], "seed": 1 },
+    "plan": { "n": 3, "select": "rubric" }
+  }
+}
+```
+
+- Режим A — `fanout.review` / `fanout.verify`: независимые opt-in, `n` целое
+  `1..5` (по умолчанию `1` = выключено); ограничения `partition`/`seed`/`angles`
+  и проверки пула — в fanout.md.
+- Режим B — `fanout.plan`: `n` целое `1..5`, по умолчанию `1` = выключено
+  (нет блока или `n=1` — прежний одиночный планер). `select` — только
+  `"rubric"`, при отсутствии = `"rubric"`; при `n>1` значения `"off"`,
+  `"synthesis"`, `"human"` или любое неизвестное — ошибка до сессии. При
+  `n=1` допустим и `"off"`. Неизвестный ключ внутри `fanout.plan` — ошибка.
+- `fanout.plan` независим от `fanout.review`/`fanout.verify`: комбинация B+A
+  разрешена. `fanout.implement` по-прежнему отклоняется как неизвестная фаза.
+- Смена эффективного конфига при активном манифесте на resume —
+  `invalid_input` до сессии (для B — смена `n`/`select`).
 
 ---
 

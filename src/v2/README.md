@@ -37,7 +37,7 @@ npm run v2 -- --cwd /path/to/project --pipeline build "Добавь multiply(a, 
 
 - [config.md](docs/config.md) — `deus.json`: модель, `stepModels`, `pipelineAgents`, `fanout`, `checks`, policy.
 - [pipelines.md](docs/pipelines.md) — пайплайны, stack pipeline, планировщик, gate, apply, resume, worktree.
-- [fanout.md](docs/fanout.md) — Fan-out режим A: config, раскладка, fan-in, артефакты.
+- [fanout.md](docs/fanout.md) — Fan-out режимы A и B: config, раскладка/fan-in (A), кандидаты/судья/выбор (режим B), артефакты.
 - [permissions.md](docs/permissions.md) — permission-политика и границы (не песочница).
 - [agents.md](docs/agents.md) — реестр агентов, `workspace`, `budget`, пять ролей stack.
 - [board.md](docs/board.md) — доска задач, CLI, stack-карточки, `--board-graph`.

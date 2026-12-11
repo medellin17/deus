@@ -3,10 +3,11 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { after, describe, it } from "node:test";
+import { after, describe, it, mock } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { printHumanResult, stackExitCode, stackResumeCommand } from "../../v2/cli.ts";
+import { printHumanResult, printStackProgress, stackExitCode, stackResumeCommand } from "../../v2/cli.ts";
+import { PLAN_FANOUT_ACCENTS } from "../../v2/plan-fanout.ts";
 import type { RunState, StepExecution } from "../../v2/types.ts";
 
 const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
@@ -53,6 +54,73 @@ function state(status: RunState["status"], projectDir = tempDir()): RunState {
 }
 
 void describe("stack CLI", () => {
+  void it("prints plan fan-out progress through printStackProgress", () => {
+    const lines: string[] = [];
+    const mocked = mock.method(console, "error", (...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    });
+    const okResult = {
+      status: "succeeded" as const,
+      durationMs: 12_000,
+      cost: 0.0042,
+      costEstimated: true,
+      costKnown: true,
+    };
+    try {
+      printStackProgress({
+        type: "plan-fanout-node-start",
+        index: 0,
+        n: 3,
+        accent: "",
+        stepId: "plan-g1-node-0",
+      });
+      printStackProgress({
+        type: "plan-fanout-node-end",
+        index: 0,
+        n: 3,
+        accent: "",
+        valid: true,
+        result: okResult,
+      });
+      printStackProgress({
+        type: "plan-fanout-node-end",
+        index: 1,
+        n: 3,
+        accent: PLAN_FANOUT_ACCENTS[1],
+        valid: false,
+        invalidReason: "not json",
+        result: okResult,
+      });
+      printStackProgress({
+        type: "plan-fanout-node-end",
+        index: 2,
+        n: 3,
+        accent: PLAN_FANOUT_ACCENTS[2],
+        valid: false,
+        result: { status: "failed", error: "boom", durationMs: 12_000, costKnown: false },
+      });
+      printStackProgress({ type: "plan-fanout-judge", result: okResult });
+      printStackProgress({
+        type: "plan-fanout-selected",
+        winner: 1,
+        n: 3,
+        score: 17,
+        maxScore: 20,
+        tieBreak: "unique",
+      });
+    } finally {
+      mocked.mock.restore();
+    }
+    assert.deepEqual(lines, [
+      "[stack] plan candidate 1/3 — accent: none",
+      "[stack] plan candidate 1/3 — ok (12s, ~$0.0042)",
+      "[stack] plan candidate 2/3 — invalid: not json (12s, ~$0.0042)",
+      "[stack] plan candidate 3/3 — failed: boom (12s, unknown)",
+      "[stack] plan judge — ok (12s, ~$0.0042)",
+      "[stack] plan selected — candidate 2 (score 17/20, tie-break unique)",
+    ]);
+  });
+
   void it("returns exit 2 for waiting or blocked human checkpoints", () => {
     assert.equal(stackExitCode(state("waiting")), 2);
     assert.equal(stackExitCode(state("blocked")), 2);

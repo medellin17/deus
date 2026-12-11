@@ -988,6 +988,75 @@ void describe("run summary", () => {
     assert.match(summary, /Latest verdict: `pass` — `verify-card-one` \(0 finding\(s\)\)/);
     assert.match(summary, /\| passed \| pass \| succeeded \|/);
   });
+
+  void it("renders the plan fan-out block in run.md without breaking Steps", () => {
+    const dir = tempDir();
+    const state: RunState = {
+      ...base,
+      steps: [step],
+      stack: {
+        version: 1,
+        phase: "plan_review",
+        agents: {
+          architect: "architect",
+          planner: "planner",
+          reviewer: "reviewer",
+          implementer: "implementer",
+          verifier: "verifier",
+        },
+        spec: { path: "SPEC.md", hash: "a".repeat(64) },
+        questions: [],
+        approval: { hash: "a".repeat(64), approvedAt: now },
+        plan: { path: "PLAN.md", hash: "b".repeat(64) },
+        planRework: 0,
+        lastPlanFanout: {
+          generation: 1,
+          n: 2,
+          specHash: "a".repeat(64),
+          nodes: [
+            {
+              index: 0,
+              accent: "",
+              valid: true,
+              total: 15,
+              cost: 0.0042,
+              costKnown: true,
+              model: "planner/model",
+              sessionID: "ses-0",
+            },
+            {
+              index: 1,
+              accent:
+                "Акцент: минимальность и откат. Предпочитай меньшие карточки; для каждой карточки явно продумай откат.",
+              valid: true,
+              total: 17,
+              cost: 0,
+              costKnown: false,
+              model: "planner/model",
+              sessionID: "ses-1",
+            },
+          ],
+          scores: [
+            { index: 0, specCoverage: 4, atomicity: 4, verifiability: 3, riskAndRollback: 4, comment: "ok" },
+            { index: 1, specCoverage: 5, atomicity: 5, verifiability: 4, riskAndRollback: 3, comment: "ok" },
+          ],
+          winner: 1,
+          tieBreak: "unique",
+        },
+      },
+    };
+    writeRunSummary(dir, state);
+    const summary = fs.readFileSync(path.join(dir, "run.md"), "utf-8");
+
+    assert.match(summary, /## Plan fan-out/);
+    assert.match(summary, /\| idx \| accent \| valid \| score \| cost \| model \|/);
+    assert.match(summary, /\| 0 \| — \| true \| 15 \| \$0\.0042 \| planner\/model \|/);
+    assert.match(summary, /\| 1 \| .* \| true \| 17 \| unknown \| planner\/model \|/);
+    assert.match(summary, /- Winner: candidate 2 \(score 17\/20, tie-break unique\)/);
+    assert.match(summary, /## Steps/);
+    assert.ok(summary.indexOf("## Plan fan-out") < summary.indexOf("## Steps"));
+    assert.match(summary, /\| # \| Step \| Agent \| Model \| Checks \| Verdict \| Status \| Duration \|/);
+  });
 });
 
 void describe("run state loading", () => {

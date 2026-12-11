@@ -22,6 +22,7 @@
 | `src/v2/team-state.ts` | Team checkpoint `.deus/runs/<runId>/team.json`: resume и audit |
 | `src/v2/swarm.ts` | Bounded read-only swarm: handoffs, лимиты, loop detection, отчёт |
 | `src/v2/fanout.ts` | Mode A: раскладка пула, манифест и слоты чекпоинта, детерминированный code fan-in, progress и блок `## Fan-out` в `run.md` |
+| `src/v2/plan-fanout.ts` | Mode B: чистые функции — акценты кандидатов, судейская схема/rubric, детерминированный выбор, assert'ы манифеста, progress/рендер `## Plan fan-out` |
 | `src/v2/store.ts` | Владелец `board.db`: WAL, busy timeout, идемпотентные миграции |
 | `src/v2/wake.ts` | Outbox пробуждений: dedup, аренда, волна, потолки, kill-switch |
 | `src/v2/sessions.ts` | Адрес сессии, follow-up, резолв задачи доски в сессию |

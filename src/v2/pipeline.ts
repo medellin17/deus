@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { renderFanoutRunSummary } from "./fanout.ts";
+import { renderPlanFanoutRunSummary } from "./plan-fanout.ts";
 import { applyBaseline, runGate } from "./gate.ts";
 import { isCostKnown, isStepCostKnown, preflightCostCap } from "./pricing.ts";
 import { generatePlan, planToSteps, type PlannerInput } from "./planner.ts";
@@ -446,6 +447,9 @@ export function writeRunSummary(runDir: string, state: RunState): void {
 
   const fanoutLines = renderFanoutRunSummary(state.stack?.fanout, state.stack?.lastFanout ?? []);
   if (fanoutLines.length > 0) lines.push("", ...fanoutLines);
+
+  const planFanoutLines = renderPlanFanoutRunSummary(state.stack?.planFanout, state.stack?.lastPlanFanout);
+  if (planFanoutLines.length > 0) lines.push("", ...planFanoutLines);
 
   lines.push(
     "",

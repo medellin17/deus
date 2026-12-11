@@ -303,10 +303,64 @@ void describe("loadConfig", () => {
     assert.doesNotThrow(() => loadConfig(dir));
   });
 
+  void it("parses plan fan-out settings and applies defaults", () => {
+    const dir = tempDir();
+
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ fanout: { plan: {} } }),
+    );
+    assert.deepEqual(loadConfig(dir).fanout?.plan, { n: 1, select: "rubric" });
+
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ fanout: { plan: { n: 3 } } }),
+    );
+    assert.deepEqual(loadConfig(dir).fanout?.plan, { n: 3, select: "rubric" });
+
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ fanout: { plan: { n: 1, select: "off" } } }),
+    );
+    assert.deepEqual(loadConfig(dir).fanout?.plan, { n: 1, select: "off" });
+
+    fs.writeFileSync(path.join(dir, "deus.json"), JSON.stringify({ fanout: {} }));
+    assert.equal(loadConfig(dir).fanout?.plan, undefined);
+  });
+
+  void it("rejects invalid plan fan-out n and select", () => {
+    const dir = tempDir();
+    const cases: Array<{ plan: unknown; pattern: RegExp }> = [
+      { plan: { n: 0 }, pattern: /fanout\.plan\.n/ },
+      { plan: { n: 6 }, pattern: /fanout\.plan\.n/ },
+      { plan: { n: 1.5 }, pattern: /fanout\.plan\.n/ },
+      { plan: { n: "2" }, pattern: /fanout\.plan\.n/ },
+      { plan: { n: null }, pattern: /fanout\.plan\.n/ },
+      { plan: { n: 2, select: "synthesis" }, pattern: /fanout\.plan\.select/ },
+      { plan: { n: 2, select: "human" }, pattern: /fanout\.plan\.select/ },
+      { plan: { n: 2, select: "other" }, pattern: /fanout\.plan\.select/ },
+      { plan: { n: 3, select: "off" }, pattern: /fanout\.plan\.select/ },
+      { plan: { foo: 1 }, pattern: /fanout\.plan\.foo/ },
+    ];
+
+    for (const { plan, pattern } of cases) {
+      fs.writeFileSync(
+        path.join(dir, "deus.json"),
+        JSON.stringify({ fanout: { plan } }),
+      );
+      assert.throws(
+        () => loadConfig(dir),
+        (error) =>
+          error instanceof FanoutInputError &&
+          error.code === "invalid_input" &&
+          pattern.test(error.message),
+      );
+    }
+  });
+
   void it("rejects unknown fan-out keys and phases", () => {
     const dir = tempDir();
     for (const payload of [
-      { fanout: { plan: { n: 2 } } },
       { fanout: { implement: { n: 2 } } },
       { fanout: { review: { foo: 1 } } },
       { fanout: { verify: { angles: ["spec"], bar: 1 } } },

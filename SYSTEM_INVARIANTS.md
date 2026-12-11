@@ -11,7 +11,7 @@
 | Team и board | [invariants/team.md](invariants/team.md) | C7, C8, C15, C16, C18: team task/resume, board ideas, phase 2c ledger и external merge, финальный гейт после merge |
 | Swarm | [invariants/swarm.md](invariants/swarm.md) | C9 bounded read-only swarm |
 | Pipelines | [invariants/pipelines.md](invariants/pipelines.md) | C10 opt-in pipeline agents, C11 verification gate |
-| Fan-out | [invariants/fanout.md](invariants/fanout.md) | C17 stack fan-out mode A |
+| Fan-out | [invariants/fanout.md](invariants/fanout.md) | C17 режим A, C19 режим B |
 
 Правило проверяемо тестом, грепом или чтением конкретной строки. Историю, логи и
 evidence-строки сюда не пишем: они живут в `.context/` и артефактах прогонов.
