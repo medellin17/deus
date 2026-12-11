@@ -65,7 +65,7 @@
 
 | Документ | Назначение / Содержание | Когда читать агенту (Триггер) |
 |---|---|---|
-| `SPEC.md`, `PLAN.md` в корне | Активной задачи нет: доска (phase 1 → 2a → 2b → 2c), follow-ups, fan-out режим A, fan-out режим B и доска шаг 4 (финальный гейт) закрыты и архивированы; следующий кандидат не выбран | Перед новой задачей |
+| `SPEC.md`, `PLAN.md` в корне | Активной задачи нет: доска (phase 1 → 2a → 2b → 2c), follow-ups, fan-out режим A, fan-out режим B, fan-out режим C1 и доска шаг 4 (финальный гейт) закрыты и архивированы; следующий кандидат не выбран | Перед новой задачей |
 | [tasks/2026-12-07-board-phase1/](tasks/2026-12-07-board-phase1/) | Закрытая phase 1 board core: граф, заметки, awaiting_spec, schema v6, C9 evidence | История решений по доске |
 | [tasks/2026-12-07-board-phase2a/](tasks/2026-12-07-board-phase2a/) | Закрытый этап 2a: schema v7, card.json, planning, staging; evidence C1–C12 | История решений по mini-stack |
 | [tasks/2026-12-07-board-phase2b/](tasks/2026-12-07-board-phase2b/) | Закрытый этап 2b: lock+CAS, implementing, resume, cancel, external merge; evidence C1–C13 | История решений по mini-stack |
@@ -74,6 +74,7 @@
 | [tasks/2026-12-10-fanout-modeA/](tasks/2026-12-10-fanout-modeA/) | Закрытая задача fan-out режим A: read-only `plan_review`/`verify` ×N, code fan-in; SPEC/PLAN, ревью 4 прохода, карточки C1–C10, evidence верификаций | История решений по fan-out |
 | [tasks/2026-12-10-board-step4-final-gate/](tasks/2026-12-10-board-step4-final-gate/) | Закрытая задача доски шаг 4 (финальный гейт): гейт на выходе team-прогона, отчёт и заметки на карточках; SPEC/PLAN, ревью, верификации C1–C6, live-smoke | История решений по финальному гейту |
 | [tasks/2026-12-11-fanout-modeB/](tasks/2026-12-11-fanout-modeB/) | Закрытая задача fan-out режим B: best-of-N план (`planning` ×N, rubric); SPEC/PLAN, ревью плана, верификации C1–C8, C19, docsfix | История решений по fan-out B |
+| [tasks/2026-12-12-fanout-modeC1/](tasks/2026-12-12-fanout-modeC1/) | Закрытая задача fan-out режим C1: adapter «план → доска» (слои, serial-рёбра, crash-guard `--team-run`); SPEC/PLAN, ревью плана, верификации C1–C9/C5a, final gate | История решений по fan-out C1 |
 | [tasks/2026-12-03-reliability/](tasks/2026-12-03-reliability/) | Закрытая задача reliability: team cost on resume + SPEC approval; SPEC/PLAN, review, verification, live matrix | История решений по надёжности |
 | [tasks/2026-12-06-doc-cleanup/](tasks/2026-12-06-doc-cleanup/) | Чистка доков: V1 frozen, drift, архивная гигиена; отчёт верификации | История doc-cleanup |
 | [tasks/](tasks/) | Архив задач: `STATUS.md`, SPEC/PLAN и отчёты | Ищешь причину прошлого решения или «не делать» |
