@@ -790,11 +790,11 @@ REPORT=$PROJ/.deus/runs/$RUN1/final-gate.json
 `range.to === "$(git -C "$PROJ" rev-parse HEAD)"`; `report` в вердикте равен
 `.deus/runs/$RUN1/final-gate.json`. Проверка JSON одним вызовом (без jq):
 ```bash
-node -e 'const r=require(process.argv[1]); const a=require("node:assert");
+node -e 'const r=require(process.argv[1]); const t=require(process.argv[5]); const a=require("node:assert");
 a.equal(r.status,"passed"); a.equal(r.mergedCards.length,2);
 a.equal(r.range.from,process.argv[2]); a.equal(r.range.to,process.argv[3]);
-a.equal(r.report,process.argv[4]);' \
-  "$REPORT" "$BASE" "$(git -C "$PROJ" rev-parse HEAD)" ".deus/runs/$RUN1/final-gate.json"
+a.equal(t.finalGate.report,process.argv[4]);' \
+  "$REPORT" "$BASE" "$(git -C "$PROJ" rev-parse HEAD)" ".deus/runs/$RUN1/final-gate.json" "$PROJ/.deus/runs/$RUN1/team.json"
 ```
 
 ### 2. Fail + resume

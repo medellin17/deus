@@ -1,0 +1,497 @@
+=== C6 live smoke 2026-12-11T20:07:40+03:00 ===
+SMOKE=/tmp/opencode/step4-live-20261211-200736
+--- pass.log ---
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/step4-live-20261211-200736/proj --team-run --team-name main --team-parallel 1 --max-cost 0.2
+
+task: bt-2f1eeddfc663 blocked status: blocked agent: build model: opencode-go/hy4-flash-free#high reason: executor failed: Model unavailable: opencode-go/hy4-flash-free cost=$0.0000
+task: bt-d01f01787e11 blocked status: blocked agent: build model: opencode-go/hy4-flash-free#high reason: executor failed: Model unavailable: opencode-go/hy4-flash-free cost=$0.0000
+team: merged=0 review=0 blocked=2 errors=0 skipped=0 waiting=0 awaiting_spec=0 rounds=1 cost=~$0.0000 lead=~$0.0000 run=run-20261211T170737195Z
+resume:   '~/.local/share/mise/installs/node/26.13.1/bin/node' --import tsx '/mnt/disk-e/vibecoding/Project-Systems/deus/src/v2/cli.ts' --cwd '/tmp/opencode/step4-live-20261211-200736/proj' --team-run --team-name 'main' --resume 'run-20261211T170737195Z'
+artifacts: /tmp/opencode/step4-live-20261211-200736/proj/.deus/runs/run-20261211T170737195Z
+--- report pass (cat) ---
+{
+  "status": "failed",
+  "baselineHead": "87791c1f7a93a2aad39bfb851bb4fedf9fd55283",
+  "head": "242f3321a41da46d74f23ab2aff873164ba78601",
+  "gate": {
+    "status": "failed",
+    "checks": [
+      {
+        "name": "readme",
+        "command": "test -f readme.md",
+        "status": "failed",
+        "exitCode": 1,
+        "durationMs": 2,
+        "output": ""
+      }
+    ],
+    "durationMs": 2,
+    "error": "check \"readme\" failed",
+    "baselineStatus": "passed"
+  },
+  "mergedCards": [],
+  "range": {
+    "from": "87791c1f7a93a2aad39bfb851bb4fedf9fd55283",
+    "to": "242f3321a41da46d74f23ab2aff873164ba78601",
+    "commits": [
+      "242f332 external break"
+    ],
+    "files": [
+      "readme.md"
+    ]
+  },
+  "error": "check \"readme\" failed",
+  "createdAt": "2026-12-11T17:07:39.385Z"
+}
+--- resume-fail.log ---
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/step4-live-20261211-200736/proj --team-run --team-name main --resume run-20261211T170737195Z --team-parallel 1 --max-cost 0.2
+
+team: merged=0 review=0 blocked=0 errors=0 skipped=0 waiting=0 awaiting_spec=0 rounds=0 cost=~$0.0000 lead=~$0.0000 run=run-20261211T170737195Z
+final-gate: fail — check "readme" failed; failed=readme; report=.deus/runs/run-20261211T170737195Z/final-gate.json
+resume:   '~/.local/share/mise/installs/node/26.13.1/bin/node' --import tsx '/mnt/disk-e/vibecoding/Project-Systems/deus/src/v2/cli.ts' --cwd '/tmp/opencode/step4-live-20261211-200736/proj' --team-run --team-name 'main' --resume 'run-20261211T170737195Z'
+artifacts: /tmp/opencode/step4-live-20261211-200736/proj/.deus/runs/run-20261211T170737195Z
+--- resume-fail2.log ---
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/step4-live-20261211-200736/proj --team-run --team-name main --resume run-20261211T170737195Z --team-parallel 1 --max-cost 0.2
+
+team: merged=0 review=0 blocked=0 errors=0 skipped=0 waiting=0 awaiting_spec=0 rounds=0 cost=~$0.0000 lead=~$0.0000 run=run-20261211T170737195Z
+final-gate: fail — check "readme" failed; failed=readme; report=.deus/runs/run-20261211T170737195Z/final-gate.json
+resume:   '~/.local/share/mise/installs/node/26.13.1/bin/node' --import tsx '/mnt/disk-e/vibecoding/Project-Systems/deus/src/v2/cli.ts' --cwd '/tmp/opencode/step4-live-20261211-200736/proj' --team-run --team-name 'main' --resume 'run-20261211T170737195Z'
+artifacts: /tmp/opencode/step4-live-20261211-200736/proj/.deus/runs/run-20261211T170737195Z
+--- report after fail (cat) ---
+{
+  "status": "failed",
+  "baselineHead": "87791c1f7a93a2aad39bfb851bb4fedf9fd55283",
+  "head": "242f3321a41da46d74f23ab2aff873164ba78601",
+  "gate": {
+    "status": "failed",
+    "checks": [
+      {
+        "name": "readme",
+        "command": "test -f readme.md",
+        "status": "failed",
+        "exitCode": 1,
+        "durationMs": 2,
+        "output": ""
+      }
+    ],
+    "durationMs": 2,
+    "error": "check \"readme\" failed",
+    "baselineStatus": "passed"
+  },
+  "mergedCards": [],
+  "range": {
+    "from": "87791c1f7a93a2aad39bfb851bb4fedf9fd55283",
+    "to": "242f3321a41da46d74f23ab2aff873164ba78601",
+    "commits": [
+      "242f332 external break"
+    ],
+    "files": [
+      "readme.md"
+    ]
+  },
+  "error": "check \"readme\" failed",
+  "createdAt": "2026-12-11T17:07:39.385Z"
+}
+--- board after fail ---
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/step4-live-20261211-200736/proj --board
+
+team main (team-49116689fab9) — active
+  [blocked] bt-2f1eeddfc663 card A @main (attempt 1)
+  [blocked] bt-d01f01787e11 card B @main (attempt 1)
+
+recent events:
+  2026-12-11T17:07:36.520Z task/created bt-2f1eeddfc663 (main)
+  2026-12-11T17:07:36.792Z task/created bt-d01f01787e11 (main)
+  2026-12-11T17:07:37.232Z task/claimed bt-2f1eeddfc663 (main)
+  2026-12-11T17:07:37.248Z task/started bt-2f1eeddfc663 (main)
+  2026-12-11T17:07:37.852Z task/blocked bt-2f1eeddfc663 (main)
+  2026-12-11T17:07:37.855Z task/claimed bt-d01f01787e11 (main)
+  2026-12-11T17:07:37.871Z task/started bt-d01f01787e11 (main)
+  2026-12-11T17:07:38.272Z task/blocked bt-d01f01787e11 (main)
+--- board after fail2 ---
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/step4-live-20261211-200736/proj --board
+
+team main (team-49116689fab9) — active
+  [blocked] bt-2f1eeddfc663 card A @main (attempt 1)
+  [blocked] bt-d01f01787e11 card B @main (attempt 1)
+
+recent events:
+  2026-12-11T17:07:36.520Z task/created bt-2f1eeddfc663 (main)
+  2026-12-11T17:07:36.792Z task/created bt-d01f01787e11 (main)
+  2026-12-11T17:07:37.232Z task/claimed bt-2f1eeddfc663 (main)
+  2026-12-11T17:07:37.248Z task/started bt-2f1eeddfc663 (main)
+  2026-12-11T17:07:37.852Z task/blocked bt-2f1eeddfc663 (main)
+  2026-12-11T17:07:37.855Z task/claimed bt-d01f01787e11 (main)
+  2026-12-11T17:07:37.871Z task/started bt-d01f01787e11 (main)
+  2026-12-11T17:07:38.272Z task/blocked bt-d01f01787e11 (main)
+--- empty-pass.log ---
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/step4-live-20261211-200736/empty --team-run --team-name main --max-cost 0.2
+
+team: merged=0 review=0 blocked=0 errors=0 skipped=0 waiting=0 awaiting_spec=0 rounds=0 cost=~$0.0000 lead=~$0.0000 run=run-20261211T170740084Z
+artifacts: /tmp/opencode/step4-live-20261211-200736/empty/.deus/runs/run-20261211T170740084Z
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/step4-live-20261211-200736/empty --team-run --team-name main --resume run-20261211T170740084Z --max-cost 0.2
+
+team: merged=0 review=0 blocked=0 errors=0 skipped=0 waiting=0 awaiting_spec=0 rounds=0 cost=~$0.0000 lead=~$0.0000 run=run-20261211T170740084Z
+artifacts: /tmp/opencode/step4-live-20261211-200736/empty/.deus/runs/run-20261211T170740084Z
+--- DEUS_GATE_LOG ---
+x
+x
+FAILURES=5
+--- diagnosis ---
+pass: exit=2 merged=0 blocked=2 "executor failed: Model unavailable: opencode-go/hy4-flash-free" cost=~$0.0000 (no budget spent, --max-cost 0.2 unchanged)
+fail-resume#1/#2: exit=1 HEAD unchanged final-gate: fail team.json finalGate.status=failed (mergedCards=[] because pass merged 0; board notes=0)
+empty: exit=0/0 DEUS_GATE_LOG 1->2 team.json finalGate.status=skipped no final-gate: (all empty-scenario asserts green)
+opencode models: opencode-go/deepseek-v4.1-flash present; opencode-go/hy4-flash-free ABSENT (only opencode/hy4-flash-free, opencode-go/hy4-flash)
+code: src/v2/cli.ts:93 DEFAULT_MODEL=opencode-go/hy4-flash-free#high; src/v2/team.ts:544 resolveTaskModel uses live agent model when --model not explicit; PLAN commands pass no --model and scratch has no .opencode/agents/build
+scenario 4 (typecheck/test) NOT run: stopped at model unavailability per card assumptions
+
+==================================================================
+C6 RE-RUN (revised card, explicit --model) 2026-12-11 20:14:09 +0300
+==================================================================
+=== BOOTSTRAP ===
+SMOKE=/tmp/opencode/step4-live-20261211-201409
+init exit=0
+init-commit exit=0
+BASE=c7520f7c89ff857b440832fdcb37b9be29082d97
+--- board-task A ---
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/step4-live-20261211-201409/proj --board-task add --board-team main --board-title card A --board-goal create a.txt in the repo root --board-done-when a.txt exists
+
+task: bt-2cf77edf8c91
+board-task A exit=0
+--- board-task B ---
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/step4-live-20261211-201409/proj --board-task add --board-team main --board-title card B --board-goal create b.txt in the repo root --board-done-when b.txt exists
+
+task: bt-5740c4bde5de
+board-task B exit=0
+--- cleanliness PROJ before pass ---
+status=[]
+.deus/.gitignore content:
+*
+ASSERT-OK: PROJ clean before pass []
+=== SCENARIO 1 PASS ===
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/step4-live-20261211-201409/proj --team-run --team-name main --model opencode-go/deepseek-v4.1-flash --team-parallel 1 --max-cost 0.2
+
+team: agent "build" has no entry in .opencode/agents; workspace and budget are not applied
+team: baseline: passed
+team: round 1/3: 2 task(s), parallel: 1
+team: permission allow: shell pwd ls -la (default policy: allow)
+team: permission allow: shell ls -l a.txt cat a.txt git status --short (default policy: allow)
+team: task bt-2cf77edf8c91: merged
+team: permission allow: shell ls -la test -f b.txt echo EXISTS echo MISSING (default policy: allow)
+team: permission allow: shell cat a.txt cat readme.md cat deus.json (default policy: allow)
+team: permission allow: shell ls -l b.txt cat b.txt git status --short (default policy: allow)
+team: task bt-5740c4bde5de: merged
+task: bt-2cf77edf8c91 merged status: done agent: build model: opencode-go/deepseek-v4.1-flash branch: deus/t-bt-2cf77edf8c91-a1-2efcafde5d commit: 4d532cf gate: passed cost=$0.0023
+task: bt-5740c4bde5de merged status: done agent: build model: opencode-go/deepseek-v4.1-flash branch: deus/t-bt-5740c4bde5de-a1-2efcafde5d commit: f475cd4 gate: passed cost=$0.0025
+team: merged=2 review=0 blocked=0 errors=0 skipped=0 waiting=0 awaiting_spec=0 rounds=1 cost=~$0.0048 lead=~$0.0000 run=run-20261211T171410708Z
+final-gate: pass baseline=c7520f7 head=f475cd4 report=.deus/runs/run-20261211T171410708Z/final-gate.json
+artifacts: /tmp/opencode/step4-live-20261211-201409/proj/.deus/runs/run-20261211T171410708Z
+exit=0
+ASSERT-OK: pass exit [0]
+RUN1=run-20261211T171410708Z
+REPORT=/tmp/opencode/step4-live-20261211-201409/proj/.deus/runs/run-20261211T171410708Z/final-gate.json
+ASSERT-OK: grep final-gate: pass
+ASSERT-OK: stdout report= path
+ASSERT-OK: report file exists
+--- literal card node assert (file r.report) ---
+node:internal/assert/utils:146
+  throw error;
+  ^
+
+AssertionError [ERR_ASSERTION]: undefined == '.deus/runs/run-20261211T171410708Z/final-gate.json'
+    at [eval]:4:3
+    at runScriptInThisContext (node:internal/vm:219:10)
+    at node:internal/process/execution:485:12
+    at [eval]-wrapper:6:24
+    at runScriptInContext (node:internal/process/execution:483:60)
+    at evalFunction (node:internal/process/execution:317:30)
+    at evalTypeScript (node:internal/process/execution:329:3)
+    at node:internal/main/eval_string:71:3 {
+  generatedMessage: true,
+  code: 'ERR_ASSERTION',
+  actual: undefined,
+  expected: '.deus/runs/run-20261211T171410708Z/final-gate.json',
+  operator: '==',
+  diff: 'simple'
+}
+
+Node.js v26.13.1
+literal-node exit=1 (file has no report field by design; see corrected assert)
+--- corrected node assert: file fields + verdict report from team.json ---
+corrected-assert OK mergedCards=2 range.from=c7520f7c89ff857b440832fdcb37b9be29082d97 range.to=f475cd414b9e0a882a8fbb2329ae91aa8651860d verdict.report=.deus/runs/run-20261211T171410708Z/final-gate.json
+corrected-node exit=0
+ASSERT-OK: corrected node assert (status/merged/range/verdict.report) [0]
+ASSERT-OK: summary merged=2
+HEAD after pass=f475cd414b9e0a882a8fbb2329ae91aa8651860d
+=== SCENARIO 2 FAIL + RESUME ===
+external-break exit=0
+HEAD_BEFORE=4cbe019ba4e81d59d31bcc96bffd53ead67781d7
+ASSERT-OK: PROJ clean before resume1 []
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/step4-live-20261211-201409/proj --team-run --team-name main --resume run-20261211T171410708Z --model opencode-go/deepseek-v4.1-flash --team-parallel 1 --max-cost 0.2
+
+team: baseline: failed
+team: resume run-20261211T171410708Z: continuing with cost ~$0.0048
+team: merged=0 review=0 blocked=0 errors=0 skipped=0 waiting=0 awaiting_spec=0 rounds=0 cost=~$0.0048 lead=~$0.0000 run=run-20261211T171410708Z
+final-gate: fail — check "readme" failed; failed=readme; report=.deus/runs/run-20261211T171410708Z/final-gate.json
+resume:   '/home/medellin17/.local/share/mise/installs/node/26.13.1/bin/node' --import tsx '/mnt/disk-e/vibecoding/Project-Systems/deus/src/v2/cli.ts' --cwd '/tmp/opencode/step4-live-20261211-201409/proj' --team-run --team-name 'main' --resume 'run-20261211T171410708Z' --model 'opencode-go/deepseek-v4.1-flash'
+artifacts: /tmp/opencode/step4-live-20261211-201409/proj/.deus/runs/run-20261211T171410708Z
+exit=1
+ASSERT-OK: resume1 exit [1]
+ASSERT-OK: HEAD unchanged resume1 [4cbe019ba4e81d59d31bcc96bffd53ead67781d7]
+final-gate: fail — check "readme" failed; failed=readme; report=.deus/runs/run-20261211T171410708Z/final-gate.json
+ASSERT-OK: grep final-gate: fail
+ASSERT-OK: fail stdout report=
+--- report after fail1 (cat) ---
+{
+  "status": "failed",
+  "baselineHead": "c7520f7c89ff857b440832fdcb37b9be29082d97",
+  "head": "4cbe019ba4e81d59d31bcc96bffd53ead67781d7",
+  "gate": {
+    "status": "failed",
+    "checks": [
+      {
+        "name": "readme",
+        "command": "test -f readme.md",
+        "status": "failed",
+        "exitCode": 1,
+        "durationMs": 3,
+        "output": ""
+      }
+    ],
+    "durationMs": 3,
+    "error": "check \"readme\" failed",
+    "baselineStatus": "passed"
+  },
+  "mergedCards": [
+    {
+      "id": "bt-2cf77edf8c91",
+      "title": "card A",
+      "commit": "4d532cf",
+      "branch": "deus/t-bt-2cf77edf8c91-a1-2efcafde5d"
+    },
+    {
+      "id": "bt-5740c4bde5de",
+      "title": "card B",
+      "commit": "f475cd4",
+      "branch": "deus/t-bt-5740c4bde5de-a1-2efcafde5d"
+    }
+  ],
+  "range": {
+    "from": "c7520f7c89ff857b440832fdcb37b9be29082d97",
+    "to": "4cbe019ba4e81d59d31bcc96bffd53ead67781d7",
+    "commits": [
+      "4cbe019 external break",
+      "f475cd4 Merge deus run-20261211T171410708Z: card B",
+      "bb5275e deus: card B",
+      "4d532cf Merge deus run-20261211T171410708Z: card A",
+      "88e60c5 deus: card A"
+    ],
+    "files": [
+      "a.txt",
+      "b.txt",
+      "readme.md"
+    ]
+  },
+  "error": "check \"readme\" failed",
+  "createdAt": "2026-12-11T17:14:36.005Z"
+}
+fail-assert OK mergedCards=2 commits=["4cbe019 external break","f475cd4 Merge deus run-20261211T171410708Z: card B","bb5275e deus: card B","4d532cf Merge deus run-20261211T171410708Z: card A","88e60c5 deus: card A"] team.finalGate=failed
+fail-node exit=0
+ASSERT-OK: fail node assert [0]
+--- board after fail1 ---
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/step4-live-20261211-201409/proj --board
+
+team main (team-b229cb501f89) — active
+  [done] bt-2cf77edf8c91 card A @main (attempt 1)
+    note [main, 2026-12-11T17:14:36.007Z]: final gate failed on 4cbe019; report=.deus/runs/run-20261211T171410708Z/final-gate.json; check "readme" failed
+  [done] bt-5740c4bde5de card B @main (attempt 1)
+    note [main, 2026-12-11T17:14:36.007Z]: final gate failed on 4cbe019; report=.deus/runs/run-20261211T171410708Z/final-gate.json; check "readme" failed
+
+recent events:
+  2026-12-11T17:14:10.022Z task/created bt-2cf77edf8c91 (main)
+  2026-12-11T17:14:10.278Z task/created bt-5740c4bde5de (main)
+  2026-12-11T17:14:10.749Z task/claimed bt-2cf77edf8c91 (main)
+  2026-12-11T17:14:10.765Z task/started bt-2cf77edf8c91 (main)
+  2026-12-11T17:14:23.645Z task/submitted bt-2cf77edf8c91 (main)
+  2026-12-11T17:14:23.645Z task/accepted bt-2cf77edf8c91 (main)
+  2026-12-11T17:14:23.653Z task/claimed bt-5740c4bde5de (main)
+  2026-12-11T17:14:23.668Z task/started bt-5740c4bde5de (main)
+  2026-12-11T17:14:35.535Z task/submitted bt-5740c4bde5de (main)
+  2026-12-11T17:14:35.536Z task/accepted bt-5740c4bde5de (main)
+  2026-12-11T17:14:36.007Z task/human-message bt-2cf77edf8c91 (main)
+  2026-12-11T17:14:36.007Z task/human-message bt-5740c4bde5de (main)
+board exit=0
+board final-gate-failed count after resume1=2
+ASSERT-OK: board notes count resume1 (both cards) [2]
+--- resume2 (repeat) ---
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/step4-live-20261211-201409/proj --team-run --team-name main --resume run-20261211T171410708Z --model opencode-go/deepseek-v4.1-flash --team-parallel 1 --max-cost 0.2
+
+team: warn: run run-20261211T171410708Z failed its final gate on 4cbe019; the next exit checks the tree again
+team: baseline: failed
+team: resume run-20261211T171410708Z: continuing with cost ~$0.0048
+team: merged=0 review=0 blocked=0 errors=0 skipped=0 waiting=0 awaiting_spec=0 rounds=0 cost=~$0.0048 lead=~$0.0000 run=run-20261211T171410708Z
+final-gate: fail — check "readme" failed; failed=readme; report=.deus/runs/run-20261211T171410708Z/final-gate.json
+resume:   '/home/medellin17/.local/share/mise/installs/node/26.13.1/bin/node' --import tsx '/mnt/disk-e/vibecoding/Project-Systems/deus/src/v2/cli.ts' --cwd '/tmp/opencode/step4-live-20261211-201409/proj' --team-run --team-name 'main' --resume 'run-20261211T171410708Z' --model 'opencode-go/deepseek-v4.1-flash'
+artifacts: /tmp/opencode/step4-live-20261211-201409/proj/.deus/runs/run-20261211T171410708Z
+exit=1
+ASSERT-OK: resume2 exit [1]
+ASSERT-OK: HEAD unchanged resume2 [4cbe019ba4e81d59d31bcc96bffd53ead67781d7]
+--- board after fail2 ---
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/step4-live-20261211-201409/proj --board
+
+team main (team-b229cb501f89) — active
+  [done] bt-2cf77edf8c91 card A @main (attempt 1)
+    note [main, 2026-12-11T17:14:36.007Z]: final gate failed on 4cbe019; report=.deus/runs/run-20261211T171410708Z/final-gate.json; check "readme" failed
+    note [main, 2026-12-11T17:14:36.657Z]: final gate failed on 4cbe019; report=.deus/runs/run-20261211T171410708Z/final-gate.json; check "readme" failed
+  [done] bt-5740c4bde5de card B @main (attempt 1)
+    note [main, 2026-12-11T17:14:36.007Z]: final gate failed on 4cbe019; report=.deus/runs/run-20261211T171410708Z/final-gate.json; check "readme" failed
+    note [main, 2026-12-11T17:14:36.657Z]: final gate failed on 4cbe019; report=.deus/runs/run-20261211T171410708Z/final-gate.json; check "readme" failed
+
+recent events:
+  2026-12-11T17:14:10.022Z task/created bt-2cf77edf8c91 (main)
+  2026-12-11T17:14:10.278Z task/created bt-5740c4bde5de (main)
+  2026-12-11T17:14:10.749Z task/claimed bt-2cf77edf8c91 (main)
+  2026-12-11T17:14:10.765Z task/started bt-2cf77edf8c91 (main)
+  2026-12-11T17:14:23.645Z task/submitted bt-2cf77edf8c91 (main)
+  2026-12-11T17:14:23.645Z task/accepted bt-2cf77edf8c91 (main)
+  2026-12-11T17:14:23.653Z task/claimed bt-5740c4bde5de (main)
+  2026-12-11T17:14:23.668Z task/started bt-5740c4bde5de (main)
+  2026-12-11T17:14:35.535Z task/submitted bt-5740c4bde5de (main)
+  2026-12-11T17:14:35.536Z task/accepted bt-5740c4bde5de (main)
+  2026-12-11T17:14:36.007Z task/human-message bt-2cf77edf8c91 (main)
+  2026-12-11T17:14:36.007Z task/human-message bt-5740c4bde5de (main)
+  2026-12-11T17:14:36.657Z task/human-message bt-2cf77edf8c91 (main)
+  2026-12-11T17:14:36.657Z task/human-message bt-5740c4bde5de (main)
+board exit=0
+board final-gate-failed count after resume2=4
+ASSERT-OK: board notes count resume2 (both cards again) [4]
+team.json still failed after resume2
+team-failed-node exit=0
+ASSERT-OK: team.json failed after resume2 [0]
+=== SCENARIO 3 EMPTY ===
+empty init exit=0
+empty-commit exit=0
+empty status exit=0 (expect empty above)
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/step4-live-20261211-201409/empty --team-run --team-name main --model opencode-go/deepseek-v4.1-flash --max-cost 0.2
+
+team: baseline: passed
+team: merged=0 review=0 blocked=0 errors=0 skipped=0 waiting=0 awaiting_spec=0 rounds=0 cost=~$0.0000 lead=~$0.0000 run=run-20261211T171437339Z
+artifacts: /tmp/opencode/step4-live-20261211-201409/empty/.deus/runs/run-20261211T171437339Z
+exit=0
+ASSERT-OK: empty run1 exit [0]
+RUN0=run-20261211T171437339Z
+gate log lines after run1=1
+ASSERT-OK: gate log after run1 [1]
+empty status before resume=[]
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/step4-live-20261211-201409/empty --team-run --team-name main --resume run-20261211T171437339Z --model opencode-go/deepseek-v4.1-flash --max-cost 0.2
+
+team: baseline: passed
+team: resume run-20261211T171437339Z: continuing with cost ~$0.0000
+team: merged=0 review=0 blocked=0 errors=0 skipped=0 waiting=0 awaiting_spec=0 rounds=0 cost=~$0.0000 lead=~$0.0000 run=run-20261211T171437339Z
+artifacts: /tmp/opencode/step4-live-20261211-201409/empty/.deus/runs/run-20261211T171437339Z
+exit=0
+ASSERT-OK: empty resume exit [0]
+gate log lines after resume=2
+ASSERT-OK: gate log after resume [2]
+ASSERT-OK: no final-gate: in empty stdout
+ASSERT-OK: no final-gate.json in empty run
+empty team.json finalGate={"status":"skipped","reason":"head unchanged"}
+empty-node exit=0
+ASSERT-OK: empty team.json skipped/head unchanged [0]
+--- DEUS_GATE_LOG content ---
+x
+x
+=== SCENARIO 4 REPO GATES ===
+typecheck exit=0
+
+> agentic-orchestrator-v2@2.0.0 typecheck
+> tsc --noEmit
+
+ASSERT-OK: npm run typecheck [0]
+npm test exit=0
+  ✔ bounds final reconciliation by the same wave deadline (83.31247ms)
+  ✔ retries deliveryUnknown with the same prompt id and text (35.649751ms)
+  ✔ resumes an accepted prompt after a crash without creating a duplicate (1104.472751ms)
+  ✔ resumes a prepared but unsent prompt after a crash (1104.887937ms)
+  ✔ keeps the persisted prompt text when part of a batch is cancelled (1105.607497ms)
+  ✔ does not disable wake when a stale worker loses its claim (1104.864174ms)
+  ✔ disables wake when a delivered prompt cannot be committed to the outbox (80.941276ms)
+  ✔ disables wake when a deliveryUnknown retry transition cannot be written (99.089921ms)
+  ✔ keeps the claim leased for the whole prompt delivery (5.271113ms)
+  ✔ reports a dry run without sending anything (1.982721ms)
+✔ runWave (4881.713228ms)
+▶ isWriteStep
+  ✔ treats a missing or partial overlay as write-enabled (0.957079ms)
+  ✔ treats a full read-only overlay as read-only (0.206935ms)
+  ✔ keeps deny-all plus a narrow allow write-enabled (0.27526ms)
+  ✔ does not treat a narrow shell allow as read-only (0.167552ms)
+✔ isWriteStep (3.364753ms)
+▶ resolveSessionDirectory
+  ✔ returns the work dir for inherit and read-only (0.721222ms)
+  ✔ resolves a path inside the work dir (0.498736ms)
+  ✔ rejects a missing directory and a file (1.050725ms)
+  ✔ rejects a path that escapes the work dir (0.55886ms)
+  ✔ rejects a symlink that points outside the work dir (0.872472ms)
+  ✔ keeps a symlinked work dir as the caller wrote it (0.773886ms)
+  ✔ fails when the work dir is gone (0.784657ms)
+✔ resolveSessionDirectory (5.84763ms)
+▶ prepareWorkdir
+  ✔ links node_modules into the worktree when git ignores it (55.496564ms)
+  ✔ keeps the linked node_modules out of the git index (48.948112ms)
+  ✔ does not link node_modules when it would be committed (43.703775ms)
+  ✔ rejects a cwd that is not the repository root (26.305413ms)
+✔ prepareWorkdir (176.101032ms)
+ℹ tests 1308
+ℹ suites 173
+ℹ pass 1308
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 48354.329163
+ASSERT-OK: npm test [0]
+=== SUMMARY ===
+SMOKE=/tmp/opencode/step4-live-20261211-201409 BASE=c7520f7c89ff857b440832fdcb37b9be29082d97 RUN1=run-20261211T171410708Z RUN0=run-20261211T171437339Z
+literal-card-node exit=1 corrected-node exit=0
+FAILURES=/tmp/opencode/step4-live-20261211-201409/resume-fail.log
+/tmp/opencode/c6-live.sh: line 188: [: /tmp/opencode/step4-live-20261211-201409/resume-fail.log: integer expected
+C6-RESULT: RED
+/tmp/opencode/c6-live.sh: line 190: [: /tmp/opencode/step4-live-20261211-201409/resume-fail.log: integer expected
+--- C6 re-run footer (correction of SUMMARY lines above) ---
+note: script SUMMARY printed FAILURES=<resume-fail.log path> and C6-RESULT: RED due to a harness bug in /tmp/opencode/c6-live.sh (counter variable FAIL was overwritten by card variable FAIL=$SMOKE/resume-fail.log; integer compare then failed). This is a runner-script bug, not a scenario result.
+recount: grep -c ASSERT-FAIL in this run = 0; every ASSERT-OK line above passed (pass exit 0 merged=2, resume1/2 exit 1 HEAD unchanged board notes 2->4, empty exit 0/0 gate log 1->2, typecheck 0, npm test 0).
+literal-card-node: exit=1 AssertionError undefined == '.deus/runs/run-20261211T171410708Z/final-gate.json' (report file has no `report` field by design: src/v2/final-gate.ts FinalGateReport; path lives in verdict team.json finalGate.report, src/v2/team.ts writeFinalGateReport caller).
+corrected-node (file status/mergedCards/range + team.json finalGate.report): exit=0.
+cost: pass summary cost=~$0.0048 (budget --max-cost 0.2 unchanged); model opencode-go/deepseek-v4.1-flash on both tasks.
