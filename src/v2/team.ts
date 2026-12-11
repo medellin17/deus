@@ -59,6 +59,7 @@ import {
 import { acquireProjectLock, clearCrashMarker, readCrashMarker } from "./lock.ts";
 import { assertModelRef, resolveStepModel, type ModelProfile } from "./model.ts";
 import type { PermissionPolicy } from "./permissions.ts";
+import { detectPartialPlanSet } from "./plan-board-guard.ts";
 import { isCostKnown, preflightCostCap } from "./pricing.ts";
 import {
   addAgentUsage,
@@ -2945,6 +2946,13 @@ export async function runCodingTeam(
         .some((task) => RUNNER_REF.test(task.executionRef ?? ""));
       if (!stillRunning) clearCrashMarker(projectDir);
     }
+
+    // Crash-guard (§1.9): the lock proves no adapter is alive right now, but
+    // after an adapter crash the lock is released while its partial marker
+    // set stays ready on the board. Refuse before worktreeStatus/baseline/
+    // claim — also on --resume — so a partial set is never executed.
+    const guard = detectPartialPlanSet(board, { projectDir, teamId: options.teamId });
+    if (!guard.ok) throw new TeamError("partial_set", guard.message);
 
     // Everything below is per run, not per round: one lock, one baseline, one
     // merge queue, one sweep.

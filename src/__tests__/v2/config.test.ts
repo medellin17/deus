@@ -358,10 +358,64 @@ void describe("loadConfig", () => {
     }
   });
 
+  void it("parses implement fan-out settings and applies defaults", () => {
+    const dir = tempDir();
+
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ fanout: { implement: {} } }),
+    );
+    assert.deepEqual(loadConfig(dir).fanout?.implement, { mode: "off", maxParallel: 3 });
+
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ fanout: { implement: { mode: "C1", maxParallel: 5 } } }),
+    );
+    assert.deepEqual(loadConfig(dir).fanout?.implement, { mode: "C1", maxParallel: 5 });
+
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ fanout: { implement: { mode: "C1" } } }),
+    );
+    assert.deepEqual(loadConfig(dir).fanout?.implement, { mode: "C1", maxParallel: 3 });
+
+    fs.writeFileSync(path.join(dir, "deus.json"), JSON.stringify({ fanout: {} }));
+    assert.equal(loadConfig(dir).fanout?.implement, undefined);
+  });
+
+  void it("rejects invalid implement fan-out settings", () => {
+    const dir = tempDir();
+    const cases: Array<{ implement: unknown; pattern: RegExp }> = [
+      { implement: { mode: "C2" }, pattern: /fanout\.implement\.mode/ },
+      { implement: { mode: "on" }, pattern: /fanout\.implement\.mode/ },
+      { implement: { mode: 1 }, pattern: /fanout\.implement\.mode/ },
+      { implement: { maxParallel: 0 }, pattern: /fanout\.implement\.maxParallel/ },
+      { implement: { maxParallel: 9 }, pattern: /fanout\.implement\.maxParallel/ },
+      { implement: { maxParallel: 1.5 }, pattern: /fanout\.implement\.maxParallel/ },
+      { implement: { maxParallel: "3" }, pattern: /fanout\.implement\.maxParallel/ },
+      { implement: { maxParallel: null }, pattern: /fanout\.implement\.maxParallel/ },
+      { implement: { foo: 1 }, pattern: /fanout\.implement\.foo/ },
+      { implement: "C1", pattern: /"fanout\.implement" must be an object/ },
+    ];
+
+    for (const { implement, pattern } of cases) {
+      fs.writeFileSync(
+        path.join(dir, "deus.json"),
+        JSON.stringify({ fanout: { implement } }),
+      );
+      assert.throws(
+        () => loadConfig(dir),
+        (error) =>
+          error instanceof FanoutInputError &&
+          error.code === "invalid_input" &&
+          pattern.test(error.message),
+      );
+    }
+  });
+
   void it("rejects unknown fan-out keys and phases", () => {
     const dir = tempDir();
     for (const payload of [
-      { fanout: { implement: { n: 2 } } },
       { fanout: { review: { foo: 1 } } },
       { fanout: { verify: { angles: ["spec"], bar: 1 } } },
     ]) {

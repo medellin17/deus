@@ -86,7 +86,22 @@ deus --board-task cancel --board-id bt-… [--board-token …]
 deus --board-task await-spec --board-id bt-… [--board-reason "…"]
 deus --board-task spec-ready --board-id bt-…
 deus --board-task reset-stack --board-id bt-…
+deus --board-from-plan <plan.json> --team-name <name>
 ```
+
+`--board-from-plan` — adapter C1 (режим описан в [fanout.md](fanout.md)): при
+`fanout.implement.mode="C1"` он превращает `plan.json` в набор `flow=session`
+задач указанной активной команды. Mapping пишется в
+`.deus/fanout/<teamId>/<planHash>.json` последним, задачи несут маркер
+`[fanout-c1 …]` и pinned `planHash` (SHA-256 точных байтов плана). Adapter
+отказывает при живом наборе (`stale-live`: живые задачи другого набора надо
+сначала отменить) и при terminal-наборе с `done` (`stale-terminal`): из `done`
+отменить нельзя, hash запирается навсегда; новый hash без правки плана/SPEC
+невозможен — remedy описан в [fanout.md](fanout.md) (новая команда
+`--team-add`). Команда требует `--team-name`, берёт project lock (`run_busy`
+при живом владельце), команду не создаёт и сессий не запускает.
+`--team-run` отказывает `partial_set` на partial-наборе (см. ниже и
+[team.md](team.md)).
 
 `--board-flow` допустим только с `add`/`set-flow` и принимает `session|stack|stack_strict`;
 live-CLI включает все три flow. `set-flow` меняет

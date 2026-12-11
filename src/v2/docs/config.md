@@ -84,7 +84,8 @@ Fan-out настраивается только здесь, CLI-флагов н�
   "fanout": {
     "review": { "n": 3, "partition": "area", "seed": 0 },
     "verify": { "n": 3, "partition": "angle", "angles": ["spec", "regressions", "state", "security"], "seed": 1 },
-    "plan": { "n": 3, "select": "rubric" }
+    "plan": { "n": 3, "select": "rubric" },
+    "implement": { "mode": "C1", "maxParallel": 3 }
   }
 }
 ```
@@ -97,8 +98,13 @@ Fan-out настраивается только здесь, CLI-флагов н�
   `"rubric"`, при отсутствии = `"rubric"`; при `n>1` значения `"off"`,
   `"synthesis"`, `"human"` или любое неизвестное — ошибка до сессии. При
   `n=1` допустим и `"off"`. Неизвестный ключ внутри `fanout.plan` — ошибка.
+- Режим C1 — `fanout.implement`: `mode` — `"off"` (по умолчанию) или `"C1"`;
+  `maxParallel` — целое `1..8`, по умолчанию `3`. Это снимок намерения,
+  который пишется в mapping; фактический пул — `--team-parallel` у
+  `--team-run`, config его не перекрывает. Неизвестный ключ внутри
+  `fanout.implement` — ошибка. Подробно — в [fanout.md](fanout.md).
 - `fanout.plan` независим от `fanout.review`/`fanout.verify`: комбинация B+A
-  разрешена. `fanout.implement` по-прежнему отклоняется как неизвестная фаза.
+  разрешена.
 - Смена эффективного конфига при активном манифесте на resume —
   `invalid_input` до сессии (для B — смена `n`/`select`).
 

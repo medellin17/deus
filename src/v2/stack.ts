@@ -734,6 +734,7 @@ ${specMarkdown}${acceptedQuestions}
 - dependsOn может ссылаться только на более раннюю карточку.
 - checks — конкретные команды или проверяемые сценарии. Не выдумывай агентов и права.
 - kind: "mechanical" — только если файлы, образец и проверка уже известны из плана/SPEC; иначе "exploratory". Верни kind в каждой карточке.
+- files — только литеральные относительные пути, без glob; укажи, если файлы карточки известны заранее; поле необязательное.
 - SPEC.md, PLAN.md и plan.json — runner-owned артефакты. Не включай их в diff карточек и не требуй их отсутствия, неизменности или чистого git status: они появляются до реализации и не являются изменениями карточки.
 - Не добавляй работу вне SPEC.
 - Если задача меняет поведение/API/конфиг/инвариант, по умолчанию добавляй docs-карточку (doc-builder update-mode: затронутые доки — из INDEX.md целиком, включая статусы в DESIGN-*/ARCHITECTURE, с grep-проверками).${rework}${accentBlock}
@@ -742,7 +743,7 @@ ${specMarkdown}${acceptedQuestions}
 
 Верни ТОЛЬКО один JSON-объект, без markdown и пояснений:
 
-{"goal":"...","cards":[{"id":"kebab-case","title":"...","kind":"mechanical|exploratory","why":"...","what":"...","how":["..."],"dependsOn":[],"degradation":"...","checks":["..."],"rollback":"..."}]}`;
+{"goal":"...","cards":[{"id":"kebab-case","title":"...","kind":"mechanical|exploratory","files":["..."],"why":"...","what":"...","how":["..."],"dependsOn":[],"degradation":"...","checks":["..."],"rollback":"..."}]}`;
 }
 
 export function buildStackReviewerPrompt(

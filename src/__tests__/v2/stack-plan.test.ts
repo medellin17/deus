@@ -80,6 +80,36 @@ void describe("stack plan schema", () => {
     noSteps.cards[0].how = [];
     assert.throws(() => validateStackPlan(noSteps), /how/);
   });
+
+  void it("parses optional files and normalizes paths", () => {
+    assert.equal(validateStackPlan(plan()).cards[0].files, undefined);
+
+    const raw = plan() as { cards: Array<Record<string, unknown>> };
+    raw.cards[0].files = ["./src/a.ts", "src\\b.ts", "src/./c.ts"];
+    const parsed = validateStackPlan(raw);
+    assert.deepEqual(parsed.cards[0].files, ["src/a.ts", "src/b.ts", "src/c.ts"]);
+  });
+
+  void it("rejects malformed files declarations", () => {
+    const malformed: unknown[] = [
+      "src/a.ts",
+      [],
+      ["src/a.ts", ""],
+      ["src\r\na.ts"],
+      ["/abs/a.ts"],
+      ["../x"],
+      ["src/*.ts"],
+      ["src/"],
+      ["src/a.ts", "src/a.ts"],
+      Array.from({ length: 21 }, (_, index) => `src/f${index}.ts`),
+      [`src/${"a".repeat(197)}`],
+    ];
+    for (const files of malformed) {
+      const raw = plan() as { cards: Array<Record<string, unknown>> };
+      raw.cards[0].files = files;
+      assert.throws(() => validateStackPlan(raw), /files/);
+    }
+  });
 });
 
 void describe("stack plan rendering", () => {
@@ -133,5 +163,27 @@ void describe("stack plan rendering", () => {
     const raw = plan() as { cards: Array<Record<string, unknown>> };
     raw.cards[0].kind = "fast";
     assert.throws(() => validateStackPlan(raw), /kind must be/);
+  });
+
+  void it("renders files only when declared", () => {
+    const raw = plan() as { cards: Array<Record<string, unknown>> };
+    raw.cards[0].files = ["src/b.ts", "src/a.ts"];
+    const markdown = renderStackPlanMarkdown(validateStackPlan(raw));
+
+    const filesLines = markdown.split("\n").filter((line) => line.startsWith("- Файлы:"));
+    assert.equal(filesLines.length, 1);
+    assert.equal(filesLines[0], "- Файлы: `src/b.ts`, `src/a.ts`");
+
+    const golden =
+      "# PLAN: Harden config loading\n\n## Goal\n\nHarden config loading\n\n## Cards\n\n" +
+      "### C1. Inspect loader\n\n- ID: `inspect`\n- Зачем: Find the current parsing path\n" +
+      "- Что: Map inputs and failure behavior\n- Как:\n1. Read config.ts\n2. List callers\n" +
+      "- Зависимости: нет\n- Деградация: No behavior changes\n- Как проверить:\n" +
+      "  - Existing config tests pass\n- Откат: No changes to revert\n\n" +
+      "### C2. Implement validation\n\n- ID: `implement`\n- Зачем: Reject malformed input\n" +
+      "- Что: Validate before use\n- Как:\n1. Add schema checks\n2. Add regression tests\n" +
+      "- Зависимости: inspect\n- Деградация: Invalid configs fail early\n- Как проверить:\n" +
+      "  - npm test\n  - npm run typecheck\n- Откат: Revert the validation commit\n";
+    assert.equal(renderStackPlanMarkdown(validateStackPlan(plan())), golden);
   });
 });

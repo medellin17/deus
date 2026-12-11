@@ -32,11 +32,20 @@ export interface FanoutPlanSettings {
   select: "rubric" | "off";
 }
 
+/** Resolved implement fan-out settings for the `implement` phase. */
+export interface FanoutImplementSettings {
+  /** Implementation mode; "C1" opts in, "off" keeps the previous behavior. */
+  mode: "off" | "C1";
+  /** Number of parallel implement sessions (team pool); 1..8. */
+  maxParallel: number;
+}
+
 /** Opt-in fan-out configuration from `deus.json`. */
 export interface FanoutSettings {
   review: FanoutPhaseSettings;
   verify: FanoutPhaseSettings;
   plan?: FanoutPlanSettings;
+  implement?: FanoutImplementSettings;
 }
 
 /** Config errors that must fail closed before any session starts. */
@@ -204,12 +213,15 @@ function parseSwarm(file: string, value: unknown): SwarmSettings | undefined {
   return settings;
 }
 
-const FANOUT_KEYS = ["review", "verify", "plan"] as const;
+const FANOUT_KEYS = ["review", "verify", "plan", "implement"] as const;
 const FANOUT_PLAN_KEYS = ["n", "select"] as const;
 const FANOUT_PHASE_KEYS = ["n", "partition", "seed", "angles"] as const;
+const FANOUT_IMPLEMENT_KEYS = ["mode", "maxParallel"] as const;
 const MAX_FANOUT_N = 5;
 const MAX_FANOUT_ANGLES = 8;
+const MAX_FANOUT_MAX_PARALLEL = 8;
 const DEFAULT_VERIFY_ANGLES = ["spec", "regressions", "state", "security"];
+const DEFAULT_FANOUT_MAX_PARALLEL = 3;
 
 function invalidFanout(message: string): FanoutInputError {
   return new FanoutInputError("invalid_input", message);
@@ -363,6 +375,44 @@ function parseFanoutPlan(file: string, value: unknown): FanoutPlanSettings {
   return { n, select };
 }
 
+function parseFanoutImplement(file: string, value: unknown): FanoutImplementSettings {
+  const key = "fanout.implement";
+  if (!isRecord(value)) {
+    throw invalidFanout(`${file}: "${key}" must be an object`);
+  }
+
+  for (const entry of Object.keys(value)) {
+    if (!(FANOUT_IMPLEMENT_KEYS as readonly string[]).includes(entry)) {
+      throw invalidFanout(`${file}: "${key}.${entry}" is not a known fanout key`);
+    }
+  }
+
+  let mode: FanoutImplementSettings["mode"] = "off";
+  if (value.mode !== undefined) {
+    if (value.mode !== "off" && value.mode !== "C1") {
+      throw invalidFanout(`${file}: "${key}.mode" must be "off" or "C1"`);
+    }
+    mode = value.mode;
+  }
+
+  let maxParallel = DEFAULT_FANOUT_MAX_PARALLEL;
+  if (value.maxParallel !== undefined) {
+    if (
+      typeof value.maxParallel !== "number" ||
+      !Number.isInteger(value.maxParallel) ||
+      value.maxParallel < 1 ||
+      value.maxParallel > MAX_FANOUT_MAX_PARALLEL
+    ) {
+      throw invalidFanout(
+        `${file}: "${key}.maxParallel" must be an integer from 1 to ${MAX_FANOUT_MAX_PARALLEL}`,
+      );
+    }
+    maxParallel = value.maxParallel;
+  }
+
+  return { mode, maxParallel };
+}
+
 function parseFanout(file: string, value: unknown): FanoutSettings | undefined {
   if (value === undefined) return undefined;
   if (!isRecord(value)) {
@@ -379,6 +429,9 @@ function parseFanout(file: string, value: unknown): FanoutSettings | undefined {
     review: parseFanoutPhase(file, "review", value.review),
     verify: parseFanoutPhase(file, "verify", value.verify),
     ...(value.plan !== undefined ? { plan: parseFanoutPlan(file, value.plan) } : {}),
+    ...(value.implement !== undefined
+      ? { implement: parseFanoutImplement(file, value.implement) }
+      : {}),
   };
 }
 

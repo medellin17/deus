@@ -869,6 +869,14 @@ void describe("runStack planner and plan review", () => {
     assert.match(reviewer, /a{64}/);
     assert.match(reviewer, /changes_requested/);
   });
+
+  void it("planner prompt mentions optional files", () => {
+    const planner = buildStackPlannerPrompt("Task", "# SPEC");
+    assert.match(planner, /"files":\["\.\.\."\]/);
+    assert.match(planner, /files — только литеральные относительные пути/);
+    assert.match(planner, /без glob/);
+    assert.match(planner, /поле необязательное/);
+  });
 });
 
 void describe("runStack cards, gate, verify and close", () => {

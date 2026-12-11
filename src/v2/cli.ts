@@ -64,6 +64,7 @@ import {
   validatePipelineAgents,
 } from "./pipelines.ts";
 import { formatFanoutProgress } from "./fanout.ts";
+import { PlanBoardError, runPlanBoardAdapter } from "./plan-board.ts";
 import { formatPlanFanoutProgress } from "./plan-fanout.ts";
 import { missingStackRoles, resolveStackAgents, STACK_ROLES } from "./roles.ts";
 import { assertStackDocumentsUnchanged, runStack, type StackProgress } from "./stack.ts";
@@ -88,7 +89,7 @@ import {
 import type { FinalGateVerdict } from "./final-gate.ts";
 import { loadRegistry, agentModel, agentPolicies } from "./registry.ts";
 import type { ApplyResult, PipelineStepDef, PlanStep, RunState } from "./types.ts";
-import { acquireProjectLock } from "./lock.ts";
+import { acquireProjectLock, RunBusyError } from "./lock.ts";
 import { prepareWorkdir, removeWorkdir } from "./worktree.ts";
 
 const DEFAULT_MODEL = "opencode-go/hy4-flash-free#high";
@@ -168,6 +169,7 @@ export interface CliOptions {
   agent?: string;
   planOnly: boolean;
   fromPlan?: string;
+  boardFromPlan?: string;
   task: string;
 }
 
@@ -196,6 +198,8 @@ Options:
   --approve-spec       Approve the current SPEC.md and resume a stack run
   --plan-only          Ask the planner for a plan and exit
   --from-plan <file>   Run a plan produced by --plan-only
+  --board-from-plan <file>
+                        Create the --team-name team's board tasks from a stack plan and exit
   --board              Print the task board and exit (read-only)
   --board-graph        Print the team task graph and exit (read-only)
   --board-status <csv> Filter --board-graph by task statuses (comma-separated)
@@ -577,6 +581,9 @@ function parseArgs(argv: string[]): CliOptions {
       case "--from-plan":
         options.fromPlan = path.resolve(next());
         break;
+      case "--board-from-plan":
+        options.boardFromPlan = path.resolve(next());
+        break;
       case "--":
         positional.push(...argv.slice(i + 1));
         i = argv.length;
@@ -704,6 +711,26 @@ function parseArgs(argv: string[]): CliOptions {
       throw new CliInputError("--team-max-rounds requires --team-auto-lead");
     }
   }
+  if (options.boardFromPlan !== undefined) {
+    const together: Array<[boolean, string]> = [
+      [options.teamRun, "--team-run"],
+      [options.teamAdd === true, "--team-add"],
+      [options.board, "--board"],
+      [options.boardGraph, "--board-graph"],
+      [options.boardTask !== undefined, "--board-task"],
+      [options.resume !== undefined, "--resume"],
+      [options.fromPlan !== undefined, "--from-plan"],
+      [options.pipelineExplicit, "--pipeline"],
+      [options.smoke, "--smoke"],
+      [options.task.length > 0, "a positional task"],
+    ];
+    for (const [present, flag] of together) {
+      if (present) throw new CliInputError(`--board-from-plan cannot be combined with ${flag}`);
+    }
+    if (options.teamName === undefined) {
+      throw new CliInputError("--board-from-plan requires --team-name");
+    }
+  }
   if (!options.teamRun) {
     const strays: Array<[boolean, string]> = [
       [options.teamTasks !== undefined, "--team-tasks"],
@@ -717,7 +744,9 @@ function parseArgs(argv: string[]): CliOptions {
       if (present) throw new CliInputError(`${flag} is only valid with --team-run`);
     }
   }
-  if (!options.teamRun && options.teamAdd !== true) {
+  // `--board-from-plan` carries the required `--team-name` of its own, so the
+  // stray guard below must not reject it.
+  if (!options.teamRun && options.teamAdd !== true && options.boardFromPlan === undefined) {
     const strays: Array<[boolean, string]> = [
       [options.teamName !== undefined, "--team-name"],
       [options.teamGoal !== undefined, "--team-goal"],
@@ -1787,6 +1816,34 @@ function prepareStackSpecReady(
   return { specHash: approval.hash, approvalMode: approval.mode };
 }
 
+// `--board-from-plan`: flags, the config gate and printing only. The whole
+// parse/probe/lock/check/create sequence lives in `runPlanBoardAdapter` (C4);
+// errors are printed here because `reportBoardError` knows only Board,
+// CliInput and CardCheckpoint errors.
+function runBoardFromPlan(projectDir: string, options: CliOptions): number {
+  try {
+    const config = loadConfig(projectDir);
+    if (config.fanout?.implement?.mode !== "C1") {
+      console.error('error: invalid_input: adapter is disabled; set fanout.implement.mode="C1"');
+      return 1;
+    }
+    const result = runPlanBoardAdapter({
+      projectDir,
+      teamName: requireOption(options.teamName, "--team-name"),
+      planFile: requireOption(options.boardFromPlan, "--board-from-plan"),
+      maxParallel: config.fanout?.implement?.maxParallel ?? 3,
+    });
+    for (const line of result.lines) console.log(line);
+    return 0;
+  } catch (error) {
+    if (error instanceof PlanBoardError || error instanceof RunBusyError) {
+      console.error(`error: ${error.code}: ${error.message}`);
+      return 1;
+    }
+    throw error;
+  }
+}
+
 function runBoardTask(projectDir: string, options: CliOptions): number {
   let board: Board | undefined;
 
@@ -2478,6 +2535,12 @@ async function main(): Promise<void> {
 
   if (options.boardTask !== undefined) {
     process.exitCode = runBoardTask(path.resolve(options.cwd), options);
+    return;
+  }
+
+  // Before `ensureDeusDir`: the adapter owns `.deus` and the board itself.
+  if (options.boardFromPlan !== undefined) {
+    process.exitCode = runBoardFromPlan(path.resolve(options.cwd), options);
     return;
   }
 

@@ -6,7 +6,10 @@ const MAX_GOAL_CHARS = 1_000;
 const MAX_TITLE_CHARS = 200;
 const MAX_TEXT_CHARS = 4_000;
 const MAX_LIST_ITEMS = 20;
+const MAX_FILES = 20;
+const MAX_FILE_CHARS = 200;
 const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,39}$/;
+const GLOB_PATTERN = /[*?[\]{}]/;
 
 /**
  * A structurally valid plan that exceeds the card ceiling. The runner turns
@@ -32,6 +35,8 @@ export interface StackPlanCard {
   rollback: string;
   /** Optional for legacy plans; routing reads `kind ?? "exploratory"`. */
   kind?: StackPlanKind;
+  /** Optional literal relative paths the card touches; absence means serial. */
+  files?: string[];
 }
 
 export interface StackPlan {
@@ -69,6 +74,64 @@ function stringList(
   return value.map((item, index) =>
     requiredString(item, `${where}[${index}]`, options.maxChars),
   );
+}
+
+/** `\` → `/`, drop leading `./`, collapse `//`, drop `.` segments. */
+function normalizeCardPath(value: string): string {
+  return value
+    .replace(/\\/g, "/")
+    .replace(/^\.\/+/, "")
+    .replace(/\/{2,}/g, "/")
+    .split("/")
+    .filter((segment) => segment !== ".")
+    .join("/");
+}
+
+/**
+ * Validates and normalizes the optional per-card `files` declaration:
+ * 1..20 literal relative paths, no globs, no `..`, no duplicates.
+ */
+function parseCardFiles(value: unknown, where: string): string[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > MAX_FILES) {
+    throw new Error(`${where} must contain 1..${MAX_FILES} items`);
+  }
+  const files: string[] = [];
+  const seen = new Set<string>();
+  for (const [index, raw] of value.entries()) {
+    const itemWhere = `${where}[${index}]`;
+    if (typeof raw !== "string" || raw.trim().length === 0) {
+      throw new Error(`${itemWhere} must be a non-empty string`);
+    }
+    const text = raw.trim();
+    if (text.length > MAX_FILE_CHARS) {
+      throw new Error(`${itemWhere} must be at most ${MAX_FILE_CHARS} characters`);
+    }
+    if (/[\r\n]/.test(text)) {
+      throw new Error(`${itemWhere} must be a single line`);
+    }
+    const path = normalizeCardPath(text);
+    if (path.length === 0) {
+      throw new Error(`${itemWhere} must be a non-empty relative path`);
+    }
+    if (path.startsWith("/") || /^[A-Za-z]:/.test(path)) {
+      throw new Error(`${itemWhere} must be a relative path, got "${path}"`);
+    }
+    if (path.endsWith("/")) {
+      throw new Error(`${itemWhere} must not end with "/"`);
+    }
+    if (path.split("/").includes("..")) {
+      throw new Error(`${itemWhere} must not contain ".." segments`);
+    }
+    if (GLOB_PATTERN.test(path)) {
+      throw new Error(`${itemWhere} must not contain glob characters`);
+    }
+    if (seen.has(path)) {
+      throw new Error(`${itemWhere} duplicates "${path}"`);
+    }
+    seen.add(path);
+    files.push(path);
+  }
+  return files;
 }
 
 /** Validates and normalizes the stack-only card schema. No agent/mode fields. */
@@ -133,6 +196,9 @@ export function validateStackPlan(value: unknown): StackPlan {
       }
       card.kind = raw.kind;
     }
+    if (raw.files !== undefined) {
+      card.files = parseCardFiles(raw.files, `${where}.files`);
+    }
     seen.add(id);
     cards.push(card);
   }
@@ -179,6 +245,9 @@ export function renderStackPlanMarkdown(plan: StackPlan): string {
       "- Как проверить:",
       ...card.checks.map((check) => `  - ${check}`),
       `- Откат: ${card.rollback}`,
+      ...(card.files === undefined
+        ? []
+        : [`- Файлы: ${card.files.map((file) => `\`${file}\``).join(", ")}`]),
       "",
     );
   }

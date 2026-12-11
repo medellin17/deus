@@ -19,7 +19,7 @@
 |---|---|---|
 | [src/v2/docs/config.md](src/v2/docs/config.md) | `deus.json`: модель, `stepModels`, `pipelineAgents`, `fanout`, `checks`, policy | Настраиваешь проект, модель или таймауты |
 | [src/v2/docs/pipelines.md](src/v2/docs/pipelines.md) | Пайплайны `build/fix/audit`, stack pipeline, планировщик, gate, apply, resume, worktree | Запускаешь или отлаживаешь прогон |
-| [src/v2/docs/fanout.md](src/v2/docs/fanout.md) | Fan-out режимы A и B: config, раскладка, fan-in, кандидаты/судья (B), артефакты, `n=1`, P10/P11 | Работаешь с параллельным review/verify или best-of-N планом |
+| [src/v2/docs/fanout.md](src/v2/docs/fanout.md) | Fan-out режимы A, B, C1: config, раскладка, fan-in, кандидаты/судья (B), adapter план → доска (C1), артефакты, `n=1`, P10/P11 | Работаешь с параллельным review/verify, best-of-N планом или созданием задач из плана |
 | [src/v2/docs/permissions.md](src/v2/docs/permissions.md) | Permission-политика и границы доверия (не песочница) | Настраиваешь права агентов |
 | [src/v2/docs/agents.md](src/v2/docs/agents.md) | Реестр агентов: frontmatter, `workspace`, `budget`, пять ролей stack | Правишь агентов или роли |
 | [src/v2/docs/board.md](src/v2/docs/board.md) | Доска задач: статусы, CLI, stack-карточки, `--board-graph` | Работаешь с доской или карточками |
@@ -30,10 +30,10 @@
 | [src/v2/docs/files.md](src/v2/docs/files.md) | Карта исходников `src/v2/*.ts` | Ищешь модуль по функции |
 | [invariants/runtime.md](invariants/runtime.md) | Runtime-табу: R1–R3b, P1b | Меняешь runtime, gate, cost или wake |
 | [invariants/stack.md](invariants/stack.md) | Stack-orchestration табу C0–C6, C12–C14 | Меняешь stack, планировщик или карточки |
-| [invariants/team.md](invariants/team.md) | Team/board табу C7, C8, C15, C16, C18 (финальный гейт) | Меняешь team или доску |
+| [invariants/team.md](invariants/team.md) | Team/board табу C7, C8, C15, C16, C18 (финальный гейт), C21 (crash-guard partial-набора) | Меняешь team или доску |
 | [invariants/swarm.md](invariants/swarm.md) | Swarm-табу C9 | Меняешь swarm |
 | [invariants/pipelines.md](invariants/pipelines.md) | Pipeline agents и verification gate C10–C11 | Меняешь `pipelineAgents` или gate-контракт |
-| [invariants/fanout.md](invariants/fanout.md) | Fan-out-табу C17/C19 | Меняешь fan-out |
+| [invariants/fanout.md](invariants/fanout.md) | Fan-out-табу C17/C19/C20 | Меняешь fan-out |
 
 ## Legacy V1
 
