@@ -10,9 +10,12 @@ import {
   DEFAULT_FOLLOWUP_TIMEOUT_MS,
   followUp,
   messageTask,
+  readRunBaseline,
   recordStepSession,
   resolveTaskSession,
+  writeRunBaseline,
 } from "../../v2/sessions.ts";
+import type { GateResult } from "../../v2/types.ts";
 
 const tempDirs: string[] = [];
 
@@ -1038,5 +1041,97 @@ void describe("recordStepSession", () => {
     recordStepSession(dir, "run-team03", { stepId: "bt-1", sessionID: "  ", agent: "build" });
 
     assert.equal(resolveTaskSession(dir, "run-team03/bt-1"), undefined);
+  });
+});
+
+void describe("run baseline", () => {
+  const gate: GateResult = {
+    status: "passed",
+    checks: [
+      { name: "test", command: "true", status: "passed", exitCode: 0, durationMs: 1, output: "ok" },
+    ],
+    durationMs: 1,
+  };
+
+  function runFile(dir: string, runId: string): string {
+    return path.join(dir, ".deus", "runs", runId, "run.json");
+  }
+
+  void it("keeps baselineHead and baselineGate when recording a step session", () => {
+    const dir = tempDir();
+    writeRunBaseline(dir, "run-base01", { head: "abc123", gate });
+    recordStepSession(dir, "run-base01", { stepId: "bt-1", sessionID: "ses-1", agent: "build" });
+
+    const state = JSON.parse(fs.readFileSync(runFile(dir, "run-base01"), "utf-8")) as {
+      baselineHead?: string;
+      baselineGate?: GateResult;
+      steps?: unknown[];
+    };
+    assert.equal(state.baselineHead, "abc123");
+    assert.deepEqual(state.baselineGate, gate);
+    assert.deepEqual(state.steps, [{ stepId: "bt-1", sessionID: "ses-1", agent: "build" }]);
+  });
+
+  void it("reads and writes the run baseline without losing steps", () => {
+    const dir = tempDir();
+    assert.equal(readRunBaseline(dir, "run-base02"), undefined);
+
+    writeRunBaseline(dir, "run-base02", { head: "def456", gate });
+    assert.deepEqual(readRunBaseline(dir, "run-base02"), { head: "def456", gate });
+
+    recordStepSession(dir, "run-base02", { stepId: "bt-1", sessionID: "ses-1", agent: "build" });
+    // A later baseline write keeps the recorded sessions.
+    writeRunBaseline(dir, "run-base02", { head: "def456", gate });
+    assert.deepEqual(readRunBaseline(dir, "run-base02"), { head: "def456", gate });
+    assert.equal(resolveTaskSession(dir, "run-base02/bt-1")?.sessionID, "ses-1");
+  });
+
+  void it("returns undefined for a malformed baselineGate instead of throwing", () => {
+    const broken: unknown[] = [
+      { status: "passed", durationMs: 0 },
+      { status: "passed", checks: "nope", durationMs: 0 },
+      { status: "passed", checks: [{ status: "passed", output: "", durationMs: 1 }], durationMs: 0 },
+      { status: "passed", checks: [{ name: "t", output: "", durationMs: 1 }], durationMs: 0 },
+      { status: "passed", checks: [{ name: "t", status: "passed", durationMs: 1 }], durationMs: 0 },
+      { status: "ok", checks: [], durationMs: 0 },
+    ];
+    for (const baselineGate of broken) {
+      const dir = tempDir();
+      const runDir = path.join(dir, ".deus", "runs", "run-base03");
+      fs.mkdirSync(runDir, { recursive: true });
+      fs.writeFileSync(
+        runFile(dir, "run-base03"),
+        JSON.stringify({ version: 1, baselineHead: "abc123", baselineGate, steps: [] }),
+        "utf-8",
+      );
+
+      assert.equal(readRunBaseline(dir, "run-base03"), undefined);
+    }
+  });
+
+  void it("refuses to write the run baseline over a pipeline state or a directory", () => {
+    const dir = tempDir();
+    const runDir = path.join(dir, ".deus", "runs", "run-base04");
+    fs.mkdirSync(runDir, { recursive: true });
+    const state = {
+      version: 1,
+      runId: "run-base04",
+      pipeline: "build",
+      workDir: dir,
+      steps: [{ stepId: "bt-1", sessionID: "ses-keep", agent: "build" }],
+    };
+    fs.writeFileSync(runFile(dir, "run-base04"), JSON.stringify(state), "utf-8");
+
+    assert.throws(
+      () => writeRunBaseline(dir, "run-base04", { head: "abc123", gate }),
+      /belongs to a pipeline run/,
+    );
+    assert.deepEqual(JSON.parse(fs.readFileSync(runFile(dir, "run-base04"), "utf-8")), state);
+
+    const dirRun = path.join(dir, ".deus", "runs", "run-base05");
+    fs.mkdirSync(path.join(dirRun, "run.json"), { recursive: true });
+    assert.throws(() => writeRunBaseline(dir, "run-base05", { head: "abc123", gate }));
+    assert.ok(fs.statSync(runFile(dir, "run-base05")).isDirectory());
+    assert.deepEqual(fs.readdirSync(dirRun), ["run.json"]);
   });
 });

@@ -162,6 +162,20 @@ Phase 2c. The 2b rules below remain in force; 2c adds the pending/complete cost 
   **Check:** `team.test.ts` "keeps the flow guard but does not refuse --max-cost for a stack card"; `cli-board.test.ts` `--board-flow` acceptance suite.
 
 
+## Orchestration C18 — final gate after merge (финальный гейт)
+
+- **Rule:** The final gate (финальный гейт) runs on every terminal exit whose HEAD differs from the run baseline in `run.json` (`baselineHead` + `baselineGate`, the state before the run); its failures are masked against that baseline. It is `skipped` — checks do not run and `pass` is never claimed — when HEAD is unchanged, the run was interrupted, no baseline exists, HEAD cannot be read, or HEAD moved during the gate; a skipped gate exits 2 except `head unchanged`.
+  **Why:** Merges from several cards can break the combined tree even when each post-merge gate passed, but an unmoved or unreadable tree must not be reported as verified.
+  **Check:** `team.test.ts` "runs the final gate on a changed HEAD", "skips the final gate when HEAD did not move", "masks a final gate failure the baseline already had", "skips the final gate on a resume without a run baseline", "skips the final gate on a resumed run with unchanged HEAD", "skips the final gate when the run is interrupted", "skips the final gate when HEAD cannot be read", "treats a HEAD moved during the final gate as unverified", "detects a HEAD moved during the final gate"; `cli-team.test.ts` "returns exit 2 for an unverified final gate and 1 for errors".
+
+- **Rule:** A failed final gate exits 1 and writes `final-gate.json` (failed checks, merged cards, `baselineHead..HEAD` range with `rangeWarning` when unreadable); the run is marked in `team.json.finalGate`, merged `done` cards get a `task/human-message` note with the report path, and HEAD is not moved — merged work is never rolled back.
+  **Why:** The failure must be durable evidence on the run and on the cards it affects, while the merged tree stays inspectable for a human instead of being silently reverted.
+  **Check:** `team.test.ts` "fails the final gate without moving HEAD", "fails the final gate when the gate crashes", "writes the final gate report", "writes the final gate report when the gate crashes", "writes a final gate range warning when the range cannot be read", "omits the final gate report link when the report cannot be written", "marks the run and notes merged cards when the final gate fails", "keeps the final gate report path identical in the verdict, stdout and the note", "omits the note report link when the final gate report is missing", "leaves no final gate note on a passing run"; `cli-team.test.ts` "formats the final gate line with and without a report", "prints no final gate line for a skipped gate".
+
+- **Rule:** There is no already-reported state: a resume with a changed HEAD rechecks against the original `run.json` baseline, and a resume warning republishes a previous `team.json.finalGate` failure. The post-merge gate is unchanged, and `done` cards are never retried or re-merged for the final gate.
+  **Why:** A marker from an old HEAD must not suppress a check of the tree that actually resulted, and re-running finished cards would duplicate merges.
+  **Check:** `team.test.ts` "reruns the final gate on resume against the original baseline", "checks again with the final gate on a second resume with a changed HEAD", "keeps the failed marker across a resume without a final gate", "keeps the final gate marker skipped without a previous failure", "warns about the failed final gate on resume".
+
 ---
 
 К индексу инвариантов: [../SYSTEM_INVARIANTS.md](../SYSTEM_INVARIANTS.md).

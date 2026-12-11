@@ -52,8 +52,16 @@ import {
   type AgentPolicies,
   type AgentUsage,
 } from "../../v2/registry.ts";
+import { finalGateLine } from "../../v2/cli.ts";
+import {
+  finalGateReportPath,
+  headMovedDuringGate,
+  nextFinalGate,
+  type FinalGateVerdict,
+} from "../../v2/final-gate.ts";
 import {
   loadTeamRun,
+  teamRecordFile,
   writeTeamRecord,
   type TeamRunRecord,
   type TeamRunSummary,
@@ -3172,6 +3180,879 @@ void describe("team resume", () => {
     const record = loadTeamRun(repo, "run-legacyapplied");
     assert.ok(record);
     assert.equal(record?.summary.appliedUsageKeys, undefined);
+  });
+
+  void it("accepts a legacy checkpoint without a finalGate marker", () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "legacy final gate");
+    seedTeamRun(repo, teamId, "run-legacyfg");
+
+    const record = loadTeamRun(repo, "run-legacyfg");
+    assert.ok(record);
+    assert.equal(record?.finalGate, undefined);
+  });
+
+  void it("refuses a checkpoint with a malformed finalGate marker", () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "bad final gate");
+
+    const withMarker = (runId: string, finalGate: unknown): void => {
+      seedTeamRun(repo, teamId, runId);
+      const file = teamRecordFile(repo, runId);
+      const raw = JSON.parse(fs.readFileSync(file, "utf-8")) as Record<string, unknown>;
+      raw.finalGate = finalGate;
+      fs.writeFileSync(file, `${JSON.stringify(raw, null, 2)}\n`, "utf-8");
+    };
+
+    withMarker("run-fgbadstatus", { status: "ok" });
+    assert.throws(() => loadTeamRun(repo, "run-fgbadstatus"), /finalGate\.status/);
+
+    withMarker("run-fgpassed", { status: "passed" });
+    assert.throws(() => loadTeamRun(repo, "run-fgpassed"), /finalGate\.baselineHead/);
+  });
+
+  void it("keeps the failed marker across a skipped verdict and replaces it on pass or fail", () => {
+    const failed: FinalGateVerdict = {
+      status: "failed",
+      baselineHead: "abc123",
+      head: "def456",
+      error: "boom",
+      failedChecks: ["test"],
+    };
+    const passed: FinalGateVerdict = { status: "passed", baselineHead: "abc123", head: "def456" };
+    const skipped: FinalGateVerdict = { status: "skipped", reason: "head unchanged" };
+
+    assert.equal(nextFinalGate(failed, skipped), failed);
+    assert.equal(nextFinalGate(failed, undefined), failed);
+    assert.equal(nextFinalGate(failed, passed), passed);
+    assert.equal(nextFinalGate(failed, { ...failed, head: "aaa111" })?.status, "failed");
+    assert.equal(nextFinalGate(undefined, skipped), skipped);
+    assert.equal(nextFinalGate(undefined, undefined), undefined);
+  });
+
+  void it("detects a HEAD moved during the final gate", () => {
+    assert.equal(headMovedDuringGate("abc123", undefined), false);
+    assert.equal(headMovedDuringGate("abc123", "abc123"), false);
+    assert.equal(headMovedDuringGate("abc123", "def456"), true);
+  });
+
+  // Runs `fn` once, when the first task reports merged: progress after a
+  // merge is the seam where the outside world (or an abort) can intervene
+  // before the run's exit gate.
+  const onMergedOnce = (fn: () => void): ((line: string) => void) => {
+    let done = false;
+    return (line: string) => {
+      if (!done && line.endsWith(": merged")) {
+        done = true;
+        fn();
+      }
+    };
+  };
+
+  const breakReadme = (repo: string): string => {
+    git(repo, "rm", "-q", "readme.md");
+    git(repo, "commit", "-qm", "external break");
+    return git(repo, "rev-parse", "HEAD");
+  };
+
+  void it("runs the final gate on a changed HEAD", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "final one");
+    addTask(board, teamId, "final two");
+    const before = git(repo, "rev-parse", "HEAD");
+    let index = 0;
+    const { executor } = fakeExecutor({
+      run: (input) => {
+        const name = index++ === 0 ? "a.txt" : "b.txt";
+        fs.writeFileSync(path.join(input.workDir, name), `${name}\n`, "utf-8");
+      },
+    });
+
+    const result = await runCodingTeam(
+      {} as OpenCodeClient,
+      board,
+      teamOptions(repo, teamId, "run-finalpass", executor),
+    );
+
+    assert.equal(result.merged, 2);
+    assert.equal(result.finalGate?.status, "passed");
+    if (result.finalGate?.status !== "passed") return;
+    assert.equal(result.finalGate.baselineHead, before);
+    assert.equal(result.finalGate.head, git(repo, "rev-parse", "HEAD"));
+    assert.notEqual(result.finalGate.head, before);
+    assert.equal("failedChecks" in result.finalGate, false);
+    assert.equal("error" in result.finalGate, false);
+    assert.equal(teamExitCode(result), 0);
+  });
+
+  void it("fails the final gate without moving HEAD", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "add a");
+    const before = git(repo, "rev-parse", "HEAD");
+    let externalHead = "";
+    const { executor } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-finalfail", executor),
+      onProgress: onMergedOnce(() => {
+        externalHead = breakReadme(repo);
+      }),
+    });
+
+    assert.equal(result.merged, 1);
+    assert.equal(result.finalGate?.status, "failed");
+    if (result.finalGate?.status !== "failed") return;
+    assert.equal(result.finalGate.baselineHead, before);
+    assert.equal(result.finalGate.head, externalHead);
+    assert.match(result.finalGate.error, /readme/);
+    assert.deepEqual(result.finalGate.failedChecks, ["readme"]);
+    assert.equal(git(repo, "rev-parse", "HEAD"), externalHead, "the final gate must not roll back");
+    assert.equal(teamExitCode(result), 1);
+  });
+
+  void it("skips the final gate when HEAD did not move", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const log = `${repo}.gate.log`;
+    process.env.DEUS_GATE_LOG = log;
+    let result;
+    try {
+      const { executor } = fakeExecutor({ run: () => undefined });
+      result = await runCodingTeam({} as OpenCodeClient, board, {
+        ...teamOptions(repo, teamId, "run-finalskip", executor),
+        checks: [{ name: "count", command: 'printf "x\\n" >> "$DEUS_GATE_LOG"' }],
+      });
+    } finally {
+      delete process.env.DEUS_GATE_LOG;
+    }
+
+    assert.equal(result.finalGate?.status, "skipped");
+    if (result.finalGate?.status !== "skipped") return;
+    assert.equal(result.finalGate.reason, "head unchanged");
+    const lines = fs.readFileSync(log, "utf-8").split("\n").filter(Boolean);
+    assert.equal(lines.length, 1, "only the baseline gate may run");
+    assert.equal(teamExitCode(result), 0);
+  });
+
+  void it("masks a final gate failure the baseline already had", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "add a");
+    const { executor } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-finalmasked", executor),
+      checks: [{ name: "okfile", command: "test -f ok.txt" }],
+    });
+
+    assert.equal(result.merged, 1);
+    assert.equal(result.finalGate?.status, "passed");
+    assert.equal(teamExitCode(result), 0);
+  });
+
+  void it("reruns the final gate on resume against the original baseline", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "add a");
+    const before = git(repo, "rev-parse", "HEAD");
+    const first = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+    const initial = await runCodingTeam(
+      {} as OpenCodeClient,
+      board,
+      teamOptions(repo, teamId, "run-finalresume", first.executor),
+    );
+    assert.equal(initial.merged, 1);
+
+    // The breakage lands before resume: a baseline recomputed at resume
+    // start would already be red and would mask it as pre-existing (pass).
+    const externalHead = breakReadme(repo);
+
+    const second = fakeExecutor({ run: () => undefined });
+    const resumed = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-finalresume", second.executor),
+      resume: true,
+    });
+
+    assert.equal(resumed.finalGate?.status, "failed");
+    if (resumed.finalGate?.status !== "failed") return;
+    assert.equal(resumed.finalGate.baselineHead, before);
+    assert.equal(resumed.finalGate.head, externalHead);
+    assert.equal(teamExitCode(resumed), 1);
+  });
+
+  void it("skips the final gate on a resume without a run baseline", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    seedTeamRun(repo, teamId, "run-finalnobase");
+    breakReadme(repo);
+
+    const { executor } = fakeExecutor({ run: () => undefined });
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-finalnobase", executor),
+      resume: true,
+    });
+
+    assert.equal(result.finalGate?.status, "skipped");
+    if (result.finalGate?.status !== "skipped") return;
+    assert.equal(result.finalGate.reason, "no run baseline");
+    assert.equal(teamExitCode(result), 2);
+  });
+
+  void it("skips the final gate on a resumed run with unchanged HEAD", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const first = fakeExecutor({ run: () => undefined });
+    await runCodingTeam(
+      {} as OpenCodeClient,
+      board,
+      teamOptions(repo, teamId, "run-finalresumeunchanged", first.executor),
+    );
+
+    const log = `${repo}.gate.log`;
+    process.env.DEUS_GATE_LOG = log;
+    let resumed;
+    try {
+      const second = fakeExecutor({ run: () => undefined });
+      resumed = await runCodingTeam({} as OpenCodeClient, board, {
+        ...teamOptions(repo, teamId, "run-finalresumeunchanged", second.executor),
+        resume: true,
+        checks: [{ name: "count", command: 'printf "x\\n" >> "$DEUS_GATE_LOG"' }],
+      });
+    } finally {
+      delete process.env.DEUS_GATE_LOG;
+    }
+
+    assert.equal(resumed.finalGate?.status, "skipped");
+    if (resumed.finalGate?.status !== "skipped") return;
+    assert.equal(resumed.finalGate.reason, "head unchanged");
+    const lines = fs.readFileSync(log, "utf-8").split("\n").filter(Boolean);
+    assert.equal(lines.length, 1, "only this invocation's baseline gate may run");
+  });
+
+  void it("skips the final gate when the run is interrupted", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "add a");
+    const controller = new AbortController();
+    const { executor } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-finalabort", executor),
+      signal: controller.signal,
+      onProgress: onMergedOnce(() => controller.abort()),
+    });
+
+    assert.equal(result.merged, 1);
+    assert.equal(result.finalGate?.status, "skipped");
+    if (result.finalGate?.status !== "skipped") return;
+    assert.equal(result.finalGate.reason, "run interrupted");
+    assert.equal(teamExitCode(result), 2);
+    assert.equal(fs.existsSync(path.join(repo, ".deus", "runs", "run-finalabort", "final-gate.json")), false);
+  });
+
+  void it("treats a HEAD moved during the final gate as unverified", async () => {
+    assert.equal(headMovedDuringGate("abc123", undefined), false);
+    assert.equal(headMovedDuringGate("abc123", "abc123"), false);
+    assert.equal(headMovedDuringGate("abc123", "def456"), true);
+
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "add a");
+    const arm = path.join(repo, "arm-head-move");
+    const { executor } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-finalmoved", executor),
+      // Armed only after the merge, so only the final gate moves HEAD (in
+      // the project repo, from inside its scratch worktree check).
+      checks: [
+        {
+          name: "readme",
+          command: `sh -c 'if test -f "${arm}"; then git -C "${repo}" commit --allow-empty -qm moved-during-gate; fi; test -f readme.md'`,
+        },
+      ],
+      onProgress: onMergedOnce(() => fs.writeFileSync(arm, "armed\n", "utf-8")),
+    });
+
+    assert.equal(result.merged, 1);
+    assert.equal(git(repo, "log", "-1", "--format=%s"), "moved-during-gate");
+    assert.equal(result.finalGate?.status, "skipped");
+    if (result.finalGate?.status !== "skipped") return;
+    assert.equal(result.finalGate.reason, "head moved during gate");
+    assert.equal(teamExitCode(result), 2);
+  });
+
+  void it("skips the final gate when HEAD cannot be read", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "add a");
+    const log = `${repo}.gate.log`;
+    process.env.DEUS_GATE_LOG = log;
+    let result;
+    try {
+      const { executor } = fakeExecutor({
+        run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+      });
+      result = await runCodingTeam({} as OpenCodeClient, board, {
+        ...teamOptions(repo, teamId, "run-finalnogit", executor),
+        checks: [
+          { name: "readme", command: "test -f readme.md" },
+          { name: "count", command: 'printf "x\\n" >> "$DEUS_GATE_LOG"' },
+        ],
+        onProgress: onMergedOnce(() => fs.rmSync(path.join(repo, ".git"), { recursive: true, force: true })),
+      });
+    } finally {
+      delete process.env.DEUS_GATE_LOG;
+    }
+
+    assert.equal(result.merged, 1);
+    assert.equal(result.finalGate?.status, "skipped");
+    if (result.finalGate?.status !== "skipped") return;
+    assert.equal(result.finalGate.reason, "head unreadable");
+    assert.equal(teamExitCode(result), 2);
+    assert.equal(fs.existsSync(path.join(repo, ".deus", "runs", "run-finalnogit", "final-gate.json")), false);
+    const lines = fs.readFileSync(log, "utf-8").split("\n").filter(Boolean);
+    assert.equal(
+      lines.length,
+      3,
+      "baseline, session and post-merge gates only; the final gate must not run",
+    );
+  });
+
+  void it("fails the final gate when the gate crashes", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "add a");
+    const runId = "run-finalcrash";
+    const { executor } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, executor),
+      onProgress: onMergedOnce(() => {
+        // The shared count gave the session execution index 0 and the
+        // post-merge gate scratch index 1; the final gate takes scratch
+        // index 2. Occupy that name so prepareWorkdir throws.
+        const short = crypto.createHash("sha1").update(runId).digest("hex").slice(0, 10);
+        fs.mkdirSync(path.join(repo, ".deus", "worktrees", `scratch-${short}-2`), { recursive: true });
+      }),
+    });
+
+    assert.equal(result.merged, 1);
+    assert.equal(result.finalGate?.status, "failed");
+    if (result.finalGate?.status !== "failed") return;
+    assert.match(result.finalGate.error, /final gate crashed/);
+    assert.deepEqual(result.finalGate.failedChecks, []);
+    assert.equal(result.finalGate.head, git(repo, "rev-parse", "HEAD"));
+    assert.equal(teamExitCode(result), 1);
+  });
+
+  void it("writes the final gate report", async () => {
+    // Fail scenario: the report carries the verdict, the full gate output,
+    // the merged cards and the baseline..HEAD range.
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "report a");
+    const before = git(repo, "rev-parse", "HEAD");
+    let externalHead = "";
+    const failing = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+
+    const failed = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-reportfail", failing.executor),
+      onProgress: onMergedOnce(() => {
+        externalHead = breakReadme(repo);
+      }),
+    });
+
+    assert.equal(failed.finalGate?.status, "failed");
+    if (failed.finalGate?.status !== "failed") return;
+    assert.equal(failed.finalGate.report, ".deus/runs/run-reportfail/final-gate.json");
+    const failedReportPath = failed.finalGate.report;
+    assert.ok(failedReportPath);
+    const failedFile = path.join(repo, failedReportPath);
+    assert.equal(fs.statSync(failedFile).isFile(), true);
+    const failedReport = JSON.parse(fs.readFileSync(failedFile, "utf-8")) as {
+      status: string;
+      baselineHead: string;
+      head: string;
+      error?: string;
+      createdAt: string;
+      gate: {
+        status: string;
+        checks: { name: string; status: string; output: string }[];
+      };
+      mergedCards: { id: string; title: string; commit?: string; branch?: string }[];
+      range: { from: string; to: string; commits: string[]; files: string[] };
+      rangeWarning?: string;
+    };
+    assert.equal(failedReport.status, "failed");
+    assert.equal(failedReport.baselineHead, before);
+    assert.equal(failedReport.head, externalHead);
+    assert.match(failedReport.error ?? "", /readme/);
+    assert.equal(typeof failedReport.createdAt, "string");
+    assert.equal(failedReport.mergedCards.length, 1);
+    assert.equal(failedReport.mergedCards[0]?.id, taskId);
+    assert.equal(failedReport.mergedCards[0]?.title, "report a");
+    assert.ok(failedReport.mergedCards[0]?.commit, "merged card carries its commit");
+    assert.equal(failedReport.range.from, before);
+    assert.equal(failedReport.range.to, externalHead);
+    assert.ok(
+      failedReport.range.commits.some((line) => line.includes("external break")),
+      "range commits include the external commit",
+    );
+    assert.ok(failedReport.range.files.includes("readme.md"));
+    assert.ok(failedReport.range.files.includes("a.txt"));
+    const failedCheck = failedReport.gate.checks.find((check) => check.name === "readme");
+    assert.equal(failedReport.gate.status, "failed");
+    assert.equal(failedCheck?.status, "failed");
+    assert.equal(typeof failedCheck?.output, "string");
+    assert.equal(failedReport.rangeWarning, undefined);
+
+    // Pass scenario: the same artifact, with the verdict passed.
+    const passRepo = makeRepo();
+    const passBoard = makeBoard(passRepo);
+    const passTaskId = addTask(passBoard.board, passBoard.teamId, "report pass");
+    const passBefore = git(passRepo, "rev-parse", "HEAD");
+    const passing = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+
+    const passed = await runCodingTeam(
+      {} as OpenCodeClient,
+      passBoard.board,
+      teamOptions(passRepo, passBoard.teamId, "run-reportpass", passing.executor),
+    );
+
+    assert.equal(passed.finalGate?.status, "passed");
+    if (passed.finalGate?.status !== "passed") return;
+    assert.equal(passed.finalGate.report, ".deus/runs/run-reportpass/final-gate.json");
+    const passedReportPath = passed.finalGate.report;
+    assert.ok(passedReportPath);
+    const passedReport = JSON.parse(
+      fs.readFileSync(path.join(passRepo, passedReportPath), "utf-8"),
+    ) as {
+      status: string;
+      gate: { status: string };
+      mergedCards: { id: string; title: string }[];
+      range: { from: string; to: string; commits: string[]; files: string[] };
+    };
+    assert.equal(passedReport.status, "passed");
+    assert.equal(passedReport.gate.status, "passed");
+    assert.deepEqual(
+      passedReport.mergedCards.map((card) => card.id),
+      [passTaskId],
+    );
+    assert.equal(passedReport.range.from, passBefore);
+    assert.equal(passedReport.range.to, git(passRepo, "rev-parse", "HEAD"));
+    assert.ok(passedReport.range.commits.length > 0);
+    assert.ok(passedReport.range.files.includes("a.txt"));
+  });
+
+  void it("writes a final gate range warning when the range cannot be read", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "add a");
+    const arm = path.join(repo, "arm");
+    const { executor } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-reportrange", executor),
+      // Armed only after the merge: the final gate deletes `.git` and fails,
+      // so the baseline..HEAD range can no longer be read.
+      checks: [
+        {
+          name: "readme",
+          command: `sh -c 'if test -f "${arm}"; then rm -rf "${repo}/.git"; exit 1; fi; test -f readme.md'`,
+        },
+      ],
+      onProgress: onMergedOnce(() => fs.writeFileSync(arm, "armed\n", "utf-8")),
+    });
+
+    assert.equal(result.finalGate?.status, "failed");
+    if (result.finalGate?.status !== "failed" || result.finalGate.report === undefined) return;
+    const report = JSON.parse(
+      fs.readFileSync(path.join(repo, result.finalGate.report), "utf-8"),
+    ) as {
+      gate: { status: string; checks: { name: string; status: string }[] };
+      rangeWarning?: string;
+      range: { commits: string[]; files: string[] };
+    };
+    assert.equal(report.gate.status, "failed");
+    assert.ok(
+      report.gate.checks.some((check) => check.name === "readme" && check.status === "failed"),
+      "the armed check is in the report gate",
+    );
+    assert.ok(report.rangeWarning, "an unreadable range warns instead of looking empty");
+    assert.deepEqual(report.range.commits, []);
+    assert.deepEqual(report.range.files, []);
+  });
+
+  void it("writes the final gate report when the gate crashes", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "add a");
+    const runId = "run-reportcrash";
+    const { executor } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, executor),
+      onProgress: onMergedOnce(() => {
+        const short = crypto.createHash("sha1").update(runId).digest("hex").slice(0, 10);
+        fs.mkdirSync(path.join(repo, ".deus", "worktrees", `scratch-${short}-2`), {
+          recursive: true,
+        });
+      }),
+    });
+
+    assert.equal(result.finalGate?.status, "failed");
+    if (result.finalGate?.status !== "failed" || result.finalGate.report === undefined) return;
+    assert.equal(result.finalGate.report, ".deus/runs/run-reportcrash/final-gate.json");
+    const report = JSON.parse(
+      fs.readFileSync(path.join(repo, result.finalGate.report), "utf-8"),
+    ) as {
+      status: string;
+      gate: { status: string; checks: unknown[]; error?: string };
+      rangeWarning?: string;
+      mergedCards: { title: string }[];
+    };
+    assert.equal(report.status, "failed");
+    assert.equal(report.gate.status, "failed");
+    assert.deepEqual(report.gate.checks, []);
+    assert.match(report.gate.error ?? "", /final gate crashed/);
+    assert.equal(report.rangeWarning, undefined);
+    assert.equal(report.mergedCards.length, 1);
+  });
+
+  void it("omits the final gate report link when the report cannot be written", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "add a");
+    const runId = "run-reportblocked";
+    // A directory where the report file belongs: rename onto it must fail.
+    fs.mkdirSync(path.join(repo, ".deus", "runs", runId, "final-gate.json"), {
+      recursive: true,
+    });
+    const progress: string[] = [];
+    const { executor } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, executor),
+      onProgress: (line) => progress.push(line),
+    });
+
+    assert.equal(result.finalGate?.status, "passed");
+    assert.equal(
+      result.finalGate?.status === "passed" ? result.finalGate.report : "not passed",
+      undefined,
+    );
+    assert.ok(
+      progress.some((line) => line.startsWith("warn: cannot write the final-gate report")),
+      "the write failure is warned about",
+    );
+    assert.equal(finalGateLine(result.finalGate).includes("report="), false);
+    const reportPath = path.join(repo, ".deus", "runs", runId, "final-gate.json");
+    assert.equal(fs.statSync(reportPath).isFile(), false, "no report file was written");
+  });
+
+  void it("prints no final gate line for a skipped gate", () => {
+    assert.equal(finalGateLine({ status: "skipped", reason: "head unchanged" }), "");
+    assert.equal(finalGateLine({ status: "skipped", reason: "no run baseline" }), "");
+    assert.equal(finalGateLine(undefined), "");
+  });
+
+  void it("marks the run and notes merged cards when the final gate fails", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const mergedId = addTask(board, teamId, "note merged");
+    const failedId = addTask(board, teamId, "note blocked");
+    const runId = "run-notefail";
+    let externalHead = "";
+    let index = 0;
+    const { executor } = fakeExecutor({
+      run: (input) => {
+        if (index++ === 0) {
+          fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8");
+          return;
+        }
+        throw new Error("task two boom");
+      },
+    });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, executor),
+      maxParallel: 1,
+      onProgress: onMergedOnce(() => {
+        externalHead = breakReadme(repo);
+      }),
+    });
+
+    assert.equal(result.merged, 1);
+    assert.equal(result.finalGate?.status, "failed");
+    if (result.finalGate?.status !== "failed") return;
+    assert.equal(result.finalGate.report, `.deus/runs/${runId}/final-gate.json`);
+
+    const record = loadTeamRun(repo, runId);
+    assert.equal(record?.finalGate?.status, "failed");
+    assert.equal(
+      record?.finalGate?.status === "failed" ? record.finalGate.report : undefined,
+      `.deus/runs/${runId}/final-gate.json`,
+    );
+
+    const events = board.humanMessages(mergedId, 3);
+    assert.equal(events.length, 1);
+    assert.equal(events[0]?.actor, "team");
+    const text = (events[0]?.payload as { text?: unknown } | undefined)?.text;
+    assert.equal(typeof text, "string");
+    if (typeof text !== "string") return;
+    assert.ok(text.includes("final gate failed"));
+    assert.ok(text.includes(`on ${externalHead.slice(0, 7)}`));
+    assert.ok(text.includes("report="));
+    assert.ok(text.length <= 500);
+    assert.deepEqual(humanNotes(board, mergedId), [text]);
+    assert.ok(
+      text.slice(0, 120).includes("report="),
+      "the report path stands where the board's 120-char view still shows it",
+    );
+    assert.equal(board.humanMessages(failedId, 3).length, 0);
+    assert.notEqual(
+      result.tasks.find((task) => task.boardTaskId === failedId)?.status,
+      "merged",
+    );
+  });
+
+  void it("keeps the final gate report path identical in the verdict, stdout and the note", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const mergedId = addTask(board, teamId, "same path");
+    const runId = "run-notepath";
+    const { executor } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, executor),
+      onProgress: onMergedOnce(() => {
+        breakReadme(repo);
+      }),
+    });
+
+    assert.equal(result.finalGate?.status, "failed");
+    if (result.finalGate?.status !== "failed") return;
+    const expected = finalGateReportPath(runId);
+    assert.equal(expected, `.deus/runs/${runId}/final-gate.json`);
+    assert.equal(result.finalGate.report, expected);
+    assert.ok(finalGateLine(result.finalGate).includes(expected));
+    const text = (board.humanMessages(mergedId, 3)[0]?.payload as { text?: unknown })
+      ?.text;
+    assert.equal(typeof text, "string");
+    assert.ok(typeof text === "string" && text.includes(expected));
+  });
+
+  void it("keeps the failed marker across a resume without a final gate", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "marker kept");
+    const before = git(repo, "rev-parse", "HEAD");
+    const runId = "run-markkept";
+    const first = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+    const failed = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, first.executor),
+      onProgress: onMergedOnce(() => {
+        breakReadme(repo);
+      }),
+    });
+    assert.equal(failed.finalGate?.status, "failed");
+    assert.equal(loadTeamRun(repo, runId)?.finalGate?.status, "failed");
+
+    // HEAD back at the run baseline: the resumed exit skips the gate, and
+    // the skip must not hide the failure the previous exit recorded.
+    git(repo, "reset", "--hard", "-q", before);
+    const second = fakeExecutor({ run: () => undefined });
+    const resumed = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, second.executor),
+      resume: true,
+    });
+
+    assert.equal(resumed.finalGate?.status, "skipped");
+    if (resumed.finalGate?.status !== "skipped") return;
+    assert.equal(resumed.finalGate.reason, "head unchanged");
+    const record = loadTeamRun(repo, runId);
+    assert.equal(record?.finalGate?.status, "failed");
+  });
+
+  void it("omits the note report link when the final gate report is missing", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const mergedId = addTask(board, teamId, "no report link");
+    const runId = "run-notenoreport";
+    // A directory where the report file belongs: rename onto it must fail.
+    fs.mkdirSync(path.join(repo, ".deus", "runs", runId, "final-gate.json"), {
+      recursive: true,
+    });
+    const { executor } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, executor),
+      onProgress: onMergedOnce(() => {
+        breakReadme(repo);
+      }),
+    });
+
+    assert.equal(result.finalGate?.status, "failed");
+    if (result.finalGate?.status !== "failed") return;
+    assert.equal(result.finalGate.report, undefined);
+    assert.equal(loadTeamRun(repo, runId)?.finalGate?.status, "failed");
+    const events = board.humanMessages(mergedId, 3);
+    assert.equal(events.length, 1);
+    const text = (events[0]?.payload as { text?: unknown } | undefined)?.text;
+    assert.equal(typeof text, "string");
+    if (typeof text !== "string") return;
+    assert.ok(text.includes("final gate failed"));
+    assert.equal(text.includes("report="), false);
+    assert.equal(text.includes("Report:"), false);
+  });
+
+  void it("warns about the failed final gate on resume", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    addTask(board, teamId, "warn on resume");
+    const runId = "run-resumewarn";
+    let externalHead = "";
+    const first = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+    const failed = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, first.executor),
+      onProgress: onMergedOnce(() => {
+        externalHead = breakReadme(repo);
+      }),
+    });
+    assert.equal(failed.finalGate?.status, "failed");
+
+    const progress: string[] = [];
+    const second = fakeExecutor({ run: () => undefined });
+    const resumed = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, second.executor),
+      resume: true,
+      onProgress: (line) => progress.push(line),
+    });
+
+    assert.equal(resumed.finalGate?.status, "failed");
+    const warning = progress.find((line) => line.includes("failed its final gate"));
+    assert.ok(warning, "the resumed run warns about the recorded failure");
+    assert.ok(warning?.includes(externalHead.slice(0, 7)));
+    assert.ok(warning?.includes("the next exit checks the tree again"));
+  });
+
+  void it("checks again with the final gate on a second resume with a changed HEAD", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const mergedId = addTask(board, teamId, "check again");
+    const runId = "run-checkagain";
+    let externalHead = "";
+    const first = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+    const failed = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, first.executor),
+      onProgress: onMergedOnce(() => {
+        externalHead = breakReadme(repo);
+      }),
+    });
+    assert.equal(failed.finalGate?.status, "failed");
+    assert.equal(board.humanMessages(mergedId, 10).length, 1);
+
+    const second = fakeExecutor({ run: () => undefined });
+    const resumedOnce = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, second.executor),
+      resume: true,
+    });
+    assert.equal(resumedOnce.finalGate?.status, "failed");
+    assert.equal(board.humanMessages(mergedId, 10).length, 2);
+
+    const third = fakeExecutor({ run: () => undefined });
+    const resumedTwice = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, third.executor),
+      resume: true,
+    });
+    assert.equal(resumedTwice.finalGate?.status, "failed");
+    assert.equal(teamExitCode(resumedTwice), 1);
+    const events = board.humanMessages(mergedId, 10);
+    assert.equal(events.length, 3, "every failed exit notes again; no already-reported state");
+    for (const event of events) {
+      const text = (event.payload as { text?: unknown }).text;
+      assert.ok(typeof text === "string" && text.includes("final gate failed"));
+      assert.ok(typeof text === "string" && text.includes(externalHead.slice(0, 7)));
+    }
+  });
+
+  void it("leaves no final gate note on a passing run", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const mergedId = addTask(board, teamId, "passing note");
+    const runId = "run-notepass";
+    const { executor } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+
+    const result = await runCodingTeam(
+      {} as OpenCodeClient,
+      board,
+      teamOptions(repo, teamId, runId, executor),
+    );
+
+    assert.equal(result.finalGate?.status, "passed");
+    assert.equal(loadTeamRun(repo, runId)?.finalGate?.status, "passed");
+    assert.equal(board.humanMessages(mergedId, 3).length, 0);
+  });
+
+  void it("keeps the final gate marker skipped without a previous failure", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const mergedId = addTask(board, teamId, "skipped note");
+    const runId = "run-noteskip";
+    const controller = new AbortController();
+    const { executor } = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, executor),
+      signal: controller.signal,
+      onProgress: onMergedOnce(() => controller.abort()),
+    });
+
+    assert.equal(result.merged, 1);
+    assert.equal(result.finalGate?.status, "skipped");
+    assert.equal(loadTeamRun(repo, runId)?.finalGate?.status, "skipped");
+    assert.equal(board.humanMessages(mergedId, 3).length, 0);
   });
 
   void it("refuses a checkpoint whose appliedUsageKeys is not an array of strings", () => {

@@ -47,6 +47,15 @@ import {
   type LeadAdvisor,
   type LeadDecision,
 } from "./lead.ts";
+import {
+  buildFinalGateReport,
+  finalGateDecision,
+  headMovedDuringGate,
+  nextFinalGate,
+  verdictOf,
+  writeFinalGateReport,
+  type FinalGateVerdict,
+} from "./final-gate.ts";
 import { acquireProjectLock, clearCrashMarker, readCrashMarker } from "./lock.ts";
 import { assertModelRef, resolveStepModel, type ModelProfile } from "./model.ts";
 import type { PermissionPolicy } from "./permissions.ts";
@@ -61,7 +70,7 @@ import {
   type AgentPolicies,
   type AgentUsage,
 } from "./registry.ts";
-import { recordStepSession } from "./sessions.ts";
+import { readRunBaseline, recordStepSession, writeRunBaseline } from "./sessions.ts";
 import {
   loadTeamRun,
   writeTeamRecord,
@@ -180,9 +189,14 @@ export interface TaskRunResult {
 
 /** 0 — everything done, 2 — work left for a human, 1 — infrastructure error. */
 export function teamExitCode(result: TeamRunResult): number {
+  if (result.finalGate?.status === "failed") return 1;
   if (result.errors > 0) return 1;
   // A cost cap is a runner-side stop, like the pipeline's own cap.
   if (result.costCapped) return 1;
+  // An unverified tree is work left, but only after the runner's own errors.
+  if (result.finalGate?.status === "skipped" && result.finalGate.reason !== "head unchanged") {
+    return 2;
+  }
   if (result.review + result.blocked > 0) return 2;
   // An interrupted run did not finish the queue: that is work left, not success.
   if (result.tasks.some((task) => task.reason === "interrupted")) return 2;
@@ -215,6 +229,8 @@ export interface TeamRunResult {
   costKnown: boolean;
   /** The run stopped because it reached `maxCost`. */
   costCapped: boolean;
+  /** Verdict of the final gate on the exit tree; filled by the runner on exit. */
+  finalGate?: FinalGateVerdict;
   cost: number;
 }
 
@@ -2849,6 +2865,13 @@ export async function runCodingTeam(
         `resume ${options.runId}: model ${options.model} (checkpoint recorded ${resumeRecord.model})`,
       );
     }
+    const resumedGate = resumeRecord?.finalGate;
+    if (resumedGate?.status === "failed") {
+      options.onProgress?.(
+        `warn: run ${options.runId} failed its final gate on ${resumedGate.head.slice(0, 7)}; ` +
+          `the next exit checks the tree again`,
+      );
+    }
   }
 
   // Agent budgets are per run, so a resumed attempt must continue its counts,
@@ -2954,12 +2977,22 @@ export async function runCodingTeam(
       durationMs: 0,
       warnings: ["run was interrupted before baseline"],
     };
+    // The final gate is judged against the run's persisted baseline;
+    // `baselineBox` moves with merges and the resume-start baseline may
+    // already be red. On resume the recorded baseline is only read, never
+    // recomputed for the final gate.
+    let baselineHead: string | undefined;
+    let runBaseline =
+      options.resume === true ? readRunBaseline(projectDir, options.runId) : undefined;
     if (!options.signal?.aborted) {
       const prepared = prepareWorkdir(projectDir, `baseline-${short}`, true);
       if (!prepared.worktree) {
         throw new TeamError("not_git", "--team-run needs a git repository with a checked-out branch");
       }
       try {
+        // HEAD of the already-created baseline worktree (detached), before
+        // its removal: the same commit the baseline checks ran on.
+        baselineHead = revParse(prepared.workDir, "HEAD") ?? prepared.baseCommit;
         const current = await runGate(options.checks, prepared.workDir, {
           signal: options.signal,
         });
@@ -2968,6 +3001,16 @@ export async function runCodingTeam(
         }
         baseline = applyBaseline(undefined, current);
         options.onProgress?.(`baseline: ${baseline.status}`);
+        if (options.resume !== true && baselineHead !== undefined) {
+          runBaseline = { head: baselineHead, gate: baseline };
+          try {
+            writeRunBaseline(projectDir, options.runId, runBaseline);
+          } catch (error) {
+            options.onProgress?.(
+              `warn: cannot record the run baseline: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+        }
       } finally {
         removeWorkdir(projectDir, prepared.workDir);
       }
@@ -3129,6 +3172,9 @@ export async function runCodingTeam(
     // status, this checkpoint is what `--resume` reads and a human inspects.
     // A broken checkpoint is a warning, not a reason to lose finished merges.
     const previousTasks = resumeRecord?.tasks ?? [];
+    // The marker is the last verdict that really ran: a skip on this exit
+    // (or a running checkpoint mid-run) never hides an earlier failure.
+    let lastFinalGate = resumeRecord?.finalGate;
     let recordWarning = false;
     const persistRun = (
       forced?: TeamRunStatus,
@@ -3155,6 +3201,7 @@ export async function runCodingTeam(
       const status =
         forced ?? recordStatus(tasks, summary, options.signal?.aborted === true);
       const now = new Date().toISOString();
+      const marker = nextFinalGate(lastFinalGate, final?.finalGate);
       try {
         writeTeamRecord(projectDir, {
           version: 1,
@@ -3170,7 +3217,9 @@ export async function runCodingTeam(
           tasks,
           summary,
           agentUsage: { ...agentUsage },
+          finalGate: marker,
         });
+        lastFinalGate = marker;
         return { ok: true };
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -3535,6 +3584,95 @@ export async function runCodingTeam(
       return task;
     });
 
+    // Final gate on the exit tree, judged against the run's original
+    // baseline (`runBaseline`), not the post-merge `baselineBox` that moves
+    // with merges. It never moves HEAD and never rolls a merge back.
+    const headAtExit = revParse(projectDir, "HEAD");
+    const decision = finalGateDecision({
+      baseline: runBaseline,
+      head: headAtExit,
+      aborted: options.signal?.aborted === true,
+    });
+    let finalGate: FinalGateVerdict;
+    let gate: GateResult | undefined;
+    if (!decision.run) {
+      finalGate = { status: "skipped", reason: decision.reason };
+    } else {
+      const persisted = runBaseline!; // decision.run guarantees a baseline
+      try {
+        gate = await gateAtHead(deps, persisted.gate);
+        const headAfter = revParse(projectDir, "HEAD");
+        if (gate.aborted === true) {
+          finalGate = { status: "skipped", reason: "run interrupted" };
+        } else if (headMovedDuringGate(decision.head, headAfter)) {
+          options.onProgress?.(
+            "warn: HEAD moved during the final gate; the next resume will check again",
+          );
+          finalGate = { status: "skipped", reason: "head moved during gate" };
+        } else {
+          finalGate = verdictOf(gate, persisted.head, decision.head);
+        }
+      } catch (error) {
+        const crashError = `final gate crashed: ${
+          error instanceof Error ? error.message : String(error)
+        }`;
+        gate = { status: "failed", checks: [], durationMs: 0, error: crashError };
+        finalGate = {
+          status: "failed",
+          baselineHead: persisted.head,
+          head: decision.head,
+          error: crashError,
+          failedChecks: [],
+        };
+      }
+    }
+
+    // Full report artifact, only when the gate really ran (pass or fail).
+    // A write failure warns and keeps the verdict/exit code untouched.
+    if ((finalGate.status === "passed" || finalGate.status === "failed") && gate !== undefined) {
+      const { baselineHead, head } = finalGate;
+      let rangeWarning: string | undefined;
+      let commits: string[] = [];
+      let files: string[] = [];
+      // `listFiles` returns [] on any git failure, indistinguishable from an
+      // empty range, so the range is gated on revParse/isAncestor first.
+      const from = revParse(projectDir, baselineHead);
+      const to = revParse(projectDir, head);
+      if (from === undefined || to === undefined || !isAncestor(projectDir, baselineHead, head)) {
+        rangeWarning = "cannot read the baseline..HEAD range";
+      } else {
+        commits = listFiles(projectDir, ["log", "--oneline", `${baselineHead}..${head}`]);
+        files = listFiles(projectDir, ["diff", "--name-only", baselineHead, head]);
+        if (from !== to && commits.length === 0) {
+          rangeWarning = "cannot read the baseline..HEAD range";
+          commits = [];
+          files = [];
+        }
+      }
+      try {
+        const written = writeFinalGateReport(
+          projectDir,
+          options.runId,
+          buildFinalGateReport({
+            verdict: finalGate,
+            gate,
+            mergedCards: mergedTaskRecords(previousTasks, results).filter(
+              (task) => task.status === "merged",
+            ),
+            range: { from: baselineHead, to: head, commits, files },
+            rangeWarning,
+          }),
+        );
+        finalGate = { ...finalGate, report: written.relative };
+      } catch (error) {
+        options.onProgress?.(
+          `warn: cannot write the final-gate report: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+
     const final: TeamRunResult = {
       runId: options.runId,
       tasks: list,
@@ -3551,9 +3689,34 @@ export async function runCodingTeam(
       leadCostKnown,
       costKnown: runCostKnown(),
       costCapped: budgetStopped,
+      finalGate,
     };
     // The final queue count is only known here, after the loop.
     persistRun(undefined, final);
+    if (finalGate.status === "failed") {
+      // Every merged card of the run carries the failure where a human looks
+      // (`--board`, `humanNotes`): the report path stands before the error
+      // because both readers clip from the head. A note that cannot be
+      // written warns; it never takes the marker, the report or exit 1 away,
+      // and one card's failure does not skip the others.
+      let note =
+        `final gate failed on ${finalGate.head.slice(0, 7)}` +
+        (finalGate.report !== undefined ? `; report=${finalGate.report}` : "") +
+        `; ${finalGate.error.slice(0, 300)}`;
+      note = note.slice(0, 500);
+      for (const task of mergedTaskRecords(previousTasks, results)) {
+        if (task.status !== "merged") continue;
+        try {
+          board.addHumanMessage(task.boardTaskId, actor, note);
+        } catch (error) {
+          options.onProgress?.(
+            `warn: cannot note ${task.boardTaskId}: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        }
+      }
+    }
     return final;
   } finally {
     try {
