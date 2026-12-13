@@ -66,6 +66,8 @@
 | Документ | Назначение / Содержание | Когда читать агенту (Триггер) |
 |---|---|---|
 | `SPEC.md`, `PLAN.md` в корне | Активной задачи нет: доска (phase 1 → 2a → 2b → 2c), follow-ups, fan-out режим A, fan-out режим B, fan-out режим C1 и доска шаг 4 (финальный гейт) закрыты и архивированы; следующий кандидат не выбран | Перед новой задачей |
+| [BACKLOG.md](BACKLOG.md) | Текущее состояние и планы (проекция из tasks/) | «Что сейчас в работе», старт задачи |
+| [knowledge/INDEX.md](knowledge/INDEX.md) | Разобранные уроки и грабли | Странное поведение, «почему так» |
 | [tasks/2026-12-07-board-phase1/](tasks/2026-12-07-board-phase1/) | Закрытая phase 1 board core: граф, заметки, awaiting_spec, schema v6, C9 evidence | История решений по доске |
 | [tasks/2026-12-07-board-phase2a/](tasks/2026-12-07-board-phase2a/) | Закрытый этап 2a: schema v7, card.json, planning, staging; evidence C1–C12 | История решений по mini-stack |
 | [tasks/2026-12-07-board-phase2b/](tasks/2026-12-07-board-phase2b/) | Закрытый этап 2b: lock+CAS, implementing, resume, cancel, external merge; evidence C1–C13 | История решений по mini-stack |
