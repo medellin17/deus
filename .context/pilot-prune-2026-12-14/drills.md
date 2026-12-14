@@ -497,3 +497,62 @@ git -C $FIX status --porcelain   # пусто, EXIT:0 (worktree не трону�
 
 **Вердикт: H4-team PASS.** Фикстура `$BASE` удалена после фиксации этого файла; репо deus кодом не тронут (этот файл — единственный новый, uncommitted до оркестратора).
 
+## RB1
+
+Карточка: PLAN.md:1056-1085. Type: exploratory, свежая сессия. Форма — одна:
+merge-симуляция в disposable worktree (merge пилотной ветки в main-tip → `npm test` →
+`revert -m 1` → `npm test` → дерево == main-tip по `src/`); конфликт = провал drill,
+по ходу не чинить. Модель исполнителя: `opencode-go/muse-ember-1.1-free`. Push нет.
+
+## Вердикт: PASS, ≤30 мин (цель §6 выполнена)
+
+Merge exit 0 без конфликта; `npm test` после merge exit 0 (1661 pass); revert `-m 1`
+exit 0 без конфликта; `npm test` после revert exit 0 (1572 pass); `git diff <main-tip> -- src/`
+пуст (0 байт). Суммарно setup→diff 147 с (2 мин 27 с) ≪ 30 мин.
+
+## Pre-hash (записан в `merge-ledger.md` секцию RB1 ДО drill)
+
+| Поле | Значение |
+|---|---|
+| Основная ветка | `master` (ветки `main` в этом репо нет; «main-tip» карточки = фактический tip `master`) |
+| main-tip (`git rev-parse master` до drill) | `51f868760198ac3277476228a4f0f2f5d84cb98c` (`51f8687 docs(pilot): CP2 ADR confirmed, options O1/O2`) — совпал с ожидаемым на входе RB1, сдвига нет |
+| Pilot tip (`git rev-parse pilot/prune-2026-12-14`) | `615aeee7dfd25703ca4e2badf4547eb07c6b1fdd` |
+| Кап CP3 | wave-коммитов ≤10 (кодовых 9: I1, I2, I2fix, I3, I4, I6, I7, I8, I8fix); forecast 2×`npm test` + merge/revert ≪30 мин |
+
+## Disposable (создан и удалён в этом drill)
+
+- `TMP=$(mktemp -d /tmp/rb1-drill-XXXXXX)` → `/tmp/rb1-drill-AngyIM` (записан путь; каталог удалён cleanup-ом, см. ниже).
+- Setup: 2026-12-14T22:31:20Z → 2026-12-14T22:31:20Z (гранулярность секунд).
+  - `git worktree add --detach /tmp/rb1-drill-AngyIM/rollback-drill 51f868760198ac3277476228a4f0f2f5d84cb98c` → exit 0, `HEAD is now at 51f8687`.
+  - `ln -s /mnt/disk-e/vibecoding/Project-Systems/deus/node_modules /tmp/rb1-drill-AngyIM/rollback-drill/node_modules` → exit 0 (симлинк; в disposable `git status` показывал `?? node_modules` — ожидаемо, в коммиты drill не вошёл).
+  - Disposable HEAD после setup: `51f868760198ac3277476228a4f0f2f5d84cb98c`, дерево чистое кроме `node_modules`.
+
+## Стадии (UTC ISO start/end; все git-команды — `git -C /tmp/rb1-drill-AngyIM/rollback-drill`)
+
+| Стадия | Start UTC | End UTC | Команда | Exit | Результат / хеш |
+|---|---|---|---|---|---|
+| а) merge | 2026-12-14T22:31:23Z | 2026-12-14T22:31:23Z | `git merge --no-ff pilot/prune-2026-12-14` | 0 | Merge made by 'ort' strategy, 26 files changed, 6000 insertions(+), 4 deletions(-); конфликта нет. Merge-коммит: `9635749acd44d9072d986fdb878eb5895bb36653` (`Merge branch 'pilot/prune-2026-12-14' into HEAD`) |
+| б) test после merge | 2026-12-14T22:31:26Z | 2026-12-14T22:32:32Z | `npm test` в disposable (`npm --prefix <disposable> test`, полный прогон) | 0 | tests 1661 / pass 1661 / fail 0 / cancelled 0 / skipped 0 / todo 0 (duration_ms 65748.858323 в логе прогона) |
+| в) revert | 2026-12-14T22:32:39Z | 2026-12-14T22:32:39Z | `git revert -m 1 --no-edit HEAD` | 0 | `Revert "Merge branch 'pilot/prune-2026-12-14' into HEAD"`, 26 files changed, 4 insertions(+), 6000 deletions(-); конфликта нет. Revert-коммит: `5dca58c2ea0ebbf23df9204145a2e383856c21b3` |
+| г) test после revert | 2026-12-14T22:32:41Z | 2026-12-14T22:33:43Z | `npm test` в disposable (полный прогон) | 0 | tests 1572 / pass 1572 / fail 0 / cancelled 0 / skipped 0 / todo 0 (duration_ms 61800.919718 в логе прогона) — счётчик master-базы (1572 = 1661 − 89 пилотных тестов) |
+| д) diff vs tip | 2026-12-14T22:33:47Z | 2026-12-14T22:33:47Z | `git diff 51f868760198ac3277476228a4f0f2f5d84cb98c -- src/` | 0 | Вывод пуст, 0 байт — финишное дерево == main-tip по `src/`. Общий `git diff <main-tip> --stat` тоже пуст (exit 0): revert `-m 1` вернул всё дерево, не только `src/` |
+
+Хеши merge (`9635749…`) и revert (`5dca58c…`) существовали только в disposable
+(detached HEAD): в ветках `master`/`pilot/prune-2026-12-14` их нет и не было —
+они живут только в этой evidence-записи. Логи `npm test` лежали внутри `$TMP`
+и удалены вместе с ним при cleanup; числа pass/fail зафиксированы выше из хвостов логов.
+
+## Время и исход
+
+- Setup start → diff end: 2026-12-14T22:31:20Z → 2026-12-14T22:33:47Z = **147 с (2 мин 27 с)**.
+- Собственно drill (merge start → diff end): 2026-12-14T22:31:23Z → 2026-12-14T22:33:47Z = 144 с.
+- Cleanup: 2026-12-14T22:33:54Z → 2026-12-14T22:33:54Z.
+- **Исход: суммарно ≤30 мин — цель §6 выполнена** (категории «30 мин–2 ч» и «>2 ч или конфликт» не наступили: ни конфликта, ни превышения времени нет).
+
+## Cleanup и неизменность основного дерева
+
+- Из основного чекаута: `git worktree remove --force /tmp/rb1-drill-AngyIM/rollback-drill` → exit 0; `rm -rf /tmp/rb1-drill-AngyIM` → exit 0; `test ! -e /tmp/rb1-drill-AngyIM` → exit 0 (`TMP_GONE`).
+- `git worktree list` после cleanup: disposable отсутствует; остался основной чекаут deus (`615aeee [pilot/prune-2026-12-14]`) и предсуществующие чужие worktree вне задачи RB1 (ai-data-extraction benchmark_tasks, были в списке до drill, drill их не трогал).
+- Основной чекаут / `master` / пилотная ветка drill-ом не изменены: `HEAD`=`615aeee7dfd25703ca4e2badf4547eb07c6b1fdd`, `master`=`51f868760198ac3277476228a4f0f2f5d84cb98c`, `pilot/prune-2026-12-14`=`615aeee7dfd25703ca4e2badf4547eb07c6b1fdd` до и после drill тождественны. Чужие незакоммиченные `M BACKLOG.md`, `M knowledge/patterns.md`, `?? RESEARCH-CONDUCTOR-OPENCODE.md` не тронуты (в disposable их нет: worktree от tip чистый).
+- Единственные записи RB1 в основном дереве — этот раздел `drills.md` и секция RB1 pre-hash в `merge-ledger.md` (evidence-коммит на пилотной ветке — отдельным шагом после drill).
+
