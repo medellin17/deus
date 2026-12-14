@@ -23,14 +23,14 @@
 | [src/v2/docs/permissions.md](src/v2/docs/permissions.md) | Permission-политика и границы доверия (не песочница) | Настраиваешь права агентов |
 | [src/v2/docs/agents.md](src/v2/docs/agents.md) | Реестр агентов: frontmatter, `workspace`, `budget`, пять ролей stack | Правишь агентов или роли |
 | [src/v2/docs/board.md](src/v2/docs/board.md) | Доска задач: статусы, CLI, stack-карточки, `--board-graph` | Работаешь с доской или карточками |
-| [src/v2/docs/team.md](src/v2/docs/team.md) | Команда: worktree/gate/merge, resume, цикл доработки, авто-лид | Запускаешь team или решаешь `review`/`blocked` |
+| [src/v2/docs/team.md](src/v2/docs/team.md) | Команда: worktree/gate/merge, resume, цикл доработки, авто-лид, очистка `--prune` | Запускаешь team или решаешь `review`/`blocked` |
 | [src/v2/docs/swarm.md](src/v2/docs/swarm.md) | Swarm: bounded read-only investigation, лимиты, артефакты | Запускаешь исследование без правок |
 | [src/v2/docs/wake.md](src/v2/docs/wake.md) | Пробуждения и сообщения в сессию: outbox, стоимость, доставка | Настраиваешь wake или follow-up |
 | [src/v2/docs/operations.md](src/v2/docs/operations.md) | Чекпоинты/артефакты, модель и стоимость, границы доверия, ограничения, тесты | Разбираешь артефакты, стоимость или ограничения |
 | [src/v2/docs/files.md](src/v2/docs/files.md) | Карта исходников `src/v2/*.ts` | Ищешь модуль по функции |
 | [invariants/runtime.md](invariants/runtime.md) | Runtime-табу: R1–R3b, P1b | Меняешь runtime, gate, cost или wake |
 | [invariants/stack.md](invariants/stack.md) | Stack-orchestration табу C0–C6, C12–C14, C22 | Меняешь stack, планировщик или карточки |
-| [invariants/team.md](invariants/team.md) | Team/board табу C7, C8, C15, C16, C18 (финальный гейт), C21 (crash-guard partial-набора) | Меняешь team или доску |
+| [invariants/team.md](invariants/team.md) | Team/board табу C7, C8, C15, C16, C18 (финальный гейт), C21 (crash-guard partial-набора), C23 (prune) | Меняешь team или доску |
 | [invariants/swarm.md](invariants/swarm.md) | Swarm-табу C9 | Меняешь swarm |
 | [invariants/pipelines.md](invariants/pipelines.md) | Pipeline agents, verification gate и mission contract (auto) C10–C12 | Меняешь `pipelineAgents`, gate-контракт или mission-контракт/auto-гейт |
 | [invariants/fanout.md](invariants/fanout.md) | Fan-out-табу C17/C19/C20 | Меняешь fan-out |

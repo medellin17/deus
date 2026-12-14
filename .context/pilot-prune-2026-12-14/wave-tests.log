@@ -516,3 +516,107 @@ Defect code по verifier: README.md:85-86 «её отсутствие норм�
 $ rg -n -- "--prune" src/v2/README.md → exit 0 (10 совпадений, ≥3)
 $ npm run typecheck → exit 0
 $ sha256sum .context/pilot-prune-2026-12-14/mission.json → 038a6b2e2f766c86698f93c345667736c08504322f9611114d668ce03d3960c0 (совпал с CP3)
+
+вызов: карточка CL1, модель opencode-go/muse-ember-1.1-free
+## CL1 — Acceptance ledger A1–A5 с evidence (2026-12-15)
+$ git worktree list --porcelain (A1, до) → exit 0
+worktree /mnt/disk-e/vibecoding/Project-Systems/deus
+HEAD 93d4605c77b2805441bb59ce5d72b6824f8215a2
+branch refs/heads/pilot/prune-2026-12-14
+
+worktree /mnt/disk-e/vibecoding/Projects/ai-data-extraction-work/benchmark_tasks/task-01/base
+HEAD d6853df3f331f52cd054b4d99228659948e266d9
+detached
+
+worktree /mnt/disk-e/vibecoding/Projects/ai-data-extraction-work/benchmark_tasks/task-04/base
+HEAD 92d6803121ffaeb16145e4e13178fc2e385f123c
+detached
+
+worktree /mnt/disk-e/vibecoding/Projects/ai-data-extraction-work/benchmark_tasks/task-07/base
+HEAD 3458420603fff14d3bad078ab2f34022dba78739
+detached
+
+worktree /mnt/disk-e/vibecoding/Projects/ai-data-extraction-work/benchmark_tasks/task-08/base
+HEAD d8a9ec679cce6f7e6951c36dbe6e5fe2c9e0fe62
+detached
+
+worktree /mnt/disk-e/vibecoding/Projects/ai-data-extraction-work/benchmark_tasks/task-09/base
+HEAD d8a9ec679cce6f7e6951c36dbe6e5fe2c9e0fe62
+detached
+
+worktree /mnt/disk-e/vibecoding/Projects/ai-data-extraction-work/benchmark_tasks/task-10/base
+HEAD b13c18457539201b053d02e3c6ded94e34bb7c8d
+detached
+
+worktree /mnt/disk-e/vibecoding/Projects/ai-data-extraction-work/benchmark_tasks/task-11/base
+HEAD d8a9ec679cce6f7e6951c36dbe6e5fe2c9e0fe62
+detached
+$ git branch --list 'deus/*' (A1, до) → exit 0 (пусто)
+$ npm run v2 -- --prune --dry-run → exit 0 (A1, cwd=deus, живой репозиторий)
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --prune --dry-run
+
+skipped|worktree|base|outside-worktree-root
+skipped|worktree|base|outside-worktree-root
+skipped|worktree|base|outside-worktree-root
+skipped|worktree|base|outside-worktree-root
+skipped|worktree|base|outside-worktree-root
+skipped|worktree|base|outside-worktree-root
+skipped|worktree|base|outside-worktree-root
+prune-token: 1797287941.3d9deb4e95edb4d1aa7c54fdcdfc0595bee2977597f81eedbf3c8fec544c2020
+$ git worktree list --porcelain (A1, после) → exit 0; diff до/после → exit 0 (пуст, 0 байт)
+$ git branch --list 'deus/*' (A1, после) → exit 0; diff до/после → exit 0 (пуст, 0 байт)
+A1 факт: кандидатов нет (worktree живого репо вне .deus/worktrees — skippedExtra outside-worktree-root ×7, веток deus/* нет); dry-run exit 0, токен выдан, дерево не изменено (diff пуст; git status до/после одинаков).
+
+Фикстура A2: временный git-проект вне репозитория (init -b master); доска создана CLI в фикстуре (--team-add --team-name fixture → team team-9553f448a10f; --board-task add --board-team fixture → task: bt-048b2f28fc17, --board-graph: [backlog], нефинальная).
+Манифест A2 (записан до prune-запусков; базисы: worktree mtime 2020-02-01, committer dates старых веток 2020-01-02 unix 1577923200, молодых 2026-12-15 unix 1797287978):
+| worktree t-old (attached deus/t-old, чистый) | объект мёртв | судьба: deleted |
+| worktree t-live-bt-048b2f28fc17 (attached deus/t-live, чистый) | basename содержит id backlog-задачи bt-048b2f28fc17 (prune.ts addBoardLiveKeys: id.includes(boardTaskId)) | судьба: protected |
+| branch deus/old-merged (старая, смержена в master) | — | судьба: deleted |
+| branch deus/old-unmerged (старая, не смержена) | — | судьба: skipped |
+| branch deus/young-merged (молодая смержена) | — | судьба: не кандидат |
+| branch deus/t-old, deus/t-live (tip = HEAD master, checked-out) | checked-out | судьба: остаются |
+Probe снимка до запусков (read-only buildPruneSnapshot): sourcesOk=true; entries branch deus/old-merged|1577923200000, deus/old-unmerged|1577923200000, deus/young-merged|1797287978000, worktree t-live-bt-048b2f28fc17|1580515200000, t-old|1580515200000; liveKey worktree:t-live-bt-048b2f28fc17; merged deus/old-merged, deus/young-merged; skippedExtra deus/t-live, deus/t-old checked-out.
+$ git worktree list --porcelain (A2, до) → exit 0 (main + t-old + t-live-bt-048b2f28fc17); git branch --list 'deus/*' (A2, до) → + deus/t-live, + deus/t-old, deus/young-merged, deus/old-merged, deus/old-unmerged
+$ npm run v2 -- --cwd <fixture> --prune --older-than 30d → exit 1 (A2, delete БЕЗ токена ДО валидного запуска)
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/cl1/fixture --prune --older-than 30d
+
+stderr: error: --prune-token is required to delete; run a dry-run first (--prune) and pass its prune-token
+$ снапшоты после delete без токена ≡ до (diff worktree → exit 0, diff веток → exit 0; оба каталога worktree на месте) — всё цело
+$ npm run v2 -- --cwd <fixture> --prune --older-than 30d --dry-run → exit 0 (A2 dry-run)
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/cl1/fixture --prune --older-than 30d --dry-run
+
+branch|deus/old-merged|1577923200000|old
+worktree|t-old|1580515200000|old
+skipped|branch|deus/old-unmerged|unmerged
+skipped|branch|deus/t-live|checked-out
+skipped|branch|deus/t-old|checked-out
+prune-token: 1797288018.04e6ccefa3d9853e843b79195248ced43d4b8d88bafb9d103d11995c14d52905
+$ npm run v2 -- --cwd <fixture> --prune --older-than 30d --prune-token <токен из dry-run выше> → exit 0 (A2 delete)
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/cl1/fixture --prune --older-than 30d --prune-token 1797288018.04e6ccefa3d9853e843b79195248ced43d4b8d88bafb9d103d11995c14d52905
+
+branch|deus/old-merged|1577923200000|old
+worktree|t-old|1580515200000|old
+skipped|branch|deus/old-unmerged|unmerged
+skipped|branch|deus/t-live|checked-out
+skipped|branch|deus/t-old|checked-out
+deleted|worktree|t-old
+deleted|branch|deus/old-merged
+$ diff candidate-строк dry-run/delete → exit 0 (printed listed == dry-списку: branch|deus/old-merged|1577923200000|old, worktree|t-old|1580515200000|old)
+$ git worktree list --porcelain (A2, после) → exit 0 (main + t-live-bt-048b2f28fc17; t-old отсутствует)
+$ git branch --list 'deus/*' (A2, после) → + deus/t-live, deus/t-old, deus/young-merged, deus/old-unmerged (deus/old-merged отсутствует)
+Судьбы факт == манифесту: t-old deleted; deus/old-merged deleted; живой t-live-bt-048b2f28fc17 на месте (protected; probe после: liveKey тот же, sourcesOk=true); deus/old-unmerged skipped и на месте; deus/young-merged не кандидат и на месте; ветки deus/t-old/deus/t-live остались. Фикстура удалена после фиксации выводов.
+A3: ссылка на I7 — $ npm test → exit 0 (tests 1661, pass 1661, fail 0; раздел I7 выше) + RB1 merge-node в disposable → exit 0 (1661 pass, drills.md:509,535).
+A4: ссылка на I8 после INDEX-правки CL1 — $ rg -n -- "--prune" src/v2/README.md → exit 0 (10 строк); docs/invariants: src/v2/docs/team.md:245 «Очистка старых worktree и веток (--prune)», invariants/team.md:185 C23, SYSTEM_INVARIANTS.md:11 C23; INDEX.md — owner-directed docs fix вне mission workspace (указание владельца 2026-12-15 «доки проверь, что обновлены»): строка src/v2/docs/team.md += очистка --prune, строка invariants/team.md += C23 (prune); только эти 2 строки.
+A5: ссылка — a5-review.md (manual: true) + запись CP4 в drift.md:119-123 (подтверждено пользователем 2026-12-15).
+Перескан секретов после CL1-выводов — выполнен тем же паттерном, что I9 (a5-review.md §4); перечисление совпадений — в отчёте CL1 (в этот файл паттерн литералом не вписывается): значениями совпадения не являются.
+$ sha256sum .context/pilot-prune-2026-12-14/mission.json → exit 0
+038a6b2e2f766c86698f93c345667736c08504322f9611114d668ce03d3960c0  .context/pilot-prune-2026-12-14/mission.json
+  (совпал с CP3: 038a6b2e…3960c0)
