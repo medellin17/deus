@@ -88,6 +88,13 @@ import {
 } from "./wake.ts";
 import type { FinalGateVerdict } from "./final-gate.ts";
 import { loadRegistry, agentModel, agentPolicies } from "./registry.ts";
+import {
+  approvalPathFor,
+  loadMissionContract,
+  parseMissionBinding,
+  resolveMissionPath,
+  type MissionContract,
+} from "./mission.ts";
 import type { ApplyResult, PipelineStepDef, PlanStep, RunState } from "./types.ts";
 import { acquireProjectLock, RunBusyError } from "./lock.ts";
 import { prepareWorkdir, removeWorkdir } from "./worktree.ts";
@@ -101,6 +108,8 @@ export interface CliOptions {
   cwd: string;
   resume?: string;
   approveSpec: boolean;
+  mission?: string;
+  approveMission: boolean;
   model: string;
   modelExplicit: boolean;
   timeoutSeconds: number;
@@ -196,6 +205,8 @@ Options:
   --cwd <path>         Project directory (default: current directory)
   --resume <runId>     Resume a checkpointed run (--pipeline stack or --team-run)
   --approve-spec       Approve the current SPEC.md and resume a stack run
+  --mission <path>     Mission contract for the auto pipeline (relative to --cwd)
+  --approve-mission    Approve the current mission contract and resume an auto run
   --plan-only          Ask the planner for a plan and exit
   --from-plan <file>   Run a plan produced by --plan-only
   --board-from-plan <file>
@@ -270,6 +281,7 @@ function parseArgs(argv: string[]): CliOptions {
     pipelineExplicit: false,
     cwd: process.cwd(),
     approveSpec: false,
+    approveMission: false,
     model: DEFAULT_MODEL,
     modelExplicit: false,
     timeoutSeconds: DEFAULT_TIMEOUT_SECONDS,
@@ -327,6 +339,12 @@ function parseArgs(argv: string[]): CliOptions {
         break;
       case "--approve-spec":
         options.approveSpec = true;
+        break;
+      case "--mission":
+        options.mission = next();
+        break;
+      case "--approve-mission":
+        options.approveMission = true;
         break;
       case "--model":
         options.model = next();
@@ -603,6 +621,8 @@ function parseArgs(argv: string[]): CliOptions {
   }
   if (options.boardGraph) {
     const together: Array<[boolean, string]> = [
+      [options.mission !== undefined, "--mission"],
+      [options.approveMission, "--approve-mission"],
       [options.board, "--board"],
       [options.boardTask !== undefined, "--board-task"],
       [options.boardMessage !== undefined, "--board-message"],
@@ -625,6 +645,8 @@ function parseArgs(argv: string[]): CliOptions {
   }
   if (options.boardMessage !== undefined) {
     const together: Array<[boolean, string]> = [
+      [options.mission !== undefined, "--mission"],
+      [options.approveMission, "--approve-mission"],
       [options.board, "--board"],
       [options.boardTask !== undefined, "--board-task"],
       [options.teamRun, "--team-run"],
@@ -655,8 +677,16 @@ function parseArgs(argv: string[]): CliOptions {
   if (options.smoke && options.boardTask !== undefined) {
     throw new CliInputError("--smoke cannot be combined with --board-task");
   }
+  if (options.smoke && options.mission !== undefined) {
+    throw new CliInputError("--smoke cannot be combined with --mission");
+  }
+  if (options.smoke && options.approveMission) {
+    throw new CliInputError("--smoke cannot be combined with --approve-mission");
+  }
   if (options.boardTask !== undefined) {
     const together: Array<[boolean, string]> = [
+      [options.mission !== undefined, "--mission"],
+      [options.approveMission, "--approve-mission"],
       [options.wake, "--wake"],
       [options.wakeStatus, "--wake-status"],
       [options.wakeRegister !== undefined, "--wake-register"],
@@ -675,6 +705,8 @@ function parseArgs(argv: string[]): CliOptions {
   }
   if (options.teamRun) {
     const together: Array<[boolean, string]> = [
+      [options.mission !== undefined, "--mission"],
+      [options.approveMission, "--approve-mission"],
       [options.teamAdd === true, "--team-add"],
       [options.board, "--board"],
       [options.boardTask !== undefined, "--board-task"],
@@ -713,6 +745,8 @@ function parseArgs(argv: string[]): CliOptions {
   }
   if (options.boardFromPlan !== undefined) {
     const together: Array<[boolean, string]> = [
+      [options.mission !== undefined, "--mission"],
+      [options.approveMission, "--approve-mission"],
       [options.teamRun, "--team-run"],
       [options.teamAdd === true, "--team-add"],
       [options.board, "--board"],
@@ -758,6 +792,8 @@ function parseArgs(argv: string[]): CliOptions {
   }
   if (options.swarm) {
     const together: Array<[boolean, string]> = [
+      [options.mission !== undefined, "--mission"],
+      [options.approveMission, "--approve-mission"],
       [options.resume !== undefined, "--resume"],
       [options.approveSpec, "--approve-spec"],
       [options.teamRun, "--team-run"],
@@ -816,6 +852,32 @@ function parseArgs(argv: string[]): CliOptions {
   }
   if (options.approveSpec && !options.resume) {
     throw new CliInputError("--approve-spec requires --resume");
+  }
+  if (options.approveMission && !options.resume) {
+    throw new CliInputError("--approve-mission requires --resume");
+  }
+  {
+    const earlyMode =
+      options.smoke ||
+      options.swarm ||
+      options.teamRun ||
+      options.teamAdd === true ||
+      options.board ||
+      options.boardGraph ||
+      options.boardTask !== undefined ||
+      options.boardMessage !== undefined ||
+      options.boardFromPlan !== undefined ||
+      options.wake ||
+      options.wakeStatus ||
+      options.wakeRegister !== undefined ||
+      options.planOnly;
+    const explicitNonAuto = options.pipelineExplicit && options.pipeline !== "auto";
+    if (options.mission !== undefined && (earlyMode || explicitNonAuto)) {
+      throw new CliInputError("--mission is only valid with the auto pipeline");
+    }
+    if (options.approveMission && (earlyMode || explicitNonAuto)) {
+      throw new CliInputError("--approve-mission is only valid with the auto pipeline");
+    }
   }
   if (options.pipeline === "stack") {
     const together: Array<[boolean, string]> = [
@@ -1016,6 +1078,22 @@ export function stackExitCode(state: RunState, applyPending = false): number {
   return 1;
 }
 
+export function pipelineExitCode(state: RunState, mergePending = false): number {
+  if (state.status === "waiting") return 2;
+  if (state.status === "succeeded") return mergePending ? 2 : 0;
+  return 1;
+}
+
+export function missionResumeCommand(
+  state: RunState,
+  missionPath?: string,
+  cliPath = fileURLToPath(import.meta.url),
+): string {
+  const model = state.modelExplicit ? ` --model ${shellQuote(state.model)}` : "";
+  const mission = missionPath ? ` --mission ${shellQuote(missionPath)}` : "";
+  return `${shellQuote(process.execPath)} --import tsx ${shellQuote(cliPath)} --cwd ${shellQuote(state.projectDir)} --pipeline auto --resume ${shellQuote(state.runId)}${model}${mission} --approve-mission`;
+}
+
 export function stackResumeCommand(
   state: RunState,
   cliPath = fileURLToPath(import.meta.url),
@@ -1043,7 +1121,10 @@ function printApply(result: ApplyResult): void {
   log(`apply:    skipped (${result.reason ?? "unknown"})`);
 }
 
-export function printHumanResult(result: { runDir: string; state: RunState }): void {
+export function printHumanResult(
+  result: { runDir: string; state: RunState },
+  missionPath?: string,
+): void {
   const { state } = result;
   log("");
   log(`run:      ${state.runId}`);
@@ -1053,6 +1134,9 @@ export function printHumanResult(result: { runDir: string; state: RunState }): v
   log(`workdir:  ${state.workDir}`);
   log(`cost:     ${formatCost(state.cost, true, isRunCostKnown(state))}`);
   if (state.baseline) log(`baseline: ${state.baseline.status}`);
+  if (state.mission) {
+    log(`mission:  ${state.mission.id} v${state.mission.contractVersion} (${state.mission.hash.slice(0, 12)})`);
+  }
   if (state.stack) {
     log(`stack:    ${state.stack.phase}`);
     if (state.stack.phase !== "discover" && state.stack.phase !== "awaiting_spec") {
@@ -1098,6 +1182,9 @@ export function printHumanResult(result: { runDir: string; state: RunState }): v
     state.status !== "running"
   ) {
     log(`resume:   ${stackResumeCommand(state)}`);
+  }
+  if (state.mission && state.status === "waiting") {
+    log(`resume:   ${missionResumeCommand(state, missionPath)}`);
   }
   log(`artifacts: ${result.runDir}`);
   if (state.apply) printApply(state.apply);
@@ -2497,6 +2584,29 @@ async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number
 async function main(): Promise<void> {
   const options = parseArgs(process.argv.slice(2));
 
+  {
+    const earlyMode =
+      options.smoke ||
+      options.swarm ||
+      options.teamRun ||
+      options.teamAdd === true ||
+      options.board ||
+      options.boardGraph ||
+      options.boardTask !== undefined ||
+      options.boardMessage !== undefined ||
+      options.boardFromPlan !== undefined ||
+      options.wake ||
+      options.wakeStatus ||
+      options.wakeRegister !== undefined ||
+      options.planOnly;
+    if (options.mission !== undefined && earlyMode) {
+      throw new CliInputError("--mission is only valid with the auto pipeline");
+    }
+    if (options.approveMission && earlyMode) {
+      throw new CliInputError("--approve-mission is only valid with the auto pipeline");
+    }
+  }
+
   const controller = new AbortController();
   let signalCount = 0;
   const onSignal = (signal: string): void => {
@@ -2584,6 +2694,10 @@ async function main(): Promise<void> {
     throw new CliInputError("--plan-only cannot be used when deus.json selects the stack pipeline");
   }
 
+  if (options.planOnly && (options.mission !== undefined || config.mission !== undefined)) {
+    throw new CliInputError("--mission is not valid with --plan-only");
+  }
+
   if (options.planOnly) {
     process.exitCode = await runPlanOnly(options, projectDir, config, controller.signal);
     return;
@@ -2613,6 +2727,53 @@ async function main(): Promise<void> {
 
   if (options.approveSpec && pipelineName !== "stack") {
     throw new Error("--approve-spec is only valid for a stack pipeline resume");
+  }
+  if (options.mission !== undefined && pipelineName !== "auto") {
+    throw new Error("--mission is only valid for the auto pipeline");
+  }
+  if (options.approveMission && (pipelineName !== "auto" || !options.resume)) {
+    throw new Error("--approve-mission is only valid for an auto pipeline resume");
+  }
+
+  // Mission resolution/loading happens before service discovery: an invalid
+  // contract costs no session. The binding's safe-id is validated before any
+  // path is built from it.
+  let missionOption:
+    | {
+        contract: MissionContract;
+        hash: string;
+        filePath: string;
+        approvalPath: string;
+        approve: boolean;
+      }
+    | undefined;
+  let missionPath: string | undefined;
+  if (
+    pipelineName === "auto" &&
+    (options.mission !== undefined || config.mission !== undefined || state?.mission !== undefined)
+  ) {
+    const binding =
+      state?.mission !== undefined
+        ? parseMissionBinding(state.mission, path.join(runDirFor(projectDir, runId), "run.json"))
+        : undefined;
+    missionPath = resolveMissionPath(projectDir, {
+      cliPath: options.mission,
+      configMission: config.mission,
+      bindingId: binding?.id,
+    });
+    const loaded = loadMissionContract(missionPath);
+    if (binding && loaded.contract.id !== binding.id) {
+      throw new Error(
+        `mission id mismatch: binding "${binding.id}" does not match contract "${loaded.contract.id}" at ${missionPath}`,
+      );
+    }
+    missionOption = {
+      contract: loaded.contract,
+      hash: loaded.hash,
+      filePath: missionPath,
+      approvalPath: approvalPathFor(missionPath),
+      approve: options.approveMission,
+    };
   }
   if (pipelineName === "stack" && options.agent !== undefined) {
     throw new CliInputError("--pipeline stack cannot be combined with --agent");
@@ -2885,6 +3046,7 @@ async function main(): Promise<void> {
           baseline,
           planner,
           executor,
+          mission: missionOption,
           resume: state,
           signal: controller.signal,
           onProgress: printProgress,
@@ -2947,7 +3109,7 @@ async function main(): Promise<void> {
     }
   }
 
-  printHumanResult(result);
+  printHumanResult(result, missionPath);
 
   const appliedStatus = result.state.apply?.status;
   const safeToCleanup =
@@ -2982,11 +3144,7 @@ async function main(): Promise<void> {
   process.exitCode =
     pipelineName === "stack"
       ? stackExitCode(result.state, mergePending)
-      : result.state.status === "succeeded"
-        ? mergePending
-          ? 2
-          : 0
-        : 1;
+      : pipelineExitCode(result.state, mergePending);
 }
 
 /** True when this module is the program, not an import from a test. */

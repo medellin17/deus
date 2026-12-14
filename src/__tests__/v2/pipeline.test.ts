@@ -6,6 +6,11 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 
 import {
+  loadMissionContract,
+  readApprovalFile,
+  writeApprovalFile,
+} from "../../v2/mission.ts";
+import {
   isRunCostKnown,
   loadRunState,
   runDirFor,
@@ -74,6 +79,7 @@ function failed(input: ExecutorInput, error: string): StepExecution {
 
 class FakeExecutor implements Executor {
   readonly prompts: string[] = [];
+  readonly inputs: ExecutorInput[] = [];
   calls: string[] = [];
   private readonly behavior: (
     input: ExecutorInput,
@@ -87,6 +93,7 @@ class FakeExecutor implements Executor {
   async run(input: ExecutorInput): Promise<StepExecution> {
     this.calls.push(input.step.id);
     this.prompts.push(input.prompt);
+    this.inputs.push(input);
     return this.behavior(input, this.calls.length);
   }
 }
@@ -857,6 +864,541 @@ void describe("runPipeline", () => {
 
     assert.equal(second.state.status, "succeeded");
     assert.deepEqual(secondExecutor.calls, ["one", "two"]);
+  });
+});
+
+void describe("mission gate in runPipeline", () => {
+  const HOLD = "b".repeat(64);
+
+  function missionObj(assumptions: unknown[] = [
+    { id: "S2", text: "Node 20+", status: "verified", load_bearing: false, evidence: "package.json engines" },
+  ]): Record<string, unknown> {
+    return {
+      schemaVersion: 1,
+      id: "m1",
+      title: "Mission title",
+      goal: "Goal",
+      non_goals: [],
+      invariants: ["invariant one"],
+      acceptance: [{ id: "A1", check: "npm test", evidence: "exit 0" }],
+      assumptions,
+      budgets: { max_cost_usd: 1, max_hours: 1, max_attempts_per_task: 1, max_tasks: 1, max_waves: 1 },
+      decision_rights: { human: ["goal"], agent: ["implementation"] },
+      deviation_policy: { D1: "continue_and_log", D2: "continue_and_log_and_recheck", D3: "checkpoint", D4: "stop" },
+      checkpoints: ["before_first_change"],
+      protected_surfaces: [".git"],
+      workspace: { allow: ["src/**"] },
+    };
+  }
+
+  function setupMission(dir: string, assumptions?: unknown[]) {
+    const missionDir = path.join(dir, ".deus", "missions", "m1");
+    fs.mkdirSync(missionDir, { recursive: true });
+    const filePath = path.join(missionDir, "mission.json");
+    const approvalPath = path.join(missionDir, "mission.approval.json");
+    const write = (obj: Record<string, unknown>, indent = 2): void => {
+      fs.writeFileSync(filePath, `${JSON.stringify(obj, null, indent)}\n`, "utf-8");
+    };
+    write(missionObj(assumptions));
+    const loaded = () => loadMissionContract(filePath);
+    const option = (approve: boolean, overrides: Partial<RunPipelineOptions["mission"] & object> = {}) => {
+      const l = loaded();
+      return { contract: l.contract, hash: l.hash, filePath, approvalPath, approve, ...overrides };
+    };
+    return { filePath, approvalPath, write, loaded, option };
+  }
+
+  function writeResume(
+    dir: string,
+    mission: unknown,
+    extra: Partial<RunState> = {},
+  ): RunState {
+    const now = new Date().toISOString();
+    const state = {
+      version: 1,
+      runId: "run-test",
+      projectDir: dir,
+      workDir: dir,
+      worktree: false,
+      pipeline: "test",
+      task: "fix the bug",
+      model: "opencode-go/deepseek-v4.1-flash#max",
+      status: "waiting",
+      steps: [],
+      createdAt: now,
+      updatedAt: now,
+      ...(mission !== undefined ? { mission } : {}),
+      ...extra,
+    } as unknown as RunState;
+    const runDir = runDirFor(dir, "run-test");
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(path.join(runDir, "run.json"), JSON.stringify(state), "utf-8");
+    return loadRunState(dir, "run-test");
+  }
+
+  const oneStep: PipelineStepDef[] = [{ id: "one", agent: "a", task: "First" }];
+
+  void it("fresh run without approval: 0 executor calls, waiting, v0 binding saved, no approval file", async () => {
+    const dir = tempDir();
+    const m = setupMission(dir);
+    const executor = new FakeExecutor((input) => ok(input, "out"));
+    const result = await runPipeline(
+      baseOptions(oneStep, executor, { projectDir: dir, workDir: dir, mission: m.option(false) }),
+    );
+    assert.equal(result.state.status, "waiting");
+    assert.match(result.state.error ?? "", /unapproved/);
+    assert.match(result.state.error ?? "", /--approve-mission/);
+    assert.deepEqual(executor.calls, []);
+    assert.equal(fs.existsSync(m.approvalPath), false);
+    const persisted = loadRunState(dir, "run-test");
+    assert.deepEqual(persisted.mission, {
+      id: "m1", schemaVersion: 1, contractVersion: 0, hash: m.loaded().hash,
+    });
+  });
+
+  void it("resume with approve: approval v1 + binding v1, planner called", async () => {
+    const dir = tempDir();
+    const m = setupMission(dir);
+    const plan = {
+      goal: "do it",
+      steps: [{ id: "check", agent: "build", mode: "analyze", task: "review" }],
+    };
+    const plannerOpts = {
+      projectDir: dir, workDir: dir, pipeline: "auto",
+      planner: { agents: [{ name: "build" }, { name: "plan" }] },
+    };
+    const firstExecutor = new FakeExecutor((input) => ok(input, "out"));
+    const first = await runPipeline(
+      baseOptions([], firstExecutor, { ...plannerOpts, mission: m.option(false) }),
+    );
+    assert.equal(first.state.status, "waiting");
+    assert.deepEqual(firstExecutor.calls, []);
+
+    const executor = new FakeExecutor((input) =>
+      input.step.id === "planner"
+        ? ok(input, JSON.stringify(plan))
+        : ok(input, `out-${input.step.id}`),
+    );
+    const result = await runPipeline({
+      ...baseOptions([], executor, { ...plannerOpts, mission: m.option(true) }),
+      resume: loadRunState(dir, "run-test"),
+    });
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "");
+    assert.deepEqual(executor.calls, ["planner", "check"]);
+    assert.equal(result.state.mission?.contractVersion, 1);
+    assert.equal(result.state.mission?.hash, m.loaded().hash);
+    const approval = readApprovalFile(m.approvalPath);
+    assert.equal(approval?.contractVersion, 1);
+    assert.equal(approval?.hash, m.loaded().hash);
+  });
+
+  void it("changed byte / reformatted body: without flag waiting/mismatch 0 calls; with flag v2 in approval and binding", async () => {
+    for (const mutate of [
+      (m: ReturnType<typeof setupMission>) => {
+        const obj = missionObj();
+        obj.title = "Mission title changed";
+        m.write(obj);
+      },
+      (m: ReturnType<typeof setupMission>) => m.write(missionObj(), 4),
+    ]) {
+      const dir = tempDir();
+      const m = setupMission(dir);
+      const oldHash = m.loaded().hash;
+      writeApprovalFile(m.approvalPath, { contractVersion: 1, hash: oldHash });
+      mutate(m);
+      const newHash = m.loaded().hash;
+      assert.notEqual(newHash, oldHash);
+      const binding = { id: "m1", schemaVersion: 1, contractVersion: 1, hash: oldHash };
+      writeResume(dir, binding);
+
+      const noFlagExecutor = new FakeExecutor((input) => ok(input, "out"));
+      const noFlag = await runPipeline(
+        baseOptions(oneStep, noFlagExecutor, {
+          projectDir: dir, workDir: dir, mission: m.option(false),
+          resume: loadRunState(dir, "run-test"),
+        }),
+      );
+      assert.equal(noFlag.state.status, "waiting");
+      assert.match(noFlag.state.error ?? "", /mismatch/);
+      assert.deepEqual(noFlagExecutor.calls, []);
+      assert.equal(readApprovalFile(m.approvalPath)?.contractVersion, 1);
+      assert.equal(readApprovalFile(m.approvalPath)?.hash, oldHash);
+
+      const flagExecutor = new FakeExecutor((input) => ok(input, "out"));
+      const flagged = await runPipeline(
+        baseOptions(oneStep, flagExecutor, {
+          projectDir: dir, workDir: dir, mission: m.option(true),
+          resume: loadRunState(dir, "run-test"),
+        }),
+      );
+      assert.equal(flagged.state.status, "succeeded", flagged.state.error ?? "");
+      assert.deepEqual(flagExecutor.calls, ["one"]);
+      assert.equal(flagged.state.mission?.contractVersion, 2);
+      assert.equal(flagged.state.mission?.hash, newHash);
+      assert.equal(readApprovalFile(m.approvalPath)?.contractVersion, 2);
+      assert.equal(readApprovalFile(m.approvalPath)?.hash, newHash);
+    }
+  });
+
+  void it("crash window: approval already v2 under new hash, binding v1, flag raises binding to v2 without rewriting approval", async () => {
+    const dir = tempDir();
+    const m = setupMission(dir);
+    const h = m.loaded().hash;
+    writeApprovalFile(m.approvalPath, { contractVersion: 2, hash: h });
+    const approvalBefore = fs.readFileSync(m.approvalPath, "utf-8");
+    writeResume(dir, { id: "m1", schemaVersion: 1, contractVersion: 1, hash: HOLD });
+    const executor = new FakeExecutor((input) => ok(input, "out"));
+    const result = await runPipeline(
+      baseOptions(oneStep, executor, {
+        projectDir: dir, workDir: dir, mission: m.option(true),
+        resume: loadRunState(dir, "run-test"),
+      }),
+    );
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "");
+    assert.equal(result.state.mission?.contractVersion, 2);
+    assert.equal(result.state.mission?.hash, h);
+    assert.equal(fs.readFileSync(m.approvalPath, "utf-8"), approvalBefore);
+  });
+
+  void it("substituted approval Va=999 at Vb=1 with same body and flag: reissue v1, not v999", async () => {
+    const dir = tempDir();
+    const m = setupMission(dir);
+    const h = m.loaded().hash;
+    writeApprovalFile(m.approvalPath, { contractVersion: 999, hash: h });
+    writeResume(dir, { id: "m1", schemaVersion: 1, contractVersion: 1, hash: h });
+    const executor = new FakeExecutor((input) => ok(input, "out"));
+    const result = await runPipeline(
+      baseOptions(oneStep, executor, {
+        projectDir: dir, workDir: dir, mission: m.option(true),
+        resume: loadRunState(dir, "run-test"),
+      }),
+    );
+    assert.equal(result.state.mission?.contractVersion, 1);
+    assert.equal(readApprovalFile(m.approvalPath)?.contractVersion, 1);
+  });
+
+  void it("copied-folder pair Vb=2/Hold, body Hnew, Va=2/Hnew: no flag waiting/mismatch 0 calls; flag => v3 rewrite", async () => {
+    const dir = tempDir();
+    const m = setupMission(dir);
+    const h = m.loaded().hash;
+    writeApprovalFile(m.approvalPath, { contractVersion: 2, hash: h });
+    writeResume(dir, { id: "m1", schemaVersion: 1, contractVersion: 2, hash: HOLD });
+
+    const noFlagExecutor = new FakeExecutor((input) => ok(input, "out"));
+    const noFlag = await runPipeline(
+      baseOptions(oneStep, noFlagExecutor, {
+        projectDir: dir, workDir: dir, mission: m.option(false),
+        resume: loadRunState(dir, "run-test"),
+      }),
+    );
+    assert.equal(noFlag.state.status, "waiting");
+    assert.match(noFlag.state.error ?? "", /mismatch/);
+    assert.deepEqual(noFlagExecutor.calls, []);
+    assert.equal(readApprovalFile(m.approvalPath)?.contractVersion, 2);
+
+    const flagExecutor = new FakeExecutor((input) => ok(input, "out"));
+    const flagged = await runPipeline(
+      baseOptions(oneStep, flagExecutor, {
+        projectDir: dir, workDir: dir, mission: m.option(true),
+        resume: loadRunState(dir, "run-test"),
+      }),
+    );
+    assert.equal(flagged.state.status, "succeeded", flagged.state.error ?? "");
+    assert.equal(flagged.state.mission?.contractVersion, 3);
+    assert.equal(flagged.state.mission?.hash, h);
+    assert.equal(readApprovalFile(m.approvalPath)?.contractVersion, 3);
+    assert.equal(readApprovalFile(m.approvalPath)?.hash, h);
+  });
+
+  void it("broken binding in resume state: named throw, 0 executor calls", async () => {
+    const badBindings: unknown[] = [
+      { id: "m1", schemaVersion: 1, contractVersion: "5", hash: HOLD },
+      { id: "m1", schemaVersion: 1, contractVersion: -1, hash: HOLD },
+      "строка",
+      { id: "../x", schemaVersion: 1, contractVersion: 1, hash: HOLD },
+    ];
+    for (const bad of badBindings) {
+      const dir = tempDir();
+      const m = setupMission(dir);
+      writeResume(dir, bad);
+      const executor = new FakeExecutor((input) => ok(input, "out"));
+      await assert.rejects(
+        runPipeline(
+          baseOptions(oneStep, executor, {
+            projectDir: dir, workDir: dir, mission: m.option(true),
+            resume: loadRunState(dir, "run-test"),
+          }),
+        ),
+        /mission/,
+      );
+      assert.deepEqual(executor.calls, []);
+    }
+  });
+
+  void it("body changed between option snapshot and gate with flag: waiting/mismatch, approval not written", async () => {
+    const dir = tempDir();
+    const m = setupMission(dir);
+    const snapshot = m.option(true);
+    const changed = missionObj();
+    changed.title = "Changed after snapshot";
+    m.write(changed);
+    const executor = new FakeExecutor((input) => ok(input, "out"));
+    const result = await runPipeline(
+      baseOptions(oneStep, executor, {
+        projectDir: dir, workDir: dir, mission: snapshot,
+      }),
+    );
+    assert.equal(result.state.status, "waiting");
+    assert.match(result.state.error ?? "", /mismatch/);
+    assert.deepEqual(executor.calls, []);
+    assert.equal(fs.existsSync(m.approvalPath), false);
+  });
+
+  void it("approval write impossible (path is a directory): named throw, 0 sessions; retry with fixed path recovers", async () => {
+    const dir = tempDir();
+    const m = setupMission(dir);
+    fs.mkdirSync(m.approvalPath);
+    const executor = new FakeExecutor((input) => ok(input, "out"));
+    await assert.rejects(
+      runPipeline(
+        baseOptions(oneStep, executor, { projectDir: dir, workDir: dir, mission: m.option(true) }),
+      ),
+      /mission gate: cannot write mission approval/,
+    );
+    assert.deepEqual(executor.calls, []);
+
+    fs.rmdirSync(m.approvalPath);
+    const retryExecutor = new FakeExecutor((input) => ok(input, "out"));
+    const retry = await runPipeline(
+      baseOptions(oneStep, retryExecutor, { projectDir: dir, workDir: dir, mission: m.option(true) }),
+    );
+    assert.equal(retry.state.status, "succeeded", retry.state.error ?? "");
+    assert.deepEqual(retryExecutor.calls, ["one"]);
+    assert.equal(readApprovalFile(m.approvalPath)?.contractVersion, 1);
+  });
+
+  void it("unknown cost in resume state with --max-cost: waiting with saved binding, not failed unknown-cost", async () => {
+    const dir = tempDir();
+    const m = setupMission(dir);
+    const h = m.loaded().hash;
+    const now = new Date().toISOString();
+    writeResume(
+      dir,
+      { id: "m1", schemaVersion: 1, contractVersion: 0, hash: h },
+      {
+        costKnown: false,
+        steps: [{
+          stepId: "one", agent: "a", sessionID: "ses-old", status: "failed",
+          text: "", transcript: "", error: "boom", costKnown: false,
+          startedAt: now, endedAt: now, durationMs: 1, permissionDecisions: [],
+        }],
+      },
+    );
+    const executor = new FakeExecutor((input) => ok(input, "out"));
+    const result = await runPipeline(
+      baseOptions(oneStep, executor, {
+        projectDir: dir, workDir: dir, mission: m.option(false), maxCost: 10,
+        resume: loadRunState(dir, "run-test"),
+      }),
+    );
+    assert.equal(result.state.status, "waiting");
+    assert.match(result.state.error ?? "", /unapproved/);
+    assert.doesNotMatch(result.state.error ?? "", /cost is unknown/);
+    assert.deepEqual(executor.calls, []);
+    assert.deepEqual(loadRunState(dir, "run-test").mission, {
+      id: "m1", schemaVersion: 1, contractVersion: 0, hash: h,
+    });
+  });
+
+  void it("load-bearing blocker: planner+analyze run, first change blocked; flag alone does not unblock; fixing status unblocks", async () => {
+    const dir = tempDir();
+    const blocker = [{ id: "S1", text: "t", status: "unverified", load_bearing: true, evidence: null }];
+    const m = setupMission(dir, blocker);
+    const plan = {
+      goal: "do it",
+      steps: [
+        { id: "recon", agent: "build", mode: "analyze", task: "look" },
+        { id: "impl", agent: "build", mode: "change", task: "change code" },
+        { id: "review", agent: "build", mode: "analyze", task: "review" },
+      ],
+    };
+    const makeExecutor = () => new FakeExecutor((input) => {
+      if (input.step.id === "impl") fs.writeFileSync(path.join(dir, "changed.txt"), "1", "utf-8");
+      return input.step.id === "planner"
+        ? ok(input, JSON.stringify(plan))
+        : ok(input, `out-${input.step.id}`);
+    });
+    const planOpts = {
+      projectDir: dir, workDir: dir, pipeline: "auto",
+      planner: { agents: [{ name: "build" }, { name: "plan" }] },
+    };
+
+    const firstExecutor = makeExecutor();
+    const first = await runPipeline(
+      baseOptions([], firstExecutor, { ...planOpts, mission: m.option(true) }),
+    );
+    assert.equal(first.state.status, "waiting");
+    assert.deepEqual(firstExecutor.calls, ["planner", "recon"]);
+    assert.match(first.state.error ?? "", /S1/);
+    assert.match(first.state.error ?? "", /before_first_change/);
+    assert.match(first.state.error ?? "", /сначала правьте статус/);
+    assert.match(first.state.error ?? "", /mission\.json/);
+    assert.equal(first.state.steps[0]?.status, "succeeded");
+
+    // Flag without fixing the assumption status: still blocked, no change call.
+    const secondExecutor = makeExecutor();
+    const second = await runPipeline({
+      ...baseOptions([], secondExecutor, { ...planOpts, mission: m.option(true) }),
+      resume: loadRunState(dir, "run-test"),
+    });
+    assert.equal(second.state.status, "waiting");
+    assert.deepEqual(secondExecutor.calls, []);
+    assert.match(second.state.error ?? "", /S1/);
+
+    // Fix the assumption status (+evidence) in the body, resume with flag: change runs.
+    m.write(missionObj([
+      { id: "S1", text: "t", status: "verified", load_bearing: true, evidence: "checked in code" },
+    ]));
+    const thirdExecutor = makeExecutor();
+    const third = await runPipeline({
+      ...baseOptions([], thirdExecutor, { ...planOpts, mission: m.option(true) }),
+      resume: loadRunState(dir, "run-test"),
+    });
+    assert.equal(third.state.status, "succeeded", third.state.error ?? "");
+    assert.deepEqual(thirdExecutor.calls, ["impl", "review"]);
+  });
+
+  void it("old run.json without mission field resumes and finishes as before", async () => {
+    const dir = tempDir();
+    writeResume(dir, undefined);
+    const executor = new FakeExecutor((input) => ok(input, "out"));
+    const result = await runPipeline(
+      baseOptions(oneStep, executor, {
+        projectDir: dir, workDir: dir, resume: loadRunState(dir, "run-test"),
+      }),
+    );
+    assert.equal(result.state.status, "succeeded");
+    assert.deepEqual(executor.calls, ["one"]);
+    assert.equal(result.state.mission, undefined);
+  });
+
+  // Card 5 (U2/U3): a wide mission must not leak into step permissions/agents,
+  // and mission budgets must not stop a run (no project --max-cost).
+  function writeWideMission(
+    m: ReturnType<typeof setupMission>,
+    budgets: Record<string, unknown> = missionObj().budgets as Record<string, unknown>,
+  ): void {
+    const obj = missionObj();
+    obj.workspace = { allow: ["**"], deny: [] };
+    obj.protected_surfaces = ["**", ".git/**", "secrets/**"];
+    obj.budgets = budgets;
+    m.write(obj);
+  }
+
+  const probePlan = {
+    goal: "do it",
+    steps: [
+      { id: "recon", agent: "build", mode: "analyze", task: "look" },
+      { id: "impl", agent: "build", mode: "change", task: "change code" },
+      { id: "review", agent: "build", mode: "analyze", task: "review" },
+    ],
+  };
+
+  function probeExecutor(dir: string, unknownCost = false): FakeExecutor {
+    const unknown = (input: ExecutorInput, text: string): StepExecution =>
+      unknownCost ? { ...ok(input, text), cost: undefined, costKnown: false } : ok(input, text);
+    return new FakeExecutor((input) => {
+      if (input.step.id === "impl") fs.writeFileSync(path.join(dir, "changed.txt"), "1", "utf-8");
+      return input.step.id === "planner"
+        ? unknown(input, JSON.stringify(probePlan))
+        : unknown(input, `out-${input.step.id}`);
+    });
+  }
+
+  void it("U2: wide workspace/protected mission does not change permissions, agents or session count vs no-mission run", async () => {
+    const plannerOpts = (dir: string) => ({
+      projectDir: dir, workDir: dir, pipeline: "auto",
+      planner: { agents: [{ name: "build" }, { name: "plan" }] },
+    });
+
+    const dirA = tempDir();
+    const execA = probeExecutor(dirA);
+    const runA = await runPipeline(baseOptions([], execA, plannerOpts(dirA)));
+    assert.equal(runA.state.status, "succeeded", runA.state.error ?? "");
+
+    const dirB = tempDir();
+    const m = setupMission(dirB);
+    writeWideMission(m);
+    const execB = probeExecutor(dirB);
+    const runB = await runPipeline(
+      baseOptions([], execB, { ...plannerOpts(dirB), mission: m.option(true) }),
+    );
+    assert.equal(runB.state.status, "succeeded", runB.state.error ?? "");
+
+    // (step.id, step.agent) sequences equal, in order and values.
+    assert.deepEqual(
+      execB.inputs.map((i) => [i.step.id, i.step.agent]),
+      execA.inputs.map((i) => [i.step.id, i.step.agent]),
+    );
+    assert.deepEqual(execB.inputs.map((i) => i.step.id), ["planner", "recon", "impl", "review"]);
+    // ExecutorInput.step.permissions deep-equal in both branches, planner step included.
+    assert.deepEqual(
+      execB.inputs.map((i) => i.step.permissions),
+      execA.inputs.map((i) => i.step.permissions),
+    );
+    assert.equal(execB.inputs.length, execA.inputs.length);
+    assert.deepEqual(execB.calls, execA.calls);
+
+    // Analyze (and planner) steps keep deny edit/shell; change step unchanged.
+    for (const exec of [execA, execB]) {
+      for (const stepId of ["planner", "recon", "review"]) {
+        const perms = exec.inputs.find((i) => i.step.id === stepId)?.step.permissions ?? [];
+        assert.ok(
+          perms.some((r) => r.action === "edit" && r.resource === "*" && r.effect === "deny"),
+          `${stepId} must deny edit`,
+        );
+        assert.ok(
+          perms.some((r) => r.action === "shell" && r.resource === "*" && r.effect === "deny"),
+          `${stepId} must deny shell`,
+        );
+      }
+    }
+  });
+
+  void it("U3: mission max_cost_usd 0.01 with unknown-cost fake and no project maxCost completes", async () => {
+    const dir = tempDir();
+    const m = setupMission(dir);
+    const budgets = { ...(missionObj().budgets as Record<string, unknown>), max_cost_usd: 0.01 };
+    writeWideMission(m, budgets);
+    assert.equal(m.loaded().contract.budgets.max_cost_usd, 0.01);
+    const executor = probeExecutor(dir, true);
+    const result = await runPipeline(
+      baseOptions([], executor, {
+        projectDir: dir, workDir: dir, pipeline: "auto",
+        planner: { agents: [{ name: "build" }, { name: "plan" }] },
+        mission: m.option(true),
+      }),
+    );
+    assert.equal(result.state.status, "succeeded", result.state.error ?? "");
+    assert.deepEqual(executor.calls, ["planner", "recon", "impl", "review"]);
+  });
+
+  void it("U3 control: same unknown-cost fake with project maxCost fails as before", async () => {
+    const dir = tempDir();
+    const m = setupMission(dir);
+    const budgets = { ...(missionObj().budgets as Record<string, unknown>), max_cost_usd: 0.01 };
+    writeWideMission(m, budgets);
+    const executor = probeExecutor(dir, true);
+    const result = await runPipeline(
+      baseOptions([], executor, {
+        projectDir: dir, workDir: dir, pipeline: "auto",
+        planner: { agents: [{ name: "build" }, { name: "plan" }] },
+        mission: m.option(true),
+        maxCost: 10,
+      }),
+    );
+    assert.equal(result.state.status, "failed");
+    assert.match(result.state.error ?? "", /cost is unknown/);
   });
 });
 

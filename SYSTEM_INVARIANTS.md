@@ -10,7 +10,7 @@
 | Stack-orchestration | [invariants/stack.md](invariants/stack.md) | C0–C6, C12–C14, C22: model policy, roles, verdicts, checkpoint/SPEC approval, planner, card implementation, defect class, implementer split, workspace/budget, CLI/apply, stack write scope and check preflight |
 | Team и board | [invariants/team.md](invariants/team.md) | C7, C8, C15, C16, C18, C21: team task/resume, board ideas, phase 2c ledger и external merge, финальный гейт после merge, crash-guard partial-набора |
 | Swarm | [invariants/swarm.md](invariants/swarm.md) | C9 bounded read-only swarm |
-| Pipelines | [invariants/pipelines.md](invariants/pipelines.md) | C10 opt-in pipeline agents, C11 verification gate |
+| Pipelines | [invariants/pipelines.md](invariants/pipelines.md) | C10 opt-in pipeline agents, C11 verification gate, C12 mission contract (auto) |
 | Fan-out | [invariants/fanout.md](invariants/fanout.md) | C17 режим A, C19 режим B, C20 режим C1 (adapter план→доска) |
 
 Правило проверяемо тестом, грепом или чтением конкретной строки. Историю, логи и

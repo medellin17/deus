@@ -16,3 +16,19 @@
   перечислить, что происходит с маркерными полями на каждом из них
   (снимок или копия), а не полагаться на умолчание. Инвариант:
   [`invariants/stack.md`](../invariants/stack.md), C22.
+
+## 2026-12-14 — При добавлении флага/гейта перечислять все точки сброса и early-return
+
+- **Проект-источник:** deus
+- **Оригинал:** `tasks/2026-12-14-mission-contract-v1/PLAN.md` (K2–K4); прецедент —
+  `tasks/2026-12-13-stack-scope-preflight/PLAN.md` (F1 baseline laundering)
+- **Статус:** действующая
+- **Уверенность:** высокая — оба прецедента закрыты тестами и verify pass
+- **Суть:** Неперечисленные места сброса маркеров/счётчиков и
+  early-return режимы CLI становятся обходом нового гейта: при его
+  добавлении явно перечислить все точки сброса маркеров (baseline
+  laundering F1 в stack-scope) и все early-return режимы (счётчик
+  Va/Vb и гарды режимов в mission contract) — иначе непокрытый путь
+  тихо пропускает нарушение мимо проверки. Инварианты:
+  [`invariants/stack.md`](../invariants/stack.md) C22,
+  [`invariants/pipelines.md`](../invariants/pipelines.md) C12.

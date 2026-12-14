@@ -1,3 +1,4 @@
+import type { MissionBinding } from "./mission.ts";
 import type { AgentWorkspace } from "./registry.ts";
 import type { StackRole } from "./roles.ts";
 import type { StackState } from "./stack.ts";
@@ -153,6 +154,8 @@ export interface RunState {
   status: "running" | "waiting" | "blocked" | "succeeded" | "failed" | "interrupted";
   /** Present only for the role-based stack pipeline. */
   stack?: StackState;
+  /** Mission contract binding (version + body hash) attached to this run. */
+  mission?: MissionBinding;
   error?: string;
   cost?: number;
   /** Aggregate cost knowledge across steps, planner and conflict resolution. */

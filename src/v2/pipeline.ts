@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -6,8 +7,17 @@ import { renderFanoutRunSummary } from "./fanout.ts";
 import { renderPlanFanoutRunSummary } from "./plan-fanout.ts";
 import { applyBaseline, runGate } from "./gate.ts";
 import { isCostKnown, isStepCostKnown, preflightCostCap } from "./pricing.ts";
+import {
+  evaluateMissionGate,
+  findLoadBearingBlockers,
+  parseMissionBinding,
+  readApprovalFile,
+  writeApprovalFile,
+  type MissionContract,
+} from "./mission.ts";
 import { generatePlan, planToSteps, type PlannerInput } from "./planner.ts";
 import { formatVerdict } from "./verdict.ts";
+import { isWriteStep } from "./workspace.ts";
 import type {
   CheckCommand,
   Executor,
@@ -40,6 +50,13 @@ export interface RunPipelineOptions {
   /** Compare gated checks with the untouched worktree; defaults to true. */
   baseline?: boolean;
   planner?: PlannerInput;
+  mission?: {
+    contract: MissionContract;
+    hash: string;
+    filePath: string;
+    approvalPath: string;
+    approve: boolean;
+  };
   executor: Executor;
   resume?: RunState;
   signal?: AbortSignal;
@@ -540,6 +557,75 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
   if (!fs.existsSync(state.workDir)) {
     throw new Error(`work dir does not exist: ${state.workDir}`);
   }
+
+  if (state.mission !== undefined) {
+    // A present binding from run.json is validated, never cast.
+    state.mission = parseMissionBinding(state.mission, path.join(runDir, "run.json"));
+  }
+  if (options.mission) {
+    const mission = options.mission;
+    const short = (h: string | undefined): string => (h ? h.slice(0, 8) : "none");
+    const approval = readApprovalFile(mission.approvalPath);
+    const gate = evaluateMissionGate({
+      contract: mission.contract,
+      hash: mission.hash,
+      approval,
+      binding: state.mission,
+      approve: mission.approve,
+    });
+
+    if (gate.kind === "waiting") {
+      state.mission = gate.binding;
+      saveRunState(runDir, state);
+      const detail =
+        gate.reason === "mismatch"
+          ? `mismatch for mission "${mission.contract.id}" (binding hash ${short(state.mission.hash)}, approval hash ${short(approval?.hash)}, current hash ${short(mission.hash)})`
+          : `unapproved mission "${mission.contract.id}" (current hash ${short(mission.hash)})`;
+      return finish(
+        "waiting",
+        `mission gate: ${detail}; resume with --approve-mission`,
+      );
+    }
+
+    if (gate.writeApproval) {
+      let currentHash: string;
+      try {
+        currentHash = crypto
+          .createHash("sha256")
+          .update(fs.readFileSync(mission.filePath))
+          .digest("hex");
+      } catch (error) {
+        throw new Error(
+          `mission gate: cannot re-read mission contract ${mission.filePath}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      if (currentHash !== mission.hash) {
+        state.mission =
+          state.mission ?? {
+            id: mission.contract.id,
+            schemaVersion: 1,
+            contractVersion: 0,
+            hash: currentHash,
+          };
+        saveRunState(runDir, state);
+        return finish(
+          "waiting",
+          `mission gate: mismatch for mission "${mission.contract.id}" (snapshot hash ${short(mission.hash)}, current hash ${short(currentHash)}); resume with --approve-mission`,
+        );
+      }
+      try {
+        writeApprovalFile(mission.approvalPath, gate.writeApproval);
+      } catch (error) {
+        throw new Error(
+          `mission gate: cannot write mission approval ${mission.approvalPath}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+
+    state.mission = gate.binding;
+    saveRunState(runDir, state);
+  }
+
   if (options.maxCost !== undefined && !isRunCostKnown(state)) {
     return finish("failed", "checkpoint cost is unknown; --max-cost cannot be enforced safely");
   }
@@ -563,6 +649,7 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
       priorCost: priorPlannerCost,
       priorCostKnown: priorPlannerCostKnown,
       maxCost: options.maxCost,
+      mission: options.mission?.contract,
       signal: options.signal,
       onAttempt: (attempt) => options.onProgress?.({ type: "planner-start", attempt }),
       onCheckpoint: (execution) => {
@@ -808,6 +895,20 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
       previous = existing.text;
       options.onProgress?.({ type: "step-skip", index, step });
       continue;
+    }
+
+    if (options.mission) {
+      const blockers = findLoadBearingBlockers(options.mission.contract);
+      if (blockers.length > 0) {
+        const mode = state.plan?.[index]?.mode;
+        const isChange = mode !== undefined ? mode === "change" : isWriteStep(step);
+        if (isChange) {
+          return finish(
+            "waiting",
+            `mission gate: load-bearing assumptions unverified: ${blockers.join(", ")} (checkpoint before_first_change); сначала правьте статус допущения в mission.json, затем resume с --approve-mission`,
+          );
+        }
+      }
     }
 
     options.onProgress?.({ type: "step-start", index, step });

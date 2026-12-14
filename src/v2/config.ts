@@ -79,6 +79,8 @@ export interface DeusConfig {
   baseline?: boolean;
   /** Path to a permission policy, relative to the project root. */
   policy?: string;
+  /** Path to a mission contract; pointer only, resolved by the CLI. */
+  mission?: string;
   /** Named checks; a value may be a single command or a chain of commands. */
   checks?: CheckCommand[];
 }
@@ -498,6 +500,7 @@ export function loadConfig(projectDir: string): DeusConfig {
     merge: optionalBoolean(CONFIG_FILE, "merge", raw.merge),
     baseline: optionalBoolean(CONFIG_FILE, "baseline", raw.baseline),
     policy: optionalString(CONFIG_FILE, "policy", raw.policy),
+    mission: optionalString(CONFIG_FILE, "mission", raw.mission),
     checks: parseChecks(CONFIG_FILE, raw.checks),
   };
 }

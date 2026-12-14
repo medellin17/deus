@@ -433,6 +433,26 @@ void describe("loadConfig", () => {
     assert.throws(() => loadConfig(dir), /fanout\.verify" must be an object/);
   });
 
+  void it("reads the mission pointer verbatim", () => {
+    const dir = tempDir();
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ mission: ".deus/missions/m1/mission.json" }),
+    );
+    assert.equal(loadConfig(dir).mission, ".deus/missions/m1/mission.json");
+
+    fs.writeFileSync(path.join(dir, "deus.json"), JSON.stringify({}));
+    assert.equal(loadConfig(dir).mission, undefined);
+  });
+
+  void it("rejects an empty mission pointer naming the field", () => {
+    const dir = tempDir();
+    for (const value of ["", "   ", 3]) {
+      fs.writeFileSync(path.join(dir, "deus.json"), JSON.stringify({ mission: value }));
+      assert.throws(() => loadConfig(dir), /deus\.json: "mission" must be a non-empty string/);
+    }
+  });
+
   void it("rejects broken JSON", () => {
     const dir = tempDir();
     fs.writeFileSync(path.join(dir, "deus.json"), "{", "utf-8");

@@ -22,6 +22,7 @@
   },
   "timeoutSeconds": 900,
   "maxCost": 0.2,
+  "mission": ".deus/missions/prune/mission.json",
   "pipeline": "build",
   "worktree": true,
   "merge": true,
@@ -37,6 +38,15 @@
 Все поля необязательны. `checks` — именованные команды проверки; массив команд
 склеивается через `&&`. Если `checks` нет, раннер ищет `test` в `package.json`.
 Файл конфига должен быть закоммичен: `.deus/` целиком в `.gitignore`.
+
+`mission` — только указатель на файл контракта миссии
+(`.deus/missions/<id>/mission.json`); сам контракт конфиг не хранит и не
+резолвит — путь разрешает CLI относительно корня проекта. Приоритет —
+явный `--mission` выше `deus.json.mission`. Действует указатель только в
+auto-пайплайне (без явного флага вне auto просто не применяется; с
+`--plan-only` — отказ); пустая строка — ошибка с именем поля. Подробно —
+[Миссия auto-прогона](pipelines.md#миссия-auto-прогона-mission-contract-v1)
+в pipelines.md.
 
 В stack-пайплайне первые executable каждой команды из `checks` используются как
 preflight перед платной implement-сессией карточки: отсутствующий executable —
