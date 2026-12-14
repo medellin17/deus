@@ -455,3 +455,33 @@ $ sha256sum .context/pilot-prune-2026-12-14/mission.json → exit 0
   (совпал с CP3: 038a6b2e…3960c0)
 $ rg -n -- "-D" src/v2/prune.ts → exit 1 (нет совпадений; удаление только -d argv-массивом, force-формы нет)
 $ rg -n "session" src/v2/prune.ts src/__tests__/v2/prune.test.ts → exit 1 (нет совпадений; пин ADR 1)
+вызов: карточка I6, модель opencode-go/muse-ember-1.1-free
+## I6 — CLI wiring: --prune/--older-than/--dry-run/--prune-token, allowlist, токен §1.2 (2026-12-14)
+$ npm run typecheck → exit 0
+
+> agentic-orchestrator-v2@2.0.0 typecheck
+> tsc --noEmit
+
+$ node --import tsx --test src/__tests__/v2/cli-prune.test.ts → exit 0 (tests 15, pass 15, fail 0)
+  Покрытие: dry+токен без мутаций; delete без токена/чужой хеш/чужой порог/протухший (3601с, хеш пересчитан тестом)/изменившийся снимок → exit 1 и фикстура цела; валидный токен удаляет ровно listed (worktree+смерженная ветка), повтор тем же токеном → exit 1, свежий пустой dry+токен → exit 0; --dry-run --older-than не удаляет; грамматика 0d/-5d/1.5d/30/abc/пусто → exit 1; allowlist таблично 72 кейса (71 флаговая комбинация + позиционный task) с --prune → exit 1, обратно 3 prune-флага без --prune → exit 1; --prune --help/-h → exit 0 без удалений; --older-than=30d → exit 1; битая board.db на delete → exit 1 до токена (sourcesOk-гейт), ноль удалений. ADR-отклонение от литерала плана: --service-url не в парсере и не в allowlist (пин ADR 1, фабрики сессий нет) ⇒ unknown option exit 1 в обеих комбинациях (тест пинит).
+$ node --import tsx --test src/__tests__/v2/prune.test.ts → exit 0 (tests 49, pass 49, fail 0; регрессия I1–I4)
+$ node --import tsx src/v2/cli.ts --cwd <fixture> --prune → exit 0 (smoke dry)
+branch|deus/old-merged|1577923200000|old
+worktree|t-old|1580504400000|old
+skipped|branch|deus/t-old-wt|checked-out
+skipped|branch|deus/unmerged|unmerged
+prune-token: 1797279333.54c15499b84f76de54bddeb6e3ec39f45ea7f70a1e580298c88c3e63c059a74e
+$ node --import tsx src/v2/cli.ts --cwd <fixture> --prune --older-than 30d --prune-token <dry-token> → exit 0 (smoke delete)
+branch|deus/old-merged|1577923200000|old
+worktree|t-old|1580504400000|old
+skipped|branch|deus/t-old-wt|checked-out
+skipped|branch|deus/unmerged|unmerged
+deleted|worktree|t-old
+deleted|branch|deus/old-merged
+$ git branch --format=%(refname:short) → deus/t-old-wt, master, deus/unmerged (listed deleted, unlisted kept)
+deus/t-old-wt
+master
+deus/unmerged
+$ sha256sum .context/pilot-prune-2026-12-14/mission.json → exit 0
+038a6b2e2f766c86698f93c345667736c08504322f9611114d668ce03d3960c0  .context/pilot-prune-2026-12-14/mission.json
+  (совпал с CP3: 038a6b2e…3960c0)
