@@ -27,3 +27,9 @@ Merge-пилота в Day0 нет: код не писался, ветки не �
    `git revert -m 1 --no-edit <commit>` по одному в обратном порядке ledger,
    после каждого — `npm test` или быстрый smoke; конфликт — зафиксировать и стоп.
 3. Целевое время rollback — ≤30 мин (метрика PILOT §6, `metrics.md`).
+
+## Волна W3
+
+| # | Коммит | Карточка | Gate | Откат (`git revert`) |
+|---|---|---|---|---|
+| 1 | `623b22926821ceec9aad6dca0e34bf9e229267a0` (`feat(prune): I1 pure candidate selector`) | I1 prune core: чистый селектор кандидатов | `npm run typecheck` exit 0; `node --import tsx --test src/__tests__/v2/prune.test.ts` exit 0 (14 pass / 0 fail); sha256 mission == CP3 `038a6b2e…3960c0` — см. `wave-tests.log` | `git revert 623b22926821ceec9aad6dca0e34bf9e229267a0` |

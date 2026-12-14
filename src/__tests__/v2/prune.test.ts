@@ -1,14 +1,25 @@
 import assert from "node:assert";
-import { describe, it } from "node:test";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, describe, it } from "node:test";
 
+import Database from "better-sqlite3";
+
+import { openBoard, type Board } from "../../v2/board.ts";
 import {
+  buildPruneSnapshot,
   pruneEntryKey,
   selectPruneCandidates,
+  withPruneLock,
   type PruneEntry,
   type PruneKind,
+  type PruneSnapshot,
   type SelectPruneCandidatesInput,
   type SelectPruneCandidatesResult,
 } from "../../v2/prune.ts";
+import { registerLeadSession } from "../../v2/wake.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const NOW = 1_700_000_000_000;
@@ -249,5 +260,519 @@ void describe("prune selector: live key format", () => {
   void it("keys are kind-namespaced as <kind>:<id>", () => {
     assert.equal(pruneEntryKey("worktree", "/repo/.deus/worktrees/t-1"), "worktree:/repo/.deus/worktrees/t-1");
     assert.equal(pruneEntryKey("branch", "deus/t-1"), "branch:deus/t-1");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Snapshot enumeration (card I2): temp git fixtures, board seeded writable
+// and closed before the readonly snapshot reads it.
+// ---------------------------------------------------------------------------
+
+const fixtureDirs: string[] = [];
+
+after(() => {
+  for (const dir of fixtureDirs) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function fixtureDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  fixtureDirs.push(dir);
+  return dir;
+}
+
+function fixtureGit(cwd: string, args: string[], env: Record<string, string> = {}): string {
+  return execFileSync("git", ["-C", cwd, ...args], {
+    encoding: "utf-8",
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, ...env },
+  }).trim();
+}
+
+function makeFixtureRepo(): string {
+  const dir = fixtureDir("deus-prune-");
+  fixtureGit(dir, ["init", "-q", "-b", "master"]);
+  fixtureGit(dir, ["config", "user.name", "deus-test"]);
+  fixtureGit(dir, ["config", "user.email", "deus@example.com"]);
+  fs.writeFileSync(path.join(dir, "seed.txt"), "seed\n", "utf-8");
+  fixtureGit(dir, ["add", "-A"]);
+  fixtureGit(dir, ["commit", "-qm", "init"]);
+  return dir;
+}
+
+const OLD_COMMIT_DATE = "2020-01-02T00:00:00Z";
+const OLD_MTIME = new Date("2020-02-01T00:00:00Z");
+
+function commitOnBranch(repo: string, branch: string, fileName: string): void {
+  fixtureGit(repo, ["checkout", "-q", "-b", branch, "master"]);
+  fs.writeFileSync(path.join(repo, fileName), "x\n", "utf-8");
+  fixtureGit(repo, ["add", "-A"]);
+  fixtureGit(repo, ["commit", "-qm", branch], {
+    GIT_COMMITTER_DATE: OLD_COMMIT_DATE,
+    GIT_AUTHOR_DATE: OLD_COMMIT_DATE,
+  });
+  fixtureGit(repo, ["checkout", "-q", "master"]);
+}
+
+function mergedOldBranch(repo: string, branch: string, fileName: string): void {
+  commitOnBranch(repo, branch, fileName);
+  fixtureGit(repo, ["merge", "-q", "--no-ff", branch, "-m", `merge ${branch}`]);
+}
+
+function addFixtureWorktree(repo: string, id: string, branch?: string): string {
+  const wtPath = path.join(repo, ".deus", "worktrees", id);
+  fs.mkdirSync(path.dirname(wtPath), { recursive: true });
+  if (branch !== undefined) {
+    fixtureGit(repo, ["worktree", "add", "-q", "-b", branch, wtPath]);
+  } else {
+    fixtureGit(repo, ["worktree", "add", "-q", "--detach", wtPath, "HEAD"]);
+  }
+  return wtPath;
+}
+
+function ageTree(root: string, when: Date): void {
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    if (entry.name === ".git" || entry.isSymbolicLink()) continue;
+    const full = path.join(root, entry.name);
+    if (entry.isDirectory()) {
+      ageTree(full, when);
+    } else if (entry.isFile()) {
+      fs.utimesSync(full, when, when);
+    }
+  }
+}
+
+function seedBoard(repo: string): Board {
+  return openBoard(repo);
+}
+
+function mainTeamId(board: Board): string {
+  const team = board.listTeams().find((item) => item.name === "main");
+  assert.ok(team, "the main team should exist");
+  return team.teamId;
+}
+
+function addTask(board: Board, overrides: { dependsOn?: string[] } = {}): string {
+  return board.createTask({
+    teamId: mainTeamId(board),
+    title: "a task",
+    goal: "do the thing",
+    actor: "main",
+    ...overrides,
+  }).boardTaskId;
+}
+
+function driveToDone(board: Board, taskId: string, artifacts?: string[]): void {
+  const claim = board.claim(taskId, "main");
+  assert.ok(claim, "expected to claim the task");
+  board.start(taskId, claim.claimToken, `run-t/${taskId}`);
+  board.submit(
+    taskId,
+    claim.claimToken,
+    { status: "passed" },
+    artifacts === undefined ? { summary: "ok" } : { summary: "ok", artifacts },
+  );
+  board.accept(taskId, "main");
+}
+
+function selectFromSnapshot(snapshot: PruneSnapshot): SelectPruneCandidatesResult {
+  return selectPruneCandidates({
+    thresholdMs: THRESHOLD,
+    nowTs: Date.now(),
+    entries: snapshot.entries,
+    liveKeys: snapshot.liveKeys,
+    mergedBranches: snapshot.mergedBranches,
+    sourcesOk: snapshot.sourcesOk,
+  });
+}
+
+function entryKeys(snapshot: PruneSnapshot): string[] {
+  return snapshot.entries.map((entry) => pruneEntryKey(entry.kind, entry.id));
+}
+
+void describe("prune snapshot: candidates", () => {
+  void it("old worktree with aged subdirectory files and an old merged branch are candidates", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    const wtPath = addFixtureWorktree(repo, "t-old");
+    fs.mkdirSync(path.join(wtPath, "sub"), { recursive: true });
+    fs.writeFileSync(path.join(wtPath, "sub", "work.txt"), "work\n", "utf-8");
+    ageTree(wtPath, OLD_MTIME);
+    mergedOldBranch(repo, "deus/old-merged", "feat.txt");
+
+    const snapshot = buildPruneSnapshot(repo);
+
+    assert.equal(snapshot.sourcesOk, true);
+    assert.deepEqual(entryKeys(snapshot), ["branch:deus/old-merged", "worktree:t-old"]);
+    assert.ok(snapshot.mergedBranches.has("deus/old-merged"));
+    const result = selectFromSnapshot(snapshot);
+    assert.deepEqual(
+      result.candidates.map((c) => pruneEntryKey(c.kind, c.id)).sort(),
+      ["branch:deus/old-merged", "worktree:t-old"],
+    );
+    assert.deepEqual(result.protected, []);
+    assert.deepEqual(result.skipped, []);
+  });
+
+  void it("a fresh file in a subdirectory makes an old-looking worktree young", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    const wtPath = addFixtureWorktree(repo, "t-falsely-old");
+    fs.mkdirSync(path.join(wtPath, "sub"), { recursive: true });
+    fs.writeFileSync(path.join(wtPath, "sub", "work.txt"), "work\n", "utf-8");
+    ageTree(wtPath, OLD_MTIME);
+    const before = Date.now();
+    fs.writeFileSync(path.join(wtPath, "sub", "fresh.txt"), "fresh\n", "utf-8");
+
+    const snapshot = buildPruneSnapshot(repo);
+
+    assert.equal(snapshot.sourcesOk, true);
+    const entry = snapshot.entries.find((e) => e.id === "t-falsely-old");
+    assert.ok(entry, "the worktree is enumerated");
+    assert.ok(
+      entry.basisTs !== undefined && entry.basisTs >= before - 1000,
+      `fresh subdirectory file is the basis, got ${entry.basisTs}`,
+    );
+    const result = selectFromSnapshot(snapshot);
+    assert.deepEqual(result, { candidates: [], protected: [], skipped: [] });
+  });
+
+  void it("a branch merged only into a pilot branch is not a candidate", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    commitOnBranch(repo, "deus/pilot-only", "pilot.txt");
+    fixtureGit(repo, ["checkout", "-q", "-b", "pilot-x", "master"]);
+    fixtureGit(repo, ["merge", "-q", "--no-ff", "deus/pilot-only", "-m", "pilot merge"]);
+    fixtureGit(repo, ["checkout", "-q", "master"]);
+
+    const snapshot = buildPruneSnapshot(repo);
+
+    assert.equal(snapshot.sourcesOk, true);
+    assert.ok(entryKeys(snapshot).includes("branch:deus/pilot-only"));
+    assert.equal(snapshot.mergedBranches.has("deus/pilot-only"), false);
+    const result = selectFromSnapshot(snapshot);
+    assert.deepEqual(result.candidates, []);
+    assert.deepEqual(result.skipped.map((s) => `${s.id}:${s.reason}`), [
+      "deus/pilot-only:unmerged",
+    ]);
+  });
+});
+
+void describe("prune snapshot: live protection", () => {
+  void it("board artifacts protect a merged branch", () => {
+    const repo = makeFixtureRepo();
+    mergedOldBranch(repo, "deus/live-art", "live.txt");
+    const board = seedBoard(repo);
+    const taskId = addTask(board);
+    const claim = board.claim(taskId, "main");
+    assert.ok(claim);
+    board.start(taskId, claim.claimToken, `run-t/${taskId}`);
+    board.submit(
+      taskId,
+      claim.claimToken,
+      { status: "passed" },
+      { summary: "ok", artifacts: ["deus/live-art"] },
+    );
+    board.close();
+
+    const snapshot = buildPruneSnapshot(repo);
+
+    assert.equal(snapshot.sourcesOk, true);
+    assert.ok(snapshot.liveKeys.has(pruneEntryKey("branch", "deus/live-art")));
+    const result = selectFromSnapshot(snapshot);
+    assert.deepEqual(result.candidates, []);
+    assert.deepEqual(
+      result.protected.map((p) => pruneEntryKey(p.kind, p.id)),
+      ["branch:deus/live-art"],
+    );
+  });
+
+  void it("a running task protects the worktree named by its execution reference", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    const taskId = addTask(board);
+    const claim = board.claim(taskId, "main");
+    assert.ok(claim);
+    board.start(taskId, claim.claimToken, `run-exec/${taskId}`);
+    board.close();
+    const wtPath = addFixtureWorktree(repo, "run-exec");
+    ageTree(wtPath, OLD_MTIME);
+
+    const snapshot = buildPruneSnapshot(repo);
+
+    assert.equal(snapshot.sourcesOk, true);
+    assert.ok(snapshot.liveKeys.has(pruneEntryKey("worktree", "run-exec")));
+    const result = selectFromSnapshot(snapshot);
+    assert.deepEqual(result.candidates, []);
+    assert.deepEqual(
+      result.protected.map((p) => pruneEntryKey(p.kind, p.id)),
+      ["worktree:run-exec"],
+    );
+  });
+
+  void it("a non-final task protects its done dependency's branch", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    const depId = addTask(board);
+    const depBranch = `deus/t-${depId}-a1-ff00`;
+    driveToDone(board, depId, [depBranch]);
+    addTask(board, { dependsOn: [depId] });
+    board.close();
+    mergedOldBranch(repo, depBranch, "dep.txt");
+
+    const snapshot = buildPruneSnapshot(repo);
+
+    assert.equal(snapshot.sourcesOk, true);
+    const result = selectFromSnapshot(snapshot);
+    assert.deepEqual(result.candidates, []);
+    assert.deepEqual(
+      result.protected.map((p) => pruneEntryKey(p.kind, p.id)),
+      [pruneEntryKey("branch", depBranch)],
+    );
+  });
+
+  void it("a done task with broken stored dependencies is live (unresolved)", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    const taskId = addTask(board);
+    const branch = `deus/t-${taskId}-a1-bad0`;
+    driveToDone(board, taskId);
+    board.close();
+    mergedOldBranch(repo, branch, "bad.txt");
+    const db = new Database(path.join(repo, ".deus", "board.db"));
+    db.prepare(
+      "UPDATE board_tasks SET depends_on_json = 'broken{' WHERE board_task_id = ?",
+    ).run(taskId);
+    db.close();
+
+    const snapshot = buildPruneSnapshot(repo);
+
+    assert.equal(snapshot.sourcesOk, true);
+    const result = selectFromSnapshot(snapshot);
+    assert.deepEqual(result.candidates, []);
+    assert.deepEqual(
+      result.protected.map((p) => pruneEntryKey(p.kind, p.id)),
+      [pruneEntryKey("branch", branch)],
+    );
+  });
+
+  void it("a running stack card protects its worktree and branch", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    const wtPath = addFixtureWorktree(repo, "t-card");
+    ageTree(wtPath, OLD_MTIME);
+    const cardDir = path.join(repo, ".deus", "runs", "run-card", "bt-card");
+    fs.mkdirSync(cardDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(cardDir, "card.json"),
+      `${JSON.stringify({
+        status: "running",
+        taskId: "bt-card",
+        worktree: wtPath,
+        worktreeBranch: "deus/t-card",
+      })}\n`,
+      "utf-8",
+    );
+
+    const snapshot = buildPruneSnapshot(repo);
+
+    assert.equal(snapshot.sourcesOk, true);
+    assert.ok(snapshot.liveKeys.has(pruneEntryKey("worktree", "t-card")));
+    assert.ok(snapshot.liveKeys.has(pruneEntryKey("branch", "deus/t-card")));
+    const result = selectFromSnapshot(snapshot);
+    assert.deepEqual(
+      result.protected.map((p) => pruneEntryKey(p.kind, p.id)),
+      ["worktree:t-card"],
+    );
+    assert.deepEqual(result.candidates, []);
+  });
+
+  void it("a lead wake file is auxiliary only: flagged, candidates unaffected", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    const wtPath = addFixtureWorktree(repo, "t-old");
+    ageTree(wtPath, OLD_MTIME);
+    registerLeadSession(repo, "wk-main-1");
+
+    const snapshot = buildPruneSnapshot(repo);
+
+    assert.equal(snapshot.sourcesOk, true);
+    assert.equal(snapshot.leadWakePresent, true);
+    const result = selectFromSnapshot(snapshot);
+    assert.deepEqual(
+      result.candidates.map((c) => pruneEntryKey(c.kind, c.id)),
+      ["worktree:t-old"],
+    );
+  });
+});
+
+void describe("prune snapshot: exclusions", () => {
+  void it("main, external and symlink-escape worktrees are not entries", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    addFixtureWorktree(repo, "t-inside");
+    const extBase = fixtureDir("deus-prune-ext-");
+    fixtureGit(repo, ["worktree", "add", "-q", "-b", "deus/external-1", path.join(extBase, "ext-wt")]);
+    const outsideDir = fixtureDir("deus-prune-out-");
+    fs.symlinkSync(outsideDir, path.join(repo, ".deus", "worktrees", "escape"));
+    fixtureGit(repo, [
+      "worktree",
+      "add",
+      "-q",
+      "-b",
+      "deus/escape-1",
+      path.join(repo, ".deus", "worktrees", "escape", "wt"),
+    ]);
+
+    const snapshot = buildPruneSnapshot(repo);
+
+    assert.equal(snapshot.sourcesOk, true);
+    const keys = entryKeys(snapshot);
+    assert.ok(keys.includes("worktree:t-inside"), "control worktree is enumerated");
+    assert.ok(!keys.some((key) => key.endsWith(":ext-wt")), "external worktree excluded");
+    assert.ok(!keys.some((key) => key === "worktree:wt"), "symlink-escape worktree excluded");
+    assert.ok(
+      !snapshot.entries.some((entry) => entry.id === path.basename(repo)),
+      "main worktree excluded",
+    );
+    assert.ok(
+      snapshot.skippedExtra.some(
+        (s) => s.kind === "worktree" && s.id === "ext-wt" && s.reason === "outside-worktree-root",
+      ),
+    );
+    assert.ok(
+      snapshot.skippedExtra.some(
+        (s) => s.kind === "worktree" && s.id === "wt" && s.reason === "outside-worktree-root",
+      ),
+    );
+  });
+
+  void it("a bare main worktree is not an entry", () => {
+    const base = fixtureDir("deus-prune-bare-");
+    fixtureGit(base, ["init", "-q", "--bare", "-b", "master", "bare.git"]);
+    const bareDir = path.join(base, "bare.git");
+    fixtureGit(base, ["clone", "-q", "bare.git", "seed"]);
+    const seed = path.join(base, "seed");
+    fixtureGit(seed, ["config", "user.name", "deus-test"]);
+    fixtureGit(seed, ["config", "user.email", "deus@example.com"]);
+    fs.writeFileSync(path.join(seed, "seed.txt"), "seed\n", "utf-8");
+    fixtureGit(seed, ["add", "-A"]);
+    fixtureGit(seed, ["commit", "-qm", "init"]);
+    fixtureGit(seed, ["push", "-q", "origin", "master"]);
+    const linked = path.join(base, "linked");
+    fixtureGit(bareDir, ["worktree", "add", "-q", linked, "master"]);
+    const board = seedBoard(linked);
+    board.close();
+
+    const snapshot = buildPruneSnapshot(linked);
+
+    assert.equal(snapshot.sourcesOk, true);
+    assert.deepEqual(snapshot.entries, []);
+    assert.ok(!snapshot.skippedExtra.some((s) => s.id !== undefined && s.id.includes("bare.git")));
+  });
+
+  void it("a checked-out branch lands in skippedExtra, not in entries", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    addFixtureWorktree(repo, "wt-checked", "deus/checked-out");
+
+    const snapshot = buildPruneSnapshot(repo);
+
+    assert.equal(snapshot.sourcesOk, true);
+    assert.ok(entryKeys(snapshot).includes("worktree:wt-checked"));
+    assert.ok(!entryKeys(snapshot).includes("branch:deus/checked-out"));
+    assert.ok(
+      snapshot.skippedExtra.some(
+        (s) => s.kind === "branch" && s.id === "deus/checked-out" && s.reason === "checked-out",
+      ),
+    );
+  });
+
+  void it("a cwd below the toplevel yields a cwd-not-toplevel marker and no entries", () => {
+    const repo = makeFixtureRepo();
+    const sub = path.join(repo, "sub");
+    fs.mkdirSync(sub, { recursive: true });
+
+    const snapshot = buildPruneSnapshot(sub);
+
+    assert.equal(snapshot.sourcesOk, false);
+    assert.deepEqual(snapshot.entries, []);
+    assert.deepEqual(snapshot.skippedExtra, [{ reason: "cwd-not-toplevel" }]);
+    assert.equal(fs.existsSync(path.join(repo, ".deus", "board.db")), false);
+  });
+});
+
+void describe("prune snapshot: fail-closed sources", () => {
+  void it("a corrupted card.json fails the source and yields no candidates", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    const wtPath = addFixtureWorktree(repo, "t-old");
+    ageTree(wtPath, OLD_MTIME);
+    const cardDir = path.join(repo, ".deus", "runs", "run-bad", "bt-bad");
+    fs.mkdirSync(cardDir, { recursive: true });
+    fs.writeFileSync(path.join(cardDir, "card.json"), "not json{\n", "utf-8");
+
+    const snapshot = buildPruneSnapshot(repo);
+
+    assert.equal(snapshot.sourcesOk, false);
+    assert.ok(entryKeys(snapshot).includes("worktree:t-old"));
+    const result = selectFromSnapshot(snapshot);
+    assert.deepEqual(result.candidates, []);
+    assert.ok(result.skipped.length >= 1);
+    assert.ok(result.skipped.every((s) => s.reason === "source-error"));
+  });
+
+  void it("a missing board fails closed and creates neither board.db nor a lock", () => {
+    const repo = makeFixtureRepo();
+
+    const snapshot = buildPruneSnapshot(repo);
+
+    assert.equal(snapshot.sourcesOk, false);
+    assert.equal(fs.existsSync(path.join(repo, ".deus", "board.db")), false);
+    assert.equal(fs.existsSync(path.join(repo, ".deus", "run.lock")), false);
+    assert.equal(fs.existsSync(path.join(repo, ".deus")), false);
+  });
+
+  void it("a corrupted board file fails closed", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    fs.writeFileSync(path.join(repo, ".deus", "board.db"), "garbage-not-sqlite", "utf-8");
+
+    const snapshot = buildPruneSnapshot(repo);
+
+    assert.equal(snapshot.sourcesOk, false);
+  });
+});
+
+void describe("prune lock helper", () => {
+  void it("withPruneLock holds a prune lock and releases it on success and error", () => {
+    const repo = makeFixtureRepo();
+    const lockFile = path.join(repo, ".deus", "run.lock");
+
+    const result = withPruneLock(repo, "prune-test-run", () => {
+      const owner = JSON.parse(fs.readFileSync(lockFile, "utf-8")) as Record<string, unknown>;
+      assert.equal(owner.kind, "prune");
+      assert.equal(owner.runId, "prune-test-run");
+      return 42;
+    });
+
+    assert.equal(result, 42);
+    assert.equal(fs.existsSync(lockFile), false);
+    assert.throws(
+      () =>
+        withPruneLock(repo, "prune-test-run", () => {
+          throw new Error("boom");
+        }),
+      /boom/,
+    );
+    assert.equal(fs.existsSync(lockFile), false);
   });
 });

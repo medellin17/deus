@@ -26,6 +26,14 @@
  * selector only validates what it is given.
  */
 
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+
+import { openBoard, type BoardTask } from "./board.ts";
+import { acquireProjectLock } from "./lock.ts";
+import { readLeadSession } from "./wake.ts";
+
 export type PruneKind = "worktree" | "branch";
 
 /** One enumerated artifact in the snapshot handed to the selector. */
@@ -208,4 +216,527 @@ export function selectPruneCandidates(
   }
 
   return { candidates, protected: protectedEntries, skipped };
+}
+
+// ---------------------------------------------------------------------------
+// Enumeration adapter (card I2): read-only snapshot builder + delete-path
+// lock helper. Everything below only reads: git plumbing queries, the board
+// opened readonly, stack cards parsed but never written. No deletions here;
+// the delete path (later cards) rechecks under {@link withPruneLock}.
+// ---------------------------------------------------------------------------
+
+/** Merged base for branch candidates (ADR pin 5): local `master`, never `main`. */
+export const PRUNE_BASE_REF = "refs/heads/master";
+
+export type PruneSnapshotSkipReason =
+  | "checked-out"
+  | "cwd-not-toplevel"
+  | "outside-worktree-root";
+
+/**
+ * An enumerated object the selector never sees: a branch checked out in some
+ * worktree, a worktree registered outside our root, or the cwd guard itself.
+ * Kept in the snapshot so dry-run listings can show why it was excluded.
+ */
+export interface PruneSnapshotSkipped {
+  kind?: PruneKind;
+  id?: string;
+  reason: PruneSnapshotSkipReason;
+}
+
+export interface PruneSnapshot {
+  /** Entries for {@link selectPruneCandidates}; sorted by kind, then id. */
+  entries: PruneEntry[];
+  /** Live-set keys in {@link pruneEntryKey} format, from the CP1 checklist. */
+  liveKeys: ReadonlySet<string>;
+  /** `deus/*` branch names whose tip is an ancestor of {@link PRUNE_BASE_REF}. */
+  mergedBranches: ReadonlySet<string>;
+  /** False when any liveness source failed; the selector then finds nothing. */
+  sourcesOk: boolean;
+  skippedExtra: PruneSnapshotSkipped[];
+  /**
+   * A lead wake file is present. Auxiliary signal only (CP1 checklist, last
+   * item): its absence proves nothing and its presence binds no candidate,
+   * so it never changes `liveKeys`; later cards may surface it in listings.
+   */
+  leadWakePresent: boolean;
+}
+
+const TERMINAL_BOARD_STATUSES: ReadonlySet<string> = new Set(["done", "cancelled"]);
+const TERMINAL_CARD_STATUSES: ReadonlySet<string> = new Set(["succeeded", "cancelled"]);
+
+function gitRun(cwd: string, args: string[]): { status: number; stdout: string } {
+  const result = spawnSync("git", ["-C", cwd, ...args], {
+    encoding: "utf-8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  return { status: result.status ?? -1, stdout: result.stdout ?? "" };
+}
+
+function realPathOrResolve(target: string): string {
+  try {
+    return fs.realpathSync(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+function isInsideRoot(rootReal: string, targetReal: string): boolean {
+  const rel = path.relative(rootReal, targetReal);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function unquotePath(raw: string): string {
+  if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (typeof parsed === "string") return parsed;
+    } catch {
+      // Fall through to the raw inner text.
+    }
+    return raw.slice(1, -1);
+  }
+  return raw;
+}
+
+interface WorktreeRecord {
+  path: string;
+  bare: boolean;
+  branch?: string;
+}
+
+function parseWorktreeList(porcelain: string): WorktreeRecord[] {
+  const records: WorktreeRecord[] = [];
+  let current: WorktreeRecord | undefined;
+  for (const line of porcelain.split("\n")) {
+    if (line.startsWith("worktree ")) {
+      current = { path: unquotePath(line.slice("worktree ".length).trim()), bare: false };
+      records.push(current);
+    } else if (current !== undefined) {
+      if (line === "bare") {
+        current.bare = true;
+      } else if (line.startsWith("branch ")) {
+        const ref = line.slice("branch ".length).trim();
+        current.branch = ref.startsWith("refs/heads/")
+          ? ref.slice("refs/heads/".length)
+          : ref;
+      }
+    }
+  }
+  return records;
+}
+
+/**
+ * Newest regular-file mtime in the tree (the worktree age basis, ADR pin 4):
+ * the walk never follows symlinks (symlink entries are ignored outright, so a
+ * dangling link is not an error), skips any entry named `.git` at any depth,
+ * and returns `undefined` on the first unreadable entry — a partial maximum
+ * would silently understate activity, so any walk error invalidates the basis.
+ */
+function newestFileMtimeMs(root: string): number | undefined {
+  let newest: number | undefined;
+  const pending: string[] = [root];
+  while (pending.length > 0) {
+    const dir = pending.pop() as string;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return undefined;
+    }
+    for (const entry of entries) {
+      if (entry.name === ".git" || entry.isSymbolicLink()) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        pending.push(full);
+      } else if (entry.isFile()) {
+        let stat: fs.Stats;
+        try {
+          stat = fs.lstatSync(full);
+        } catch {
+          return undefined;
+        }
+        if (newest === undefined || stat.mtimeMs > newest) newest = stat.mtimeMs;
+      }
+    }
+  }
+  return newest;
+}
+
+/** True when following `dependsOn` edges from the task leads back to itself. */
+function dependencyReachesItself(
+  task: BoardTask,
+  byId: ReadonlyMap<string, BoardTask>,
+): boolean {
+  const seen = new Set<string>();
+  const pending: string[] = [...task.dependsOn];
+  while (pending.length > 0) {
+    const id = pending.pop() as string;
+    if (id === task.boardTaskId) return true;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const dependency = byId.get(id);
+    if (dependency !== undefined && dependency.dependsOnValid) {
+      pending.push(...dependency.dependsOn);
+    }
+  }
+  return false;
+}
+
+/**
+ * Board liveness (CP1 checklist items 1–3 and 6): non-final tasks, unresolved
+ * tasks (broken/missing/cyclic dependencies, plus their dependents), live
+ * leases, and direct dependencies of those tasks are protected; a protected
+ * task binds candidates through its artifacts, its id appearing in a
+ * worktree/branch name, and the run part of its execution reference.
+ */
+function addBoardLiveKeys(
+  tasks: readonly BoardTask[],
+  entries: readonly PruneEntry[],
+  liveKeys: Set<string>,
+  nowTs: number,
+): void {
+  const byId = new Map<string, BoardTask>(tasks.map((task) => [task.boardTaskId, task]));
+
+  const unresolved = new Set<string>();
+  for (const task of tasks) {
+    if (
+      !task.dependsOnValid ||
+      task.dependsOn.some((dep) => !byId.has(dep)) ||
+      dependencyReachesItself(task, byId)
+    ) {
+      unresolved.add(task.boardTaskId);
+    }
+  }
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const task of tasks) {
+      if (unresolved.has(task.boardTaskId) || !task.dependsOnValid) continue;
+      if (task.dependsOn.some((dep) => unresolved.has(dep))) {
+        unresolved.add(task.boardTaskId);
+        grew = true;
+      }
+    }
+  }
+
+  const core = new Set<string>();
+  for (const task of tasks) {
+    if (!TERMINAL_BOARD_STATUSES.has(task.status) || unresolved.has(task.boardTaskId)) {
+      core.add(task.boardTaskId);
+    }
+    if (task.leaseUntil !== undefined) {
+      const leaseTs = Date.parse(task.leaseUntil);
+      if (Number.isFinite(leaseTs) && leaseTs > nowTs) core.add(task.boardTaskId);
+    }
+  }
+
+  // A direct dependency of a protected task is protected with it (one hop).
+  const protectedIds = new Set<string>(core);
+  for (const id of core) {
+    const task = byId.get(id);
+    if (task === undefined || !task.dependsOnValid) continue;
+    for (const dep of task.dependsOn) {
+      if (byId.has(dep)) protectedIds.add(dep);
+    }
+  }
+
+  const worktreeIds = new Set(
+    entries.filter((entry) => entry.kind === "worktree").map((entry) => entry.id),
+  );
+  for (const id of protectedIds) {
+    const task = byId.get(id);
+    if (task === undefined) continue;
+    for (const artifact of task.artifacts) {
+      if (typeof artifact !== "string" || artifact.length === 0) continue;
+      if (artifact.startsWith("deus/")) {
+        liveKeys.add(pruneEntryKey("branch", artifact));
+      }
+      const base = path.basename(artifact);
+      if (worktreeIds.has(base)) {
+        liveKeys.add(pruneEntryKey("worktree", base));
+      }
+    }
+    for (const entry of entries) {
+      if (entry.id.includes(task.boardTaskId)) {
+        liveKeys.add(pruneEntryKey(entry.kind, entry.id));
+      }
+    }
+    if (task.executionRef !== undefined && task.executionRef.length > 0) {
+      const runPart = task.executionRef.split("/")[0] ?? "";
+      // A pathologically short run part would match unrelated names.
+      if (runPart.length >= 4) {
+        for (const entry of entries) {
+          if (entry.kind === "worktree" && entry.id.includes(runPart)) {
+            liveKeys.add(pruneEntryKey(entry.kind, entry.id));
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Stack-card liveness (CP1 checklist items 4–5): a card that is not in a
+ * terminal succeeded/cancelled state protects the worktree and branch it
+ * names. A broken or unreadable card fails the source (returns false) and
+ * still protects everything its task id names; a missing card in a non-empty
+ * task directory is unknown state and protects by task id without failing.
+ */
+function addCardLiveKeys(
+  projectDir: string,
+  entries: readonly PruneEntry[],
+  liveKeys: Set<string>,
+): boolean {
+  const runsDir = path.join(projectDir, ".deus", "runs");
+  let runDirs: fs.Dirent[];
+  try {
+    runDirs = fs.readdirSync(runsDir, { withFileTypes: true });
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+
+  const protectNamed = (taskId: string): void => {
+    if (taskId.length === 0) return;
+    for (const entry of entries) {
+      if (entry.id.includes(taskId)) {
+        liveKeys.add(pruneEntryKey(entry.kind, entry.id));
+      }
+    }
+  };
+
+  let ok = true;
+  for (const runDir of runDirs) {
+    if (runDir.isSymbolicLink() || !runDir.isDirectory()) continue;
+    const runPath = path.join(runsDir, runDir.name);
+    let taskDirs: fs.Dirent[];
+    try {
+      taskDirs = fs.readdirSync(runPath, { withFileTypes: true });
+    } catch {
+      ok = false;
+      continue;
+    }
+    for (const taskDir of taskDirs) {
+      if (taskDir.isSymbolicLink() || !taskDir.isDirectory()) continue;
+      const taskId = taskDir.name;
+      const dirPath = path.join(runPath, taskId);
+      let raw: string;
+      try {
+        raw = fs.readFileSync(path.join(dirPath, "card.json"), "utf-8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          let names: string[];
+          try {
+            names = fs.readdirSync(dirPath);
+          } catch {
+            ok = false;
+            continue;
+          }
+          if (names.length > 0) protectNamed(taskId);
+        } else {
+          ok = false;
+          protectNamed(taskId);
+        }
+        continue;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw) as unknown;
+      } catch {
+        ok = false;
+        protectNamed(taskId);
+        continue;
+      }
+      const card =
+        typeof parsed === "object" && parsed !== null
+          ? (parsed as Record<string, unknown>)
+          : undefined;
+      const status = card?.status;
+      if (card === undefined || typeof status !== "string" || status.length === 0) {
+        ok = false;
+        protectNamed(taskId);
+        continue;
+      }
+      if (TERMINAL_CARD_STATUSES.has(status)) continue;
+      protectNamed(taskId);
+      if (typeof card.worktree === "string" && card.worktree.length > 0) {
+        liveKeys.add(pruneEntryKey("worktree", path.basename(card.worktree)));
+      }
+      if (typeof card.worktreeBranch === "string" && card.worktreeBranch.startsWith("deus/")) {
+        liveKeys.add(pruneEntryKey("branch", card.worktreeBranch));
+      }
+    }
+  }
+  return ok;
+}
+
+function cwdNotToplevelSnapshot(): PruneSnapshot {
+  return {
+    entries: [],
+    liveKeys: new Set<string>(),
+    mergedBranches: new Set<string>(),
+    sourcesOk: false,
+    skippedExtra: [{ reason: "cwd-not-toplevel" }],
+    leadWakePresent: false,
+  };
+}
+
+/**
+ * Builds a read-only prune snapshot for `projectDir` (card I2): enumerates
+ * worktrees under `.deus/worktrees` and local `deus/*` branches, computes age
+ * bases and merged-into-master flags, and derives live keys from the board
+ * (readonly), stack cards and the lead wake file. Never takes the project
+ * lock and never creates `.deus`; any source failure fails closed
+ * (`sourcesOk=false`, so the selector yields no candidates).
+ *
+ * Root guard: `projectDir` counts as the project root only when its real path
+ * equals the repository toplevel's real path; otherwise the snapshot is a
+ * single `cwd-not-toplevel` marker with no entries.
+ */
+export function buildPruneSnapshot(projectDir: string): PruneSnapshot {
+  const top = gitRun(projectDir, ["rev-parse", "--show-toplevel"]);
+  if (top.status !== 0 || top.stdout.trim().length === 0) {
+    return cwdNotToplevelSnapshot();
+  }
+  const toplevelReal = realPathOrResolve(top.stdout.trim());
+  if (realPathOrResolve(projectDir) !== toplevelReal) {
+    return cwdNotToplevelSnapshot();
+  }
+
+  let sourcesOk = true;
+  const entries: PruneEntry[] = [];
+  const skippedExtra: PruneSnapshotSkipped[] = [];
+  const liveKeys = new Set<string>();
+  const mergedBranches = new Set<string>();
+
+  let worktreesRootReal: string | undefined;
+  try {
+    worktreesRootReal = fs.realpathSync(path.join(projectDir, ".deus", "worktrees"));
+  } catch {
+    worktreesRootReal = undefined;
+  }
+
+  const checkedOutBranches = new Set<string>();
+  const worktreeList = gitRun(projectDir, ["worktree", "list", "--porcelain"]);
+  if (worktreeList.status !== 0) {
+    sourcesOk = false;
+  } else {
+    for (const record of parseWorktreeList(worktreeList.stdout)) {
+      if (record.bare) continue;
+      if (record.branch !== undefined) checkedOutBranches.add(record.branch);
+      let real: string | undefined;
+      try {
+        real = fs.realpathSync(record.path);
+      } catch {
+        real = undefined;
+      }
+      if (real !== undefined && real === toplevelReal) continue;
+      if (
+        real === undefined ||
+        worktreesRootReal === undefined ||
+        !isInsideRoot(worktreesRootReal, real)
+      ) {
+        skippedExtra.push({
+          kind: "worktree",
+          id: path.basename(record.path),
+          reason: "outside-worktree-root",
+        });
+        continue;
+      }
+      entries.push({
+        kind: "worktree",
+        id: path.basename(record.path),
+        basisTs: newestFileMtimeMs(real),
+      });
+    }
+  }
+
+  const baseOk =
+    gitRun(projectDir, ["rev-parse", "--verify", "--quiet", `${PRUNE_BASE_REF}^{commit}`])
+      .status === 0;
+  if (!baseOk) sourcesOk = false;
+  const refs = gitRun(projectDir, [
+    "for-each-ref",
+    "--format=%(refname)\t%(committerdate:unix)",
+    "refs/heads/",
+  ]);
+  if (refs.status !== 0) {
+    sourcesOk = false;
+  } else {
+    for (const line of refs.stdout.split("\n")) {
+      if (line.length === 0) continue;
+      const tab = line.indexOf("\t");
+      const refname = tab >= 0 ? line.slice(0, tab) : line;
+      const name = refname.startsWith("refs/heads/")
+        ? refname.slice("refs/heads/".length)
+        : refname;
+      if (!name.startsWith("deus/")) continue;
+      if (checkedOutBranches.has(name)) {
+        skippedExtra.push({ kind: "branch", id: name, reason: "checked-out" });
+        continue;
+      }
+      const seconds = tab >= 0 ? Number.parseInt(line.slice(tab + 1), 10) : Number.NaN;
+      entries.push({
+        kind: "branch",
+        id: name,
+        basisTs: Number.isFinite(seconds) ? seconds * 1000 : undefined,
+      });
+      if (baseOk) {
+        const ancestor = gitRun(projectDir, [
+          "merge-base",
+          "--is-ancestor",
+          `refs/heads/${name}`,
+          PRUNE_BASE_REF,
+        ]);
+        if (ancestor.status === 0) {
+          mergedBranches.add(name);
+        } else if (ancestor.status !== 1) {
+          sourcesOk = false;
+        }
+      }
+    }
+  }
+
+  try {
+    const board = openBoard(projectDir, { readonly: true });
+    try {
+      addBoardLiveKeys(board.list(), entries, liveKeys, Date.now());
+    } finally {
+      board.close();
+    }
+  } catch {
+    sourcesOk = false;
+  }
+
+  if (!addCardLiveKeys(projectDir, entries, liveKeys)) {
+    sourcesOk = false;
+  }
+
+  let leadWakePresent = false;
+  try {
+    leadWakePresent = readLeadSession(projectDir) !== undefined;
+  } catch {
+    leadWakePresent = false;
+  }
+
+  entries.sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind < b.kind ? -1 : 1;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+
+  return { entries, liveKeys, mergedBranches, sourcesOk, skippedExtra, leadWakePresent };
+}
+
+/**
+ * Runs `fn` under the project lock with kind `prune` (delete path only; the
+ * dry-run snapshot never takes it). The lock is always released, including
+ * when `fn` throws.
+ */
+export function withPruneLock<T>(projectDir: string, runId: string, fn: () => T): T {
+  const lock = acquireProjectLock(projectDir, runId, "prune");
+  try {
+    return fn();
+  } finally {
+    lock.release();
+  }
 }
