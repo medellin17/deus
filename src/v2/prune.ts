@@ -265,12 +265,15 @@ export interface PruneSnapshot {
 const TERMINAL_BOARD_STATUSES: ReadonlySet<string> = new Set(["done", "cancelled"]);
 const TERMINAL_CARD_STATUSES: ReadonlySet<string> = new Set(["succeeded", "cancelled"]);
 
-function gitRun(cwd: string, args: string[]): { status: number; stdout: string } {
+function gitRun(
+  cwd: string,
+  args: string[],
+): { status: number; stdout: string; stderr: string } {
   const result = spawnSync("git", ["-C", cwd, ...args], {
     encoding: "utf-8",
     stdio: ["ignore", "pipe", "pipe"],
   });
-  return { status: result.status ?? -1, stdout: result.stdout ?? "" };
+  return { status: result.status ?? -1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
 
 function realPathOrResolve(target: string): string {
@@ -302,6 +305,7 @@ function unquotePath(raw: string): string {
 interface WorktreeRecord {
   path: string;
   bare: boolean;
+  locked: boolean;
   branch?: string;
 }
 
@@ -310,11 +314,17 @@ function parseWorktreeList(porcelain: string): WorktreeRecord[] {
   let current: WorktreeRecord | undefined;
   for (const line of porcelain.split("\n")) {
     if (line.startsWith("worktree ")) {
-      current = { path: unquotePath(line.slice("worktree ".length).trim()), bare: false };
+      current = {
+        path: unquotePath(line.slice("worktree ".length).trim()),
+        bare: false,
+        locked: false,
+      };
       records.push(current);
     } else if (current !== undefined) {
       if (line === "bare") {
         current.bare = true;
+      } else if (line === "locked" || line.startsWith("locked ")) {
+        current.locked = true;
       } else if (line.startsWith("branch ")) {
         const ref = line.slice("branch ".length).trim();
         current.branch = ref.startsWith("refs/heads/")
@@ -748,4 +758,226 @@ export function withPruneLock<T>(projectDir: string, runId: string, fn: () => T)
   } finally {
     lock.release();
   }
+}
+
+// ---------------------------------------------------------------------------
+// Worktree deletion (card I3): the first mutating prune path. Deletes only
+// the listed worktree entries handed in by the caller, and only after every
+// per-item precondition below passes at the moment of deletion.
+// ---------------------------------------------------------------------------
+
+export interface DeleteListedWorktreesOptions {
+  /** Minimum age in ms handed to the fresh selector recheck. */
+  thresholdMs: number;
+  /** Snapshot time for the recheck; defaults to the current time per item. */
+  nowTs?: number;
+}
+
+export interface SkippedWorktreeDeletion {
+  id: string;
+  /**
+   * One of: `outside`, `not-registered`, `bare-or-main`, `dirty`,
+   * `status-failed`, `detached`, `tip-mismatch`, `locked`, `live`,
+   * `changed`, `not-worktree`, `source-error`, or `git-remove-failed: …`
+   * with a truncated cause.
+   */
+  reason: string;
+}
+
+export interface DeleteListedWorktreesResult {
+  deleted: string[];
+  skipped: SkippedWorktreeDeletion[];
+  /**
+   * True when a fresh snapshot source failed mid-loop: nothing further was
+   * deleted and every remaining listed entry is `skipped(source-error)`.
+   */
+  sourceError: boolean;
+}
+
+/**
+ * Deletes the listed worktrees (card I3). Caller contract: call this only
+ * while holding the project prune lock (via {@link withPruneLock}); this
+ * function never takes the lock itself, so the CLI (card I6) recomputes the
+ * snapshot and token, then invokes it under the lock. `listed` entries are
+ * the dry-run worktree entries (snapshot ids are basenames under
+ * `<project>/.deus/worktrees`; absolute ids are accepted as paths too).
+ *
+ * Before each deletion, in order, any failure is `skipped(reason)` with the
+ * worktree untouched and the loop continuing to the next item:
+ *  1. the real path is inside the real `<project>/.deus/worktrees` root,
+ *     a matching record exists in a fresh `git worktree list --porcelain`,
+ *     and it is neither the main worktree nor bare;
+ *  2. `git -C <wt> status --porcelain` is empty;
+ *  3. HEAD is attached (`symbolic-ref -q HEAD` succeeds; detached is
+ *     skipped) and the branch tip equals HEAD;
+ *  4. the porcelain record carries no `locked` line;
+ *  5. per-item liveness recheck against a fresh snapshot: a source failure
+ *     (`sourcesOk=false`) aborts the rest of the loop (see below), a fresh
+ *     live key or a fresh selector that no longer yields the entry as a
+ *     candidate skips this item (reason `live` resp. `changed`).
+ *
+ * A source failure during the recheck is not a per-item skip: the loop
+ * aborts, `sourceError` is set, the current and every remaining listed
+ * entry are reported `skipped(source-error)`, and nothing further is
+ * deleted. Object-level state failures (dirty, detached, locked, …) are
+ * plain per-item skips and never stop later items.
+ *
+ * Deletion is one `git worktree remove <path>` call with no extra flags
+ * and no filesystem fallback: a git failure is `skipped(git-remove-failed)`
+ * with the truncated cause, never a retry by other means.
+ */
+export function deleteListedWorktrees(
+  projectDir: string,
+  listed: readonly PruneEntry[],
+  options: DeleteListedWorktreesOptions,
+): DeleteListedWorktreesResult {
+  const deleted: string[] = [];
+  const skipped: SkippedWorktreeDeletion[] = [];
+  let sourceError = false;
+
+  const worktreesRootReal = realPathOrResolve(path.join(projectDir, ".deus", "worktrees"));
+  const projectReal = realPathOrResolve(projectDir);
+
+  const abortFrom = (index: number): void => {
+    sourceError = true;
+    for (let rest = index; rest < listed.length; rest += 1) {
+      skipped.push({ id: (listed[rest] as PruneEntry).id, reason: "source-error" });
+    }
+  };
+
+  for (let index = 0; index < listed.length; index += 1) {
+    const entry = listed[index] as PruneEntry;
+    const skip = (reason: string): void => {
+      skipped.push({ id: entry.id, reason });
+    };
+
+    if (entry.kind !== "worktree") {
+      skip("not-worktree");
+      continue;
+    }
+
+    const candidatePath = path.isAbsolute(entry.id)
+      ? entry.id
+      : path.join(projectDir, ".deus", "worktrees", entry.id);
+    let candidateReal: string;
+    try {
+      candidateReal = fs.realpathSync(candidatePath);
+    } catch {
+      skip("not-registered");
+      continue;
+    }
+
+    // (1) Fresh porcelain record, not bare/main, real path inside the root.
+    const porcelain = gitRun(projectDir, ["worktree", "list", "--porcelain"]);
+    if (porcelain.status !== 0) {
+      abortFrom(index);
+      break;
+    }
+    const record = parseWorktreeList(porcelain.stdout).find((candidate) => {
+      let recordReal: string | undefined;
+      try {
+        recordReal = fs.realpathSync(candidate.path);
+      } catch {
+        recordReal = undefined;
+      }
+      return (
+        recordReal === candidateReal ||
+        path.resolve(candidate.path) === path.resolve(candidatePath)
+      );
+    });
+    if (record === undefined) {
+      skip("not-registered");
+      continue;
+    }
+    if (record.bare || candidateReal === projectReal) {
+      skip("bare-or-main");
+      continue;
+    }
+    if (!isInsideRoot(worktreesRootReal, candidateReal)) {
+      skip("outside");
+      continue;
+    }
+
+    // (2) Clean tree.
+    const statusRun = gitRun(candidateReal, ["status", "--porcelain"]);
+    if (statusRun.status !== 0) {
+      skip("status-failed");
+      continue;
+    }
+    if (statusRun.stdout.trim().length > 0) {
+      skip("dirty");
+      continue;
+    }
+
+    // (3) Attached HEAD whose branch tip is HEAD.
+    const symRef = gitRun(candidateReal, ["symbolic-ref", "-q", "HEAD"]);
+    const ref = symRef.stdout.trim();
+    if (symRef.status !== 0 || ref.length === 0) {
+      skip("detached");
+      continue;
+    }
+    const headRun = gitRun(candidateReal, ["rev-parse", "HEAD"]);
+    const tipRun = gitRun(candidateReal, ["rev-parse", `${ref}^{commit}`]);
+    if (
+      headRun.status !== 0 ||
+      tipRun.status !== 0 ||
+      headRun.stdout.trim().length === 0 ||
+      headRun.stdout.trim() !== tipRun.stdout.trim()
+    ) {
+      skip("tip-mismatch");
+      continue;
+    }
+
+    // (4) Not locked.
+    if (record.locked) {
+      skip("locked");
+      continue;
+    }
+
+    // (5) Per-item liveness recheck against a fresh snapshot.
+    const fresh = buildPruneSnapshot(projectDir);
+    if (!fresh.sourcesOk) {
+      abortFrom(index);
+      break;
+    }
+    const baseName = path.basename(candidateReal);
+    if (
+      fresh.liveKeys.has(pruneEntryKey("worktree", baseName)) ||
+      fresh.liveKeys.has(pruneEntryKey("worktree", entry.id))
+    ) {
+      skip("live");
+      continue;
+    }
+    const selection = selectPruneCandidates({
+      thresholdMs: options.thresholdMs,
+      nowTs: options.nowTs ?? Date.now(),
+      entries: fresh.entries,
+      liveKeys: fresh.liveKeys,
+      mergedBranches: fresh.mergedBranches,
+      sourcesOk: fresh.sourcesOk,
+    });
+    const stillCandidate = selection.candidates.some(
+      (candidate) =>
+        candidate.kind === "worktree" &&
+        (candidate.id === entry.id || candidate.id === baseName),
+    );
+    if (!stillCandidate) {
+      skip("changed");
+      continue;
+    }
+
+    const removeRun = gitRun(projectDir, ["worktree", "remove", record.path]);
+    if (removeRun.status !== 0) {
+      const rawCause = (removeRun.stderr || removeRun.stdout || `exit ${removeRun.status}`)
+        .split("\n")
+        .map((line) => line.trim())
+        .find((line) => line.length > 0);
+      const cause = (rawCause ?? `exit ${removeRun.status}`).slice(0, 200);
+      skip(`git-remove-failed: ${cause}`);
+      continue;
+    }
+    deleted.push(entry.id);
+  }
+
+  return { deleted, skipped, sourceError };
 }

@@ -10,6 +10,7 @@ import Database from "better-sqlite3";
 import { openBoard, type Board } from "../../v2/board.ts";
 import {
   buildPruneSnapshot,
+  deleteListedWorktrees,
   pruneEntryKey,
   selectPruneCandidates,
   withPruneLock,
@@ -823,5 +824,208 @@ void describe("prune snapshot: transitive reverse dependencies (I2 rework)", () 
       [pruneEntryKey("branch", leafBranch)],
     );
     assert.deepEqual(result.protected, []);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Worktree deletion (card I3): temp git fixtures only. Deletions happen
+// exclusively inside those fixtures, never in this repository.
+// ---------------------------------------------------------------------------
+
+function listedWorktrees(snapshot: PruneSnapshot): PruneEntry[] {
+  return snapshot.entries.filter((entry) => entry.kind === "worktree");
+}
+
+void describe("prune deletion: listed worktrees", () => {
+  void it("a clean old dead attached worktree is deleted and its branch remains", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    const wtPath = addFixtureWorktree(repo, "t-del", "deus/t-del");
+    ageTree(wtPath, OLD_MTIME);
+
+    const snapshot = buildPruneSnapshot(repo);
+    assert.equal(snapshot.sourcesOk, true);
+    const listed = listedWorktrees(snapshot);
+    assert.deepEqual(listed.map((e) => e.id), ["t-del"]);
+
+    const result = deleteListedWorktrees(repo, listed, { thresholdMs: THRESHOLD });
+
+    assert.deepEqual(result.deleted, ["t-del"]);
+    assert.deepEqual(result.skipped, []);
+    assert.equal(result.sourceError, false);
+    assert.equal(fs.existsSync(wtPath), false, "the worktree directory is gone");
+    const ref = fixtureGit(repo, ["show-ref", "--verify", "refs/heads/deus/t-del"]);
+    assert.ok(ref.includes("refs/heads/deus/t-del"), "the branch remains");
+  });
+
+  void it("a dirty worktree is skipped and left in place", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    const wtPath = addFixtureWorktree(repo, "t-dirty", "deus/t-dirty");
+    ageTree(wtPath, OLD_MTIME);
+
+    const listed = listedWorktrees(buildPruneSnapshot(repo));
+    // Dirty the tree after listing, then re-age so only cleanliness blocks.
+    fs.appendFileSync(path.join(wtPath, "seed.txt"), "dirty\n", "utf-8");
+    ageTree(wtPath, OLD_MTIME);
+
+    const result = deleteListedWorktrees(repo, listed, { thresholdMs: THRESHOLD });
+
+    assert.deepEqual(result.deleted, []);
+    assert.deepEqual(result.skipped, [{ id: "t-dirty", reason: "dirty" }]);
+    assert.equal(result.sourceError, false);
+    assert.equal(fs.existsSync(wtPath), true);
+  });
+
+  void it("a detached worktree is skipped and left in place", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    const wtPath = addFixtureWorktree(repo, "t-detached");
+    ageTree(wtPath, OLD_MTIME);
+
+    const listed = listedWorktrees(buildPruneSnapshot(repo));
+    const result = deleteListedWorktrees(repo, listed, { thresholdMs: THRESHOLD });
+
+    assert.deepEqual(result.deleted, []);
+    assert.deepEqual(result.skipped, [{ id: "t-detached", reason: "detached" }]);
+    assert.equal(result.sourceError, false);
+    assert.equal(fs.existsSync(wtPath), true);
+  });
+
+  void it("a locked worktree is skipped and left in place", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    const wtPath = addFixtureWorktree(repo, "t-locked", "deus/t-locked");
+    ageTree(wtPath, OLD_MTIME);
+    fixtureGit(repo, ["worktree", "lock", wtPath]);
+
+    const listed = listedWorktrees(buildPruneSnapshot(repo));
+    const result = deleteListedWorktrees(repo, listed, { thresholdMs: THRESHOLD });
+
+    assert.deepEqual(result.deleted, []);
+    assert.deepEqual(result.skipped, [{ id: "t-locked", reason: "locked" }]);
+    assert.equal(result.sourceError, false);
+    assert.equal(fs.existsSync(wtPath), true);
+  });
+
+  void it("a symlink escape outside the worktree root is skipped(outside) and the target stays intact", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    const outsideDir = fixtureDir("deus-prune-out-");
+    fs.mkdirSync(path.join(repo, ".deus", "worktrees"), { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(repo, ".deus", "worktrees", "escape"));
+    const viaSymlink = path.join(repo, ".deus", "worktrees", "escape", "wt");
+    fixtureGit(repo, ["worktree", "add", "-q", "-b", "deus/escape-1", viaSymlink]);
+    const realWt = path.join(outsideDir, "wt");
+    assert.equal(fs.existsSync(path.join(realWt, "seed.txt")), true);
+
+    const result = deleteListedWorktrees(
+      repo,
+      [{ kind: "worktree", id: viaSymlink }],
+      { thresholdMs: THRESHOLD },
+    );
+
+    assert.deepEqual(result.deleted, []);
+    assert.deepEqual(result.skipped, [{ id: viaSymlink, reason: "outside" }]);
+    assert.equal(result.sourceError, false);
+    assert.equal(fs.existsSync(realWt), true, "the external directory is untouched");
+    assert.equal(fs.existsSync(path.join(realWt, "seed.txt")), true);
+  });
+
+  void it("a worktree that became live after listing is skipped(live) by the recheck", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    const wtPath = addFixtureWorktree(repo, "t-became-live", "deus/t-became-live");
+    ageTree(wtPath, OLD_MTIME);
+
+    const listed = listedWorktrees(buildPruneSnapshot(repo));
+    assert.deepEqual(listed.map((e) => e.id), ["t-became-live"]);
+
+    // Real liveness change after the listing: a submitted (non-final) board
+    // task binds the worktree through its artifacts.
+    const live = seedBoard(repo);
+    const taskId = addTask(live);
+    const claim = live.claim(taskId, "main");
+    assert.ok(claim);
+    live.start(taskId, claim.claimToken, `run-live/${taskId}`);
+    live.submit(
+      taskId,
+      claim.claimToken,
+      { status: "passed" },
+      { summary: "ok", artifacts: [wtPath] },
+    );
+    live.close();
+
+    const fresh = buildPruneSnapshot(repo);
+    assert.equal(fresh.sourcesOk, true);
+    assert.ok(
+      fresh.liveKeys.has(pruneEntryKey("worktree", "t-became-live")),
+      "the fresh snapshot really sees the worktree as live",
+    );
+
+    const result = deleteListedWorktrees(repo, listed, { thresholdMs: THRESHOLD });
+
+    assert.deepEqual(result.deleted, []);
+    assert.deepEqual(result.skipped, [{ id: "t-became-live", reason: "live" }]);
+    assert.equal(result.sourceError, false);
+    assert.equal(fs.existsSync(wtPath), true);
+  });
+
+  void it("a broken source at recheck aborts: sourceError=true and nothing is deleted", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    const first = addFixtureWorktree(repo, "t-first", "deus/t-first");
+    const second = addFixtureWorktree(repo, "t-second", "deus/t-second");
+    ageTree(first, OLD_MTIME);
+    ageTree(second, OLD_MTIME);
+
+    const listed = listedWorktrees(buildPruneSnapshot(repo));
+    assert.deepEqual(listed.map((e) => e.id), ["t-first", "t-second"]);
+
+    // Break the liveness source before the call: the recheck must abort
+    // before the first deletion, not skip-and-continue.
+    fs.writeFileSync(path.join(repo, ".deus", "board.db"), "garbage-not-sqlite", "utf-8");
+
+    const result = deleteListedWorktrees(repo, listed, { thresholdMs: THRESHOLD });
+
+    assert.equal(result.sourceError, true);
+    assert.deepEqual(result.deleted, []);
+    assert.deepEqual(result.skipped, [
+      { id: "t-first", reason: "source-error" },
+      { id: "t-second", reason: "source-error" },
+    ]);
+    assert.equal(fs.existsSync(first), true);
+    assert.equal(fs.existsSync(second), true);
+  });
+
+  void it("an object-level failure skips only that item and later items are still deleted", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    const dirtyWt = addFixtureWorktree(repo, "t-a-dirty", "deus/t-a-dirty");
+    const cleanWt = addFixtureWorktree(repo, "t-b-clean", "deus/t-b-clean");
+    ageTree(dirtyWt, OLD_MTIME);
+    ageTree(cleanWt, OLD_MTIME);
+
+    const listed = listedWorktrees(buildPruneSnapshot(repo));
+    assert.deepEqual(listed.map((e) => e.id), ["t-a-dirty", "t-b-clean"]);
+
+    fs.appendFileSync(path.join(dirtyWt, "seed.txt"), "dirty\n", "utf-8");
+    ageTree(dirtyWt, OLD_MTIME);
+
+    const result = deleteListedWorktrees(repo, listed, { thresholdMs: THRESHOLD });
+
+    assert.equal(result.sourceError, false);
+    assert.deepEqual(result.skipped, [{ id: "t-a-dirty", reason: "dirty" }]);
+    assert.deepEqual(result.deleted, ["t-b-clean"]);
+    assert.equal(fs.existsSync(dirtyWt), true);
+    assert.equal(fs.existsSync(cleanWt), false);
   });
 });
