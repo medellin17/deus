@@ -32,7 +32,7 @@
 | [invariants/stack.md](invariants/stack.md) | Stack-orchestration табу C0–C6, C12–C14, C22 | Меняешь stack, планировщик или карточки |
 | [invariants/team.md](invariants/team.md) | Team/board табу C7, C8, C15, C16, C18 (финальный гейт), C21 (crash-guard partial-набора) | Меняешь team или доску |
 | [invariants/swarm.md](invariants/swarm.md) | Swarm-табу C9 | Меняешь swarm |
-| [invariants/pipelines.md](invariants/pipelines.md) | Pipeline agents и verification gate C10–C11 | Меняешь `pipelineAgents` или gate-контракт |
+| [invariants/pipelines.md](invariants/pipelines.md) | Pipeline agents, verification gate и mission contract (auto) C10–C12 | Меняешь `pipelineAgents`, gate-контракт или mission-контракт/auto-гейт |
 | [invariants/fanout.md](invariants/fanout.md) | Fan-out-табу C17/C19/C20 | Меняешь fan-out |
 
 ## Legacy V1
