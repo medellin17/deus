@@ -1,0 +1,25 @@
+вызов: карточка I1, модель opencode-go/muse-ember-1.1-free
+## I1 — prune core: чистый селектор кандидатов (2026-12-14)
+$ npm run typecheck → exit 0
+
+> agentic-orchestrator-v2@2.0.0 typecheck
+> tsc --noEmit
+
+$ node --import tsx --test src/__tests__/v2/prune.test.ts → exit 0 (tests 14, pass 14, fail 0)
+✔ prune selector: age gate (0.43477ms)
+▶ prune selector: live key format
+  ✔ keys are kind-namespaced as <kind>:<id> (0.070998ms)
+✔ prune selector: live key format (0.124867ms)
+ℹ tests 14
+ℹ suites 4
+ℹ pass 14
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 129.328895
+$ sha256sum .context/pilot-prune-2026-12-14/mission.json → exit 0
+038a6b2e2f766c86698f93c345667736c08504322f9611114d668ce03d3960c0  .context/pilot-prune-2026-12-14/mission.json
+  (совпал с CP3: 038a6b2e…3960c0)
+$ rg -n "session" src/v2/prune.ts src/__tests__/v2/prune.test.ts → exit 1 (нет совпадений; пин ADR 1: вида session в union нет)
+$ rg -n "node:fs|child_process|node:crypto|spawn|exec" src/v2/prune.ts → exit 1 (нет совпадений; селектор без I/O)
