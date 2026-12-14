@@ -10,6 +10,7 @@ import Database from "better-sqlite3";
 import { openBoard, type Board } from "../../v2/board.ts";
 import {
   buildPruneSnapshot,
+  deleteListedBranches,
   deleteListedWorktrees,
   pruneEntryKey,
   selectPruneCandidates,
@@ -1027,5 +1028,243 @@ void describe("prune deletion: listed worktrees", () => {
     assert.deepEqual(result.deleted, ["t-b-clean"]);
     assert.equal(fs.existsSync(dirtyWt), true);
     assert.equal(fs.existsSync(cleanWt), false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Branch deletion (card I4): temp git fixtures only, including a bare
+// remote for the remote-ref check. Deletions happen exclusively inside
+// those fixtures, never in this repository.
+// ---------------------------------------------------------------------------
+
+function listedBranches(snapshot: PruneSnapshot): PruneEntry[] {
+  return snapshot.entries.filter((entry) => entry.kind === "branch");
+}
+
+function branchRefExists(repo: string, name: string): boolean {
+  try {
+    fixtureGit(repo, ["show-ref", "--verify", "--quiet", `refs/heads/${name}`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+void describe("prune deletion: listed branches", () => {
+  void it("a branch merged into master is deleted; an unlisted merged branch stays", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    mergedOldBranch(repo, "deus/del-merged", "feat.txt");
+    mergedOldBranch(repo, "deus/keep-unlisted", "keep.txt");
+
+    const snapshot = buildPruneSnapshot(repo);
+    assert.equal(snapshot.sourcesOk, true);
+    const listed = listedBranches(snapshot).filter(
+      (entry) => entry.id === "deus/del-merged",
+    );
+    assert.deepEqual(listed.map((e) => e.id), ["deus/del-merged"]);
+
+    const result = deleteListedBranches(repo, listed, { thresholdMs: THRESHOLD });
+
+    assert.deepEqual(result.deleted, ["deus/del-merged"]);
+    assert.deepEqual(result.skipped, []);
+    assert.equal(result.sourceError, false);
+    assert.equal(branchRefExists(repo, "deus/del-merged"), false, "local ref is gone");
+    assert.equal(
+      branchRefExists(repo, "deus/keep-unlisted"),
+      true,
+      "only listed branches are deleted, even when merged",
+    );
+  });
+
+  void it("a branch merged only into a pilot branch is skipped(unmerged) and stays", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    commitOnBranch(repo, "deus/pilot-only-del", "pilot.txt");
+    fixtureGit(repo, ["checkout", "-q", "-b", "pilot-side", "master"]);
+    fixtureGit(repo, ["merge", "-q", "--no-ff", "deus/pilot-only-del", "-m", "pilot merge"]);
+    fixtureGit(repo, ["checkout", "-q", "master"]);
+
+    const listed = listedBranches(buildPruneSnapshot(repo));
+    assert.deepEqual(listed.map((e) => e.id), ["deus/pilot-only-del"]);
+
+    const result = deleteListedBranches(repo, listed, { thresholdMs: THRESHOLD });
+
+    assert.deepEqual(result.deleted, []);
+    assert.deepEqual(result.skipped, [{ id: "deus/pilot-only-del", reason: "unmerged" }]);
+    assert.equal(result.sourceError, false);
+    assert.equal(branchRefExists(repo, "deus/pilot-only-del"), true);
+  });
+
+  void it("an unmerged branch is skipped(unmerged) and stays", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    commitOnBranch(repo, "deus/unmerged-del", "u.txt");
+
+    const listed = listedBranches(buildPruneSnapshot(repo));
+    assert.deepEqual(listed.map((e) => e.id), ["deus/unmerged-del"]);
+
+    const result = deleteListedBranches(repo, listed, { thresholdMs: THRESHOLD });
+
+    assert.deepEqual(result.deleted, []);
+    assert.deepEqual(result.skipped, [{ id: "deus/unmerged-del", reason: "unmerged" }]);
+    assert.equal(result.sourceError, false);
+    assert.equal(branchRefExists(repo, "deus/unmerged-del"), true);
+  });
+
+  void it("a branch checked out in a live worktree is skipped(checked-out) without an attempt", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    mergedOldBranch(repo, "deus/checked-del", "c.txt");
+
+    const listed = listedBranches(buildPruneSnapshot(repo));
+    assert.deepEqual(listed.map((e) => e.id), ["deus/checked-del"]);
+
+    // Really hold the branch in a registered worktree at call time.
+    const wtPath = path.join(repo, ".deus", "worktrees", "wt-holds");
+    fs.mkdirSync(path.dirname(wtPath), { recursive: true });
+    fixtureGit(repo, ["worktree", "add", "-q", wtPath, "deus/checked-del"]);
+    assert.ok(
+      fixtureGit(repo, ["worktree", "list", "--porcelain"]).includes(
+        "branch refs/heads/deus/checked-del",
+      ),
+      "the fresh porcelain really shows the branch checked out",
+    );
+
+    const result = deleteListedBranches(repo, listed, { thresholdMs: THRESHOLD });
+
+    assert.deepEqual(result.deleted, []);
+    assert.deepEqual(result.skipped, [{ id: "deus/checked-del", reason: "checked-out" }]);
+    assert.equal(result.sourceError, false);
+    assert.equal(branchRefExists(repo, "deus/checked-del"), true, "the branch stays");
+    assert.equal(fs.existsSync(wtPath), true, "the holding worktree stays");
+  });
+
+  void it("the remote ref and remote-tracking ref of the deleted branch are untouched", () => {
+    const repo = makeFixtureRepo();
+    const remoteBase = fixtureDir("deus-prune-bare-");
+    fixtureGit(remoteBase, ["init", "-q", "--bare", "-b", "master", "remote.git"]);
+    const remote = path.join(remoteBase, "remote.git");
+    fixtureGit(repo, ["remote", "add", "origin", remote]);
+    mergedOldBranch(repo, "deus/remote-br", "remote.txt");
+    fixtureGit(repo, ["push", "-q", "origin", "deus/remote-br"]);
+    const board = seedBoard(repo);
+    board.close();
+
+    const beforeRemote = fixtureGit(remote, ["show-ref"]);
+    const beforeTracking = fixtureGit(repo, [
+      "show-ref",
+      "--verify",
+      "refs/remotes/origin/deus/remote-br",
+    ]);
+    assert.ok(beforeRemote.includes("refs/heads/deus/remote-br"));
+    assert.ok(beforeTracking.includes("refs/remotes/origin/deus/remote-br"));
+
+    const listed = listedBranches(buildPruneSnapshot(repo));
+    assert.deepEqual(listed.map((e) => e.id), ["deus/remote-br"]);
+
+    const result = deleteListedBranches(repo, listed, { thresholdMs: THRESHOLD });
+
+    assert.deepEqual(result.deleted, ["deus/remote-br"]);
+    assert.deepEqual(result.skipped, []);
+    assert.equal(result.sourceError, false);
+    assert.equal(branchRefExists(repo, "deus/remote-br"), false, "local ref is gone");
+    assert.equal(
+      fixtureGit(remote, ["show-ref"]),
+      beforeRemote,
+      "the bare remote refs are unchanged",
+    );
+    assert.equal(
+      fixtureGit(repo, ["show-ref", "--verify", "refs/remotes/origin/deus/remote-br"]),
+      beforeTracking,
+      "the remote-tracking ref is unchanged",
+    );
+  });
+
+  void it("a branch that became live after listing is skipped(live) by the recheck", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    mergedOldBranch(repo, "deus/become-live", "live.txt");
+
+    const listed = listedBranches(buildPruneSnapshot(repo));
+    assert.deepEqual(listed.map((e) => e.id), ["deus/become-live"]);
+
+    // Real liveness change after the listing: a submitted (non-final) board
+    // task binds the branch through its artifacts.
+    const live = seedBoard(repo);
+    const taskId = addTask(live);
+    const claim = live.claim(taskId, "main");
+    assert.ok(claim);
+    live.start(taskId, claim.claimToken, `run-live/${taskId}`);
+    live.submit(
+      taskId,
+      claim.claimToken,
+      { status: "passed" },
+      { summary: "ok", artifacts: ["deus/become-live"] },
+    );
+    live.close();
+
+    const fresh = buildPruneSnapshot(repo);
+    assert.equal(fresh.sourcesOk, true);
+    assert.ok(
+      fresh.liveKeys.has(pruneEntryKey("branch", "deus/become-live")),
+      "the fresh snapshot really sees the branch as live",
+    );
+
+    const result = deleteListedBranches(repo, listed, { thresholdMs: THRESHOLD });
+
+    assert.deepEqual(result.deleted, []);
+    assert.deepEqual(result.skipped, [{ id: "deus/become-live", reason: "live" }]);
+    assert.equal(result.sourceError, false);
+    assert.equal(branchRefExists(repo, "deus/become-live"), true);
+  });
+
+  void it("a broken source at recheck aborts: sourceError=true and nothing is deleted", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    mergedOldBranch(repo, "deus/broken-a", "a.txt");
+    mergedOldBranch(repo, "deus/broken-b", "b.txt");
+
+    const listed = listedBranches(buildPruneSnapshot(repo));
+    assert.deepEqual(listed.map((e) => e.id), ["deus/broken-a", "deus/broken-b"]);
+
+    // Break the liveness source before the call: the recheck must abort
+    // before the first deletion, not skip-and-continue.
+    fs.writeFileSync(path.join(repo, ".deus", "board.db"), "garbage-not-sqlite", "utf-8");
+
+    const result = deleteListedBranches(repo, listed, { thresholdMs: THRESHOLD });
+
+    assert.equal(result.sourceError, true);
+    assert.deepEqual(result.deleted, []);
+    assert.deepEqual(result.skipped, [
+      { id: "deus/broken-a", reason: "source-error" },
+      { id: "deus/broken-b", reason: "source-error" },
+    ]);
+    assert.equal(branchRefExists(repo, "deus/broken-a"), true);
+    assert.equal(branchRefExists(repo, "deus/broken-b"), true);
+  });
+
+  void it("a branch deleted after listing is skipped(not-found)", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    mergedOldBranch(repo, "deus/gone", "gone.txt");
+
+    const listed = listedBranches(buildPruneSnapshot(repo));
+    assert.deepEqual(listed.map((e) => e.id), ["deus/gone"]);
+
+    fixtureGit(repo, ["update-ref", "-d", "refs/heads/deus/gone"]);
+
+    const result = deleteListedBranches(repo, listed, { thresholdMs: THRESHOLD });
+
+    assert.deepEqual(result.deleted, []);
+    assert.deepEqual(result.skipped, [{ id: "deus/gone", reason: "not-found" }]);
+    assert.equal(result.sourceError, false);
   });
 });

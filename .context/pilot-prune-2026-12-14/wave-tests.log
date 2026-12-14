@@ -334,3 +334,124 @@ $ rg -n "removeWorkdir|rmSync" src/v2/prune.ts → exit 1 (нет совпаде
 $ rg -n -- "--force" src/v2/prune.ts src/__tests__/v2/prune.test.ts → exit 1 (нет совпадений)
 $ rg -n "session" src/v2/prune.ts src/__tests__/v2/prune.test.ts → exit 1 (нет совпадений; пин ADR 1)
 I3 rg-session exit=1 (см. строки выше)
+
+## I4 — удаление перечисленных смерженных веток deus/* (2026-12-14)
+$ npm run typecheck → exit 0
+
+> agentic-orchestrator-v2@2.0.0 typecheck
+> tsc --noEmit
+
+$ node --import tsx --test src/__tests__/v2/prune.test.ts → exit 0 (tests 49, pass 49, fail 0; было 41, +8 I4)
+▶ prune selector: candidates and protected
+  ✔ old dead worktree is a candidate (1.16687ms)
+  ✔ old live worktree is protected, not a candidate (0.175589ms)
+  ✔ live key of one kind does not protect the other kind (0.200568ms)
+  ✔ old merged deus branch is a candidate (0.151329ms)
+  ✔ old live merged deus branch is protected (0.164618ms)
+✔ prune selector: candidates and protected (2.933242ms)
+▶ prune selector: skipped
+  ✔ old unmerged deus branch is skipped, never a candidate (0.205558ms)
+  ✔ non-deus branch is not a candidate, even when old, dead and merged (0.145499ms)
+  ✔ future basis is skipped with invalid-basis (0.185988ms)
+  ✔ NaN and missing bases are skipped with invalid-basis (0.201068ms)
+  ✔ sourcesOk=false yields no candidates and every entry skipped(source-error) (0.216058ms)
+✔ prune selector: skipped (1.282008ms)
+▶ prune selector: age gate
+  ✔ young entries are absent from every bucket, live or not (0.156699ms)
+  ✔ age exactly at the threshold is not a candidate (0.094509ms)
+  ✔ one millisecond past the threshold is a candidate (0.123459ms)
+✔ prune selector: age gate (0.515186ms)
+▶ prune selector: live key format
+  ✔ keys are kind-namespaced as <kind>:<id> (0.076139ms)
+✔ prune selector: live key format (0.147379ms)
+▶ prune snapshot: candidates
+  ✔ old worktree with aged subdirectory files and an old merged branch are candidates (81.208147ms)
+  ✔ a fresh file in a subdirectory makes an old-looking worktree young (33.151292ms)
+  ✔ a branch merged only into a pilot branch is not a candidate (56.14286ms)
+✔ prune snapshot: candidates (170.705876ms)
+▶ prune snapshot: live protection
+  ✔ board artifacts protect a merged branch (53.747131ms)
+  ✔ a running task protects the worktree named by its execution reference (33.610588ms)
+  ✔ a non-final task protects its done dependency's branch (53.661712ms)
+  ✔ a done task with broken stored dependencies is live (unresolved) (49.446592ms)
+  ✔ a running stack card protects its worktree and branch (29.990362ms)
+  ✔ a lead wake file is auxiliary only: flagged, candidates unaffected (33.590288ms)
+✔ prune snapshot: live protection (254.40381ms)
+▶ prune snapshot: exclusions
+  ✔ main, external and symlink-escape worktrees are not entries (43.175549ms)
+  ✔ a bare main worktree is not an entry (157.694147ms)
+  ✔ a checked-out branch lands in skippedExtra, not in entries (33.955715ms)
+  ✔ a cwd below the toplevel yields a cwd-not-toplevel marker and no entries (18.215411ms)
+✔ prune snapshot: exclusions (253.28351ms)
+▶ prune snapshot: fail-closed sources
+  ✔ a corrupted card.json fails the source and yields no candidates (32.168021ms)
+  ✔ a missing board fails closed and creates neither board.db nor a lock (25.917049ms)
+  ✔ a corrupted board file fails closed (27.582164ms)
+✔ prune snapshot: fail-closed sources (85.901363ms)
+▶ prune lock helper
+  ✔ withPruneLock holds a prune lock and releases it on success and error (17.984574ms)
+✔ prune lock helper (18.081102ms)
+▶ prune snapshot: transitive reverse dependencies (I2 rework)
+  ✔ a non-final task protects a done leaf two hops down the chain (54.242427ms)
+  ✔ a done chain without a non-final root leaves its leaf a candidate (54.296526ms)
+✔ prune snapshot: transitive reverse dependencies (I2 rework) (108.715701ms)
+▶ prune deletion: listed worktrees
+  ✔ a clean old dead attached worktree is deleted and its branch remains (63.642969ms)
+  ✔ a dirty worktree is skipped and left in place (38.536902ms)
+  ✔ a detached worktree is skipped and left in place (39.747032ms)
+  ✔ a locked worktree is skipped and left in place (48.289781ms)
+  ✔ a symlink escape outside the worktree root is skipped(outside) and the target stays intact (27.180477ms)
+  ✔ a worktree that became live after listing is skipped(live) by the recheck (66.359964ms)
+  ✔ a broken source at recheck aborts: sourceError=true and nothing is deleted (62.814167ms)
+  ✔ an object-level failure skips only that item and later items are still deleted (70.989051ms)
+✔ prune deletion: listed worktrees (418.116218ms)
+▶ prune deletion: listed branches
+  ✔ a branch merged into master is deleted; an unlisted merged branch stays (102.973784ms)
+  ✔ a branch merged only into a pilot branch is skipped(unmerged) and stays (78.65507ms)
+  ✔ an unmerged branch is skipped(unmerged) and stays (65.135056ms)
+  ✔ a branch checked out in a live worktree is skipped(checked-out) without an attempt (74.30836ms)
+  ✔ the remote ref and remote-tracking ref of the deleted branch are untouched (104.203242ms)
+  ✔ a branch that became live after listing is skipped(live) by the recheck (81.536563ms)
+  ✔ a broken source at recheck aborts: sourceError=true and nothing is deleted (92.890867ms)
+  ✔ a branch deleted after listing is skipped(not-found) (64.393931ms)
+✔ prune deletion: listed branches (664.598318ms)
+ℹ tests 49
+ℹ suites 12
+ℹ pass 49
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2266.142917
+$ node --import tsx --test src/__tests__/v2/lock.test.ts → exit 0 (tests 12, pass 12, fail 0; регрессия)
+▶ isAlive
+  ✔ sees a dead process through ESRCH (0.583625ms)
+  ✔ treats EPERM as alive: the process exists, it is just not ours (0.130889ms)
+  ✔ is alive for the current process (0.130879ms)
+✔ isAlive (1.763903ms)
+▶ acquireFileLock
+  ✔ creates the file, its parent directory and releases it (0.811052ms)
+  ✔ takes over a dead owner and refuses a live one without waiting (27.525353ms)
+  ✔ does not release a lock rewritten by another owner (0.392037ms)
+✔ acquireFileLock (29.017659ms)
+▶ acquireProjectLock
+  ✔ takes and releases the lock (0.629804ms)
+  ✔ refuses a second run while the first is alive (0.540834ms)
+  ✔ steals a lock whose owner is dead (25.384953ms)
+  ✔ does not release a lock that belongs to someone else (0.605055ms)
+  ✔ steals an unreadable lock once it is old enough (0.589885ms)
+  ✔ treats a fresh unreadable lock as busy instead of stealing it (0.355247ms)
+✔ acquireProjectLock (28.560644ms)
+ℹ tests 12
+ℹ suites 3
+ℹ pass 12
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 164.839332
+$ sha256sum .context/pilot-prune-2026-12-14/mission.json → exit 0
+038a6b2e2f766c86698f93c345667736c08504322f9611114d668ce03d3960c0  .context/pilot-prune-2026-12-14/mission.json
+  (совпал с CP3: 038a6b2e…3960c0)
+$ rg -n -- "-D" src/v2/prune.ts → exit 1 (нет совпадений; удаление только -d argv-массивом, force-формы нет)
+$ rg -n "session" src/v2/prune.ts src/__tests__/v2/prune.test.ts → exit 1 (нет совпадений; пин ADR 1)

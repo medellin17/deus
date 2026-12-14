@@ -981,3 +981,195 @@ export function deleteListedWorktrees(
 
   return { deleted, skipped, sourceError };
 }
+
+// ---------------------------------------------------------------------------
+// Branch deletion (card I4): the second mutating prune path. Deletes only
+// the listed local `deus/*` branches handed in by the caller, and only those
+// still merged into the base ref at the moment of deletion. Remote refs are
+// never touched: the only mutating call is one argv-array
+// `git branch -d <name>` per branch, with the safe (refusing unmerged tips)
+// form and never a force form.
+// ---------------------------------------------------------------------------
+
+export interface DeleteListedBranchesOptions {
+  /** Minimum age in ms handed to the fresh selector recheck. */
+  thresholdMs: number;
+  /** Snapshot time for the recheck; defaults to the current time per item. */
+  nowTs?: number;
+}
+
+export interface SkippedBranchDeletion {
+  id: string;
+  /**
+   * One of: `not-branch`, `not-found`, `checked-out`, `live`, `unmerged`,
+   * `changed`, `source-error`, or `git-delete-failed: …` with a truncated
+   * cause.
+   */
+  reason: string;
+}
+
+export interface DeleteListedBranchesResult {
+  deleted: string[];
+  skipped: SkippedBranchDeletion[];
+  /**
+   * True when a fresh snapshot source failed mid-loop: nothing further was
+   * deleted and every remaining listed entry is `skipped(source-error)`.
+   */
+  sourceError: boolean;
+}
+
+/**
+ * Deletes the listed branches (card I4). Caller contract: call this only
+ * while holding the project prune lock (via {@link withPruneLock}); this
+ * function never takes the lock itself, so the CLI (card I6) recomputes the
+ * snapshot and token, then invokes it under the lock. `listedBranches`
+ * entries are the dry-run branch entries (snapshot ids are branch names
+ * such as `deus/t-done`); bare branch names are accepted too. Only listed
+ * branches are ever considered — an unlisted merged branch is untouched.
+ *
+ * Before each deletion, in order, any failure is `skipped(reason)` with the
+ * branch untouched and the loop continuing to the next item:
+ *  1. a fresh {@link buildPruneSnapshot} succeeded (`sourcesOk`); a source
+ *     failure here aborts the rest of the loop (see below);
+ *  2. the branch ref still exists (`not-found`);
+ *  3. no fresh `git worktree list --porcelain` record has this branch
+ *     checked out (`checked-out`, no deletion attempted);
+ *  4. the branch is not live under the fresh snapshot (`live`);
+ *  5. the branch tip is an ancestor of {@link PRUNE_BASE_REF} right now,
+ *     via a fresh `merge-base --is-ancestor` (`unmerged`);
+ *  6. the fresh selector still yields the branch as a candidate
+ *     (`changed` covers young-again, non-`deus/*` and any other drift).
+ *
+ * A source failure during the recheck is not a per-item skip: the loop
+ * aborts, `sourceError` is set, the current and every remaining listed
+ * entry are reported `skipped(source-error)`, and nothing further is
+ * deleted. Object-level state failures (not-found, checked-out, live,
+ * unmerged, changed) are plain per-item skips and never stop later items.
+ *
+ * Deletion is one `git branch -d <name>` call (argv array, no shell) when
+ * preconditions pass: a git failure is `skipped(git-delete-failed)` with
+ * the truncated cause, never a retry by other means. Remote-tracking and
+ * remote refs are never passed to any git call here.
+ */
+export function deleteListedBranches(
+  projectDir: string,
+  listedBranches: readonly (PruneEntry | string)[],
+  options: DeleteListedBranchesOptions,
+): DeleteListedBranchesResult {
+  const deleted: string[] = [];
+  const skipped: SkippedBranchDeletion[] = [];
+  let sourceError = false;
+
+  const ids: string[] = listedBranches.map((item) =>
+    typeof item === "string" ? item : item.id,
+  );
+
+  const abortFrom = (index: number): void => {
+    sourceError = true;
+    for (let rest = index; rest < listedBranches.length; rest += 1) {
+      skipped.push({ id: ids[rest] as string, reason: "source-error" });
+    }
+  };
+
+  for (let index = 0; index < listedBranches.length; index += 1) {
+    const item = listedBranches[index] as PruneEntry | string;
+    const rawId = ids[index] as string;
+    const name = rawId.startsWith("refs/heads/")
+      ? rawId.slice("refs/heads/".length)
+      : rawId;
+    const skip = (reason: string): void => {
+      skipped.push({ id: rawId, reason });
+    };
+
+    if (typeof item !== "string" && item.kind !== "branch") {
+      skip("not-branch");
+      continue;
+    }
+
+    // (1) Fresh snapshot; a source failure aborts the remaining loop.
+    const fresh = buildPruneSnapshot(projectDir);
+    if (!fresh.sourcesOk) {
+      abortFrom(index);
+      break;
+    }
+
+    // (2) The branch ref still exists.
+    const exists = gitRun(projectDir, [
+      "show-ref",
+      "--verify",
+      "--quiet",
+      `refs/heads/${name}`,
+    ]);
+    if (exists.status !== 0) {
+      skip("not-found");
+      continue;
+    }
+
+    // (3) Not checked out in any registered worktree (fresh porcelain).
+    const porcelain = gitRun(projectDir, ["worktree", "list", "--porcelain"]);
+    if (porcelain.status !== 0) {
+      abortFrom(index);
+      break;
+    }
+    const checkedOut = parseWorktreeList(porcelain.stdout).some(
+      (record) => record.branch === name,
+    );
+    if (checkedOut) {
+      skip("checked-out");
+      continue;
+    }
+
+    // (4) Not live under the fresh snapshot.
+    if (fresh.liveKeys.has(pruneEntryKey("branch", name))) {
+      skip("live");
+      continue;
+    }
+
+    // (5) Tip is an ancestor of the base ref right now.
+    const ancestor = gitRun(projectDir, [
+      "merge-base",
+      "--is-ancestor",
+      `refs/heads/${name}`,
+      PRUNE_BASE_REF,
+    ]);
+    if (ancestor.status === 1) {
+      skip("unmerged");
+      continue;
+    }
+    if (ancestor.status !== 0) {
+      skip("unmerged");
+      continue;
+    }
+
+    // (6) The fresh selector still yields this branch as a candidate.
+    const selection = selectPruneCandidates({
+      thresholdMs: options.thresholdMs,
+      nowTs: options.nowTs ?? Date.now(),
+      entries: fresh.entries,
+      liveKeys: fresh.liveKeys,
+      mergedBranches: fresh.mergedBranches,
+      sourcesOk: fresh.sourcesOk,
+    });
+    const stillCandidate = selection.candidates.some(
+      (candidate) => candidate.kind === "branch" && candidate.id === name,
+    );
+    if (!stillCandidate) {
+      skip("changed");
+      continue;
+    }
+
+    const deleteRun = gitRun(projectDir, ["branch", "-d", name]);
+    if (deleteRun.status !== 0) {
+      const rawCause = (deleteRun.stderr || deleteRun.stdout || `exit ${deleteRun.status}`)
+        .split("\n")
+        .map((line) => line.trim())
+        .find((line) => line.length > 0);
+      const cause = (rawCause ?? `exit ${deleteRun.status}`).slice(0, 200);
+      skip(`git-delete-failed: ${cause}`);
+      continue;
+    }
+    deleted.push(name);
+  }
+
+  return { deleted, skipped, sourceError };
+}
