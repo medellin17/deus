@@ -1,0 +1,622 @@
+вызов: карточка I1, модель opencode-go/muse-ember-1.1-free
+## I1 — prune core: чистый селектор кандидатов (2026-12-14)
+$ npm run typecheck → exit 0
+
+> agentic-orchestrator-v2@2.0.0 typecheck
+> tsc --noEmit
+
+$ node --import tsx --test src/__tests__/v2/prune.test.ts → exit 0 (tests 14, pass 14, fail 0)
+✔ prune selector: age gate (0.43477ms)
+▶ prune selector: live key format
+  ✔ keys are kind-namespaced as <kind>:<id> (0.070998ms)
+✔ prune selector: live key format (0.124867ms)
+ℹ tests 14
+ℹ suites 4
+ℹ pass 14
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 129.328895
+$ sha256sum .context/pilot-prune-2026-12-14/mission.json → exit 0
+038a6b2e2f766c86698f93c345667736c08504322f9611114d668ce03d3960c0  .context/pilot-prune-2026-12-14/mission.json
+  (совпал с CP3: 038a6b2e…3960c0)
+$ rg -n "session" src/v2/prune.ts src/__tests__/v2/prune.test.ts → exit 1 (нет совпадений; пин ADR 1: вида session в union нет)
+$ rg -n "node:fs|child_process|node:crypto|spawn|exec" src/v2/prune.ts → exit 1 (нет совпадений; селектор без I/O)
+вызов: карточка I2, модель opencode-go/muse-ember-1.1-free
+## I2 — перечисление снимка (read-only) и lock-хелпер delete-пути (2026-12-14)
+$ npm run typecheck → exit 0
+
+> agentic-orchestrator-v2@2.0.0 typecheck
+> tsc --noEmit
+
+$ node --import tsx --test src/__tests__/v2/prune.test.ts → exit 0 (tests 31, pass 31, fail 0)
+▶ prune selector: candidates and protected
+  ✔ old dead worktree is a candidate (0.964208ms)
+  ✔ old live worktree is protected, not a candidate (0.154354ms)
+  ✔ live key of one kind does not protect the other kind (0.174915ms)
+  ✔ old merged deus branch is a candidate (0.129474ms)
+  ✔ old live merged deus branch is protected (0.132084ms)
+✔ prune selector: candidates and protected (2.436679ms)
+▶ prune selector: skipped
+  ✔ old unmerged deus branch is skipped, never a candidate (0.170275ms)
+  ✔ non-deus branch is not a candidate, even when old, dead and merged (0.129144ms)
+  ✔ future basis is skipped with invalid-basis (0.192075ms)
+  ✔ NaN and missing bases are skipped with invalid-basis (0.143094ms)
+  ✔ sourcesOk=false yields no candidates and every entry skipped(source-error) (0.184026ms)
+✔ prune selector: skipped (1.079831ms)
+▶ prune selector: age gate
+  ✔ young entries are absent from every bucket, live or not (0.136674ms)
+  ✔ age exactly at the threshold is not a candidate (0.083372ms)
+  ✔ one millisecond past the threshold is a candidate (0.086753ms)
+✔ prune selector: age gate (0.431413ms)
+▶ prune selector: live key format
+  ✔ keys are kind-namespaced as <kind>:<id> (0.058482ms)
+✔ prune selector: live key format (0.110763ms)
+▶ prune snapshot: candidates
+  ✔ old worktree with aged subdirectory files and an old merged branch are candidates (56.332839ms)
+  ✔ a fresh file in a subdirectory makes an old-looking worktree young (29.267016ms)
+  ✔ a branch merged only into a pilot branch is not a candidate (51.524841ms)
+✔ prune snapshot: candidates (137.330152ms)
+▶ prune snapshot: live protection
+  ✔ board artifacts protect a merged branch (47.744003ms)
+  ✔ a running task protects the worktree named by its execution reference (29.560134ms)
+  ✔ a non-final task protects its done dependency's branch (47.23384ms)
+  ✔ a done task with broken stored dependencies is live (unresolved) (47.856427ms)
+  ✔ a running stack card protects its worktree and branch (29.881533ms)
+  ✔ a lead wake file is auxiliary only: flagged, candidates unaffected (28.527164ms)
+✔ prune snapshot: live protection (231.149722ms)
+▶ prune snapshot: exclusions
+  ✔ main, external and symlink-escape worktrees are not entries (41.411093ms)
+  ✔ a bare main worktree is not an entry (48.790083ms)
+  ✔ a checked-out branch lands in skippedExtra, not in entries (30.210112ms)
+  ✔ a cwd below the toplevel yields a cwd-not-toplevel marker and no entries (17.224902ms)
+✔ prune snapshot: exclusions (137.850407ms)
+▶ prune snapshot: fail-closed sources
+  ✔ a corrupted card.json fails the source and yields no candidates (29.260836ms)
+  ✔ a missing board fails closed and creates neither board.db nor a lock (22.481332ms)
+  ✔ a corrupted board file fails closed (24.15421ms)
+✔ prune snapshot: fail-closed sources (76.058432ms)
+▶ prune lock helper
+  ✔ withPruneLock holds a prune lock and releases it on success and error (15.934656ms)
+✔ prune lock helper (16.030018ms)
+ℹ tests 31
+ℹ suites 9
+ℹ pass 31
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 747.986755
+$ node --import tsx --test src/__tests__/v2/lock.test.ts → exit 0 (tests 12, pass 12, fail 0; регрессия RunKind)
+▶ isAlive
+  ✔ sees a dead process through ESRCH (0.526085ms)
+  ✔ treats EPERM as alive: the process exists, it is just not ours (0.110423ms)
+  ✔ is alive for the current process (0.108553ms)
+✔ isAlive (1.577465ms)
+▶ acquireFileLock
+  ✔ creates the file, its parent directory and releases it (0.827804ms)
+  ✔ takes over a dead owner and refuses a live one without waiting (23.353767ms)
+  ✔ does not release a lock rewritten by another owner (0.305679ms)
+✔ acquireFileLock (24.744667ms)
+▶ acquireProjectLock
+  ✔ takes and releases the lock (0.541315ms)
+  ✔ refuses a second run while the first is alive (0.481614ms)
+  ✔ steals a lock whose owner is dead (24.418277ms)
+  ✔ does not release a lock that belongs to someone else (0.457263ms)
+  ✔ steals an unreadable lock once it is old enough (0.505954ms)
+  ✔ treats a fresh unreadable lock as busy instead of stealing it (0.295498ms)
+✔ acquireProjectLock (27.059183ms)
+ℹ tests 12
+ℹ suites 3
+ℹ pass 12
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 141.851982
+$ sha256sum .context/pilot-prune-2026-12-14/mission.json → exit 0
+038a6b2e2f766c86698f93c345667736c08504322f9611114d668ce03d3960c0  .context/pilot-prune-2026-12-14/mission.json
+  (совпал с CP3: 038a6b2e…3960c0)
+rg-session exit=1 (пишется в лог строкой ниже)
+$ rg -n "session" src/v2/prune.ts src/__tests__/v2/prune.test.ts → exit 1 (нет совпадений; пин ADR 1: вида session в union нет)
+вызов: карточка I2-rework, модель opencode-go/muse-ember-1.1-free
+## I2-rework — транзитивное замыкание обратных зависимостей (verifier Major) (2026-12-14)
+$ npm run typecheck → exit 0
+
+> agentic-orchestrator-v2@2.0.0 typecheck
+> tsc --noEmit
+
+$ node --import tsx --test src/__tests__/v2/prune.test.ts → exit 0 (tests 33, pass 33, fail 0)
+▶ prune selector: candidates and protected
+  ✔ old dead worktree is a candidate (0.986228ms)
+  ✔ old live worktree is protected, not a candidate (0.139722ms)
+  ✔ live key of one kind does not protect the other kind (0.167971ms)
+  ✔ old merged deus branch is a candidate (0.131361ms)
+  ✔ old live merged deus branch is protected (0.126261ms)
+✔ prune selector: candidates and protected (2.42372ms)
+▶ prune selector: skipped
+  ✔ old unmerged deus branch is skipped, never a candidate (0.170571ms)
+  ✔ non-deus branch is not a candidate, even when old, dead and merged (0.130722ms)
+  ✔ future basis is skipped with invalid-basis (0.184391ms)
+  ✔ NaN and missing bases are skipped with invalid-basis (0.142001ms)
+  ✔ sourcesOk=false yields no candidates and every entry skipped(source-error) (0.201662ms)
+✔ prune selector: skipped (1.095879ms)
+▶ prune selector: age gate
+  ✔ young entries are absent from every bucket, live or not (0.195251ms)
+  ✔ age exactly at the threshold is not a candidate (0.10515ms)
+  ✔ one millisecond past the threshold is a candidate (0.122371ms)
+✔ prune selector: age gate (0.637095ms)
+▶ prune selector: live key format
+  ✔ keys are kind-namespaced as <kind>:<id> (0.091871ms)
+✔ prune selector: live key format (0.180872ms)
+▶ prune snapshot: candidates
+  ✔ old worktree with aged subdirectory files and an old merged branch are candidates (75.68577ms)
+  ✔ a fresh file in a subdirectory makes an old-looking worktree young (32.891291ms)
+  ✔ a branch merged only into a pilot branch is not a candidate (58.072181ms)
+✔ prune snapshot: candidates (166.858742ms)
+▶ prune snapshot: live protection
+  ✔ board artifacts protect a merged branch (52.433995ms)
+  ✔ a running task protects the worktree named by its execution reference (32.148585ms)
+  ✔ a non-final task protects its done dependency's branch (52.710688ms)
+  ✔ a done task with broken stored dependencies is live (unresolved) (52.744399ms)
+  ✔ a running stack card protects its worktree and branch (32.263546ms)
+  ✔ a lead wake file is auxiliary only: flagged, candidates unaffected (32.673209ms)
+✔ prune snapshot: live protection (255.338433ms)
+▶ prune snapshot: exclusions
+  ✔ main, external and symlink-escape worktrees are not entries (47.245944ms)
+  ✔ a bare main worktree is not an entry (62.861918ms)
+  ✔ a checked-out branch lands in skippedExtra, not in entries (39.463903ms)
+  ✔ a cwd below the toplevel yields a cwd-not-toplevel marker and no entries (20.662443ms)
+✔ prune snapshot: exclusions (170.502641ms)
+▶ prune snapshot: fail-closed sources
+  ✔ a corrupted card.json fails the source and yields no candidates (36.856052ms)
+  ✔ a missing board fails closed and creates neither board.db nor a lock (29.452013ms)
+  ✔ a corrupted board file fails closed (33.218252ms)
+✔ prune snapshot: fail-closed sources (99.82661ms)
+▶ prune lock helper
+  ✔ withPruneLock holds a prune lock and releases it on success and error (21.526609ms)
+✔ prune lock helper (21.683831ms)
+▶ prune snapshot: transitive reverse dependencies (I2 rework)
+  ✔ a non-final task protects a done leaf two hops down the chain (62.514963ms)
+  ✔ a done chain without a non-final root leaves its leaf a candidate (55.494408ms)
+✔ prune snapshot: transitive reverse dependencies (I2 rework) (118.219712ms)
+ℹ tests 33
+ℹ suites 10
+ℹ pass 33
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1005.076735
+$ node --import tsx --test src/__tests__/v2/lock.test.ts → exit 0 (tests 12, pass 12, fail 0; регрессия)
+▶ isAlive
+  ✔ sees a dead process through ESRCH (0.521244ms)
+  ✔ treats EPERM as alive: the process exists, it is just not ours (0.112231ms)
+  ✔ is alive for the current process (0.110361ms)
+✔ isAlive (1.579443ms)
+▶ acquireFileLock
+  ✔ creates the file, its parent directory and releases it (0.706415ms)
+  ✔ takes over a dead owner and refuses a live one without waiting (22.671058ms)
+  ✔ does not release a lock rewritten by another owner (0.299232ms)
+✔ acquireFileLock (23.917229ms)
+▶ acquireProjectLock
+  ✔ takes and releases the lock (0.555054ms)
+  ✔ refuses a second run while the first is alive (0.477893ms)
+  ✔ steals a lock whose owner is dead (24.510833ms)
+  ✔ does not release a lock that belongs to someone else (0.546884ms)
+  ✔ steals an unreadable lock once it is old enough (0.674865ms)
+  ✔ treats a fresh unreadable lock as busy instead of stealing it (0.393413ms)
+✔ acquireProjectLock (27.603818ms)
+ℹ tests 12
+ℹ suites 3
+ℹ pass 12
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 160.903838
+$ sha256sum .context/pilot-prune-2026-12-14/mission.json → exit 0
+038a6b2e2f766c86698f93c345667736c08504322f9611114d668ce03d3960c0  .context/pilot-prune-2026-12-14/mission.json
+  (совпал с CP3: 038a6b2e…3960c0)
+rg-session exit=1 (см. строку ниже)
+$ rg -n "session" src/v2/prune.ts src/__tests__/v2/prune.test.ts → exit 1 (нет совпадений; пин ADR 1)
+
+## I3 — удаление перечисленных worktree (2026-12-14)
+$ npm run typecheck → exit 0
+
+> agentic-orchestrator-v2@2.0.0 typecheck
+> tsc --noEmit
+
+$ node --import tsx --test src/__tests__/v2/prune.test.ts → exit 0 (tests 41, pass 41, fail 0; было 33, +8 I3)
+▶ prune selector: candidates and protected
+  ✔ old dead worktree is a candidate (0.950928ms)
+  ✔ old live worktree is protected, not a candidate (0.14197ms)
+  ✔ live key of one kind does not protect the other kind (0.163319ms)
+  ✔ old merged deus branch is a candidate (0.12124ms)
+  ✔ old live merged deus branch is protected (0.139029ms)
+✔ prune selector: candidates and protected (2.393204ms)
+▶ prune selector: skipped
+  ✔ old unmerged deus branch is skipped, never a candidate (0.17769ms)
+  ✔ non-deus branch is not a candidate, even when old, dead and merged (0.12539ms)
+  ✔ future basis is skipped with invalid-basis (0.15267ms)
+  ✔ NaN and missing bases are skipped with invalid-basis (0.138889ms)
+  ✔ sourcesOk=false yields no candidates and every entry skipped(source-error) (0.18532ms)
+✔ prune selector: skipped (1.032918ms)
+▶ prune selector: age gate
+  ✔ young entries are absent from every bucket, live or not (0.12846ms)
+  ✔ age exactly at the threshold is not a candidate (0.08089ms)
+  ✔ one millisecond past the threshold is a candidate (0.07625ms)
+✔ prune selector: age gate (0.39055ms)
+▶ prune selector: live key format
+  ✔ keys are kind-namespaced as <kind>:<id> (0.05711ms)
+✔ prune selector: live key format (0.10808ms)
+▶ prune snapshot: candidates
+  ✔ old worktree with aged subdirectory files and an old merged branch are candidates (59.321903ms)
+  ✔ a fresh file in a subdirectory makes an old-looking worktree young (31.530497ms)
+  ✔ a branch merged only into a pilot branch is not a candidate (54.960693ms)
+✔ prune snapshot: candidates (145.984082ms)
+▶ prune snapshot: live protection
+  ✔ board artifacts protect a merged branch (50.387363ms)
+  ✔ a running task protects the worktree named by its execution reference (32.377545ms)
+  ✔ a non-final task protects its done dependency's branch (50.828862ms)
+  ✔ a done task with broken stored dependencies is live (unresolved) (50.242134ms)
+  ✔ a running stack card protects its worktree and branch (33.187193ms)
+  ✔ a lead wake file is auxiliary only: flagged, candidates unaffected (31.185727ms)
+✔ prune snapshot: live protection (248.537804ms)
+▶ prune snapshot: exclusions
+  ✔ main, external and symlink-escape worktrees are not entries (44.251078ms)
+  ✔ a bare main worktree is not an entry (49.445165ms)
+  ✔ a checked-out branch lands in skippedExtra, not in entries (32.649294ms)
+  ✔ a cwd below the toplevel yields a cwd-not-toplevel marker and no entries (17.26868ms)
+✔ prune snapshot: exclusions (143.820387ms)
+▶ prune snapshot: fail-closed sources
+  ✔ a corrupted card.json fails the source and yields no candidates (31.214317ms)
+  ✔ a missing board fails closed and creates neither board.db nor a lock (23.760055ms)
+  ✔ a corrupted board file fails closed (25.70445ms)
+✔ prune snapshot: fail-closed sources (80.849732ms)
+▶ prune lock helper
+  ✔ withPruneLock holds a prune lock and releases it on success and error (16.226593ms)
+✔ prune lock helper (16.306903ms)
+▶ prune snapshot: transitive reverse dependencies (I2 rework)
+  ✔ a non-final task protects a done leaf two hops down the chain (50.522353ms)
+  ✔ a done chain without a non-final root leaves its leaf a candidate (51.094322ms)
+✔ prune snapshot: transitive reverse dependencies (I2 rework) (101.763345ms)
+▶ prune deletion: listed worktrees
+  ✔ a clean old dead attached worktree is deleted and its branch remains (60.466299ms)
+  ✔ a dirty worktree is skipped and left in place (37.888091ms)
+  ✔ a detached worktree is skipped and left in place (38.088401ms)
+  ✔ a locked worktree is skipped and left in place (49.885793ms)
+  ✔ a symlink escape outside the worktree root is skipped(outside) and the target stays intact (27.339416ms)
+  ✔ a worktree that became live after listing is skipped(live) by the recheck (63.447752ms)
+  ✔ a broken source at recheck aborts: sourceError=true and nothing is deleted (60.834747ms)
+  ✔ an object-level failure skips only that item and later items are still deleted (68.65382ms)
+✔ prune deletion: listed worktrees (407.093138ms)
+ℹ tests 41
+ℹ suites 11
+ℹ pass 41
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1336.596115
+$ node --import tsx --test src/__tests__/v2/lock.test.ts → exit 0 (tests 12, pass 12, fail 0; регрессия)
+▶ isAlive
+  ✔ sees a dead process through ESRCH (0.504559ms)
+  ✔ treats EPERM as alive: the process exists, it is just not ours (0.11362ms)
+  ✔ is alive for the current process (0.102379ms)
+✔ isAlive (1.516236ms)
+▶ acquireFileLock
+  ✔ creates the file, its parent directory and releases it (0.661558ms)
+  ✔ takes over a dead owner and refuses a live one without waiting (19.543252ms)
+  ✔ does not release a lock rewritten by another owner (0.26485ms)
+✔ acquireFileLock (20.681189ms)
+▶ acquireProjectLock
+  ✔ takes and releases the lock (0.529769ms)
+  ✔ refuses a second run while the first is alive (0.469189ms)
+  ✔ steals a lock whose owner is dead (18.399665ms)
+  ✔ does not release a lock that belongs to someone else (0.344779ms)
+  ✔ steals an unreadable lock once it is old enough (0.477209ms)
+  ✔ treats a fresh unreadable lock as busy instead of stealing it (0.291699ms)
+✔ acquireProjectLock (20.845249ms)
+ℹ tests 12
+ℹ suites 3
+ℹ pass 12
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 131.579388
+$ sha256sum .context/pilot-prune-2026-12-14/mission.json → exit 0
+038a6b2e2f766c86698f93c345667736c08504322f9611114d668ce03d3960c0  .context/pilot-prune-2026-12-14/mission.json
+  (совпал с CP3: 038a6b2e…3960c0)
+$ rg -n "removeWorkdir|rmSync" src/v2/prune.ts → exit 1 (нет совпадений)
+$ rg -n -- "--force" src/v2/prune.ts src/__tests__/v2/prune.test.ts → exit 1 (нет совпадений)
+$ rg -n "session" src/v2/prune.ts src/__tests__/v2/prune.test.ts → exit 1 (нет совпадений; пин ADR 1)
+I3 rg-session exit=1 (см. строки выше)
+
+## I4 — удаление перечисленных смерженных веток deus/* (2026-12-14)
+$ npm run typecheck → exit 0
+
+> agentic-orchestrator-v2@2.0.0 typecheck
+> tsc --noEmit
+
+$ node --import tsx --test src/__tests__/v2/prune.test.ts → exit 0 (tests 49, pass 49, fail 0; было 41, +8 I4)
+▶ prune selector: candidates and protected
+  ✔ old dead worktree is a candidate (1.16687ms)
+  ✔ old live worktree is protected, not a candidate (0.175589ms)
+  ✔ live key of one kind does not protect the other kind (0.200568ms)
+  ✔ old merged deus branch is a candidate (0.151329ms)
+  ✔ old live merged deus branch is protected (0.164618ms)
+✔ prune selector: candidates and protected (2.933242ms)
+▶ prune selector: skipped
+  ✔ old unmerged deus branch is skipped, never a candidate (0.205558ms)
+  ✔ non-deus branch is not a candidate, even when old, dead and merged (0.145499ms)
+  ✔ future basis is skipped with invalid-basis (0.185988ms)
+  ✔ NaN and missing bases are skipped with invalid-basis (0.201068ms)
+  ✔ sourcesOk=false yields no candidates and every entry skipped(source-error) (0.216058ms)
+✔ prune selector: skipped (1.282008ms)
+▶ prune selector: age gate
+  ✔ young entries are absent from every bucket, live or not (0.156699ms)
+  ✔ age exactly at the threshold is not a candidate (0.094509ms)
+  ✔ one millisecond past the threshold is a candidate (0.123459ms)
+✔ prune selector: age gate (0.515186ms)
+▶ prune selector: live key format
+  ✔ keys are kind-namespaced as <kind>:<id> (0.076139ms)
+✔ prune selector: live key format (0.147379ms)
+▶ prune snapshot: candidates
+  ✔ old worktree with aged subdirectory files and an old merged branch are candidates (81.208147ms)
+  ✔ a fresh file in a subdirectory makes an old-looking worktree young (33.151292ms)
+  ✔ a branch merged only into a pilot branch is not a candidate (56.14286ms)
+✔ prune snapshot: candidates (170.705876ms)
+▶ prune snapshot: live protection
+  ✔ board artifacts protect a merged branch (53.747131ms)
+  ✔ a running task protects the worktree named by its execution reference (33.610588ms)
+  ✔ a non-final task protects its done dependency's branch (53.661712ms)
+  ✔ a done task with broken stored dependencies is live (unresolved) (49.446592ms)
+  ✔ a running stack card protects its worktree and branch (29.990362ms)
+  ✔ a lead wake file is auxiliary only: flagged, candidates unaffected (33.590288ms)
+✔ prune snapshot: live protection (254.40381ms)
+▶ prune snapshot: exclusions
+  ✔ main, external and symlink-escape worktrees are not entries (43.175549ms)
+  ✔ a bare main worktree is not an entry (157.694147ms)
+  ✔ a checked-out branch lands in skippedExtra, not in entries (33.955715ms)
+  ✔ a cwd below the toplevel yields a cwd-not-toplevel marker and no entries (18.215411ms)
+✔ prune snapshot: exclusions (253.28351ms)
+▶ prune snapshot: fail-closed sources
+  ✔ a corrupted card.json fails the source and yields no candidates (32.168021ms)
+  ✔ a missing board fails closed and creates neither board.db nor a lock (25.917049ms)
+  ✔ a corrupted board file fails closed (27.582164ms)
+✔ prune snapshot: fail-closed sources (85.901363ms)
+▶ prune lock helper
+  ✔ withPruneLock holds a prune lock and releases it on success and error (17.984574ms)
+✔ prune lock helper (18.081102ms)
+▶ prune snapshot: transitive reverse dependencies (I2 rework)
+  ✔ a non-final task protects a done leaf two hops down the chain (54.242427ms)
+  ✔ a done chain without a non-final root leaves its leaf a candidate (54.296526ms)
+✔ prune snapshot: transitive reverse dependencies (I2 rework) (108.715701ms)
+▶ prune deletion: listed worktrees
+  ✔ a clean old dead attached worktree is deleted and its branch remains (63.642969ms)
+  ✔ a dirty worktree is skipped and left in place (38.536902ms)
+  ✔ a detached worktree is skipped and left in place (39.747032ms)
+  ✔ a locked worktree is skipped and left in place (48.289781ms)
+  ✔ a symlink escape outside the worktree root is skipped(outside) and the target stays intact (27.180477ms)
+  ✔ a worktree that became live after listing is skipped(live) by the recheck (66.359964ms)
+  ✔ a broken source at recheck aborts: sourceError=true and nothing is deleted (62.814167ms)
+  ✔ an object-level failure skips only that item and later items are still deleted (70.989051ms)
+✔ prune deletion: listed worktrees (418.116218ms)
+▶ prune deletion: listed branches
+  ✔ a branch merged into master is deleted; an unlisted merged branch stays (102.973784ms)
+  ✔ a branch merged only into a pilot branch is skipped(unmerged) and stays (78.65507ms)
+  ✔ an unmerged branch is skipped(unmerged) and stays (65.135056ms)
+  ✔ a branch checked out in a live worktree is skipped(checked-out) without an attempt (74.30836ms)
+  ✔ the remote ref and remote-tracking ref of the deleted branch are untouched (104.203242ms)
+  ✔ a branch that became live after listing is skipped(live) by the recheck (81.536563ms)
+  ✔ a broken source at recheck aborts: sourceError=true and nothing is deleted (92.890867ms)
+  ✔ a branch deleted after listing is skipped(not-found) (64.393931ms)
+✔ prune deletion: listed branches (664.598318ms)
+ℹ tests 49
+ℹ suites 12
+ℹ pass 49
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2266.142917
+$ node --import tsx --test src/__tests__/v2/lock.test.ts → exit 0 (tests 12, pass 12, fail 0; регрессия)
+▶ isAlive
+  ✔ sees a dead process through ESRCH (0.583625ms)
+  ✔ treats EPERM as alive: the process exists, it is just not ours (0.130889ms)
+  ✔ is alive for the current process (0.130879ms)
+✔ isAlive (1.763903ms)
+▶ acquireFileLock
+  ✔ creates the file, its parent directory and releases it (0.811052ms)
+  ✔ takes over a dead owner and refuses a live one without waiting (27.525353ms)
+  ✔ does not release a lock rewritten by another owner (0.392037ms)
+✔ acquireFileLock (29.017659ms)
+▶ acquireProjectLock
+  ✔ takes and releases the lock (0.629804ms)
+  ✔ refuses a second run while the first is alive (0.540834ms)
+  ✔ steals a lock whose owner is dead (25.384953ms)
+  ✔ does not release a lock that belongs to someone else (0.605055ms)
+  ✔ steals an unreadable lock once it is old enough (0.589885ms)
+  ✔ treats a fresh unreadable lock as busy instead of stealing it (0.355247ms)
+✔ acquireProjectLock (28.560644ms)
+ℹ tests 12
+ℹ suites 3
+ℹ pass 12
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 164.839332
+$ sha256sum .context/pilot-prune-2026-12-14/mission.json → exit 0
+038a6b2e2f766c86698f93c345667736c08504322f9611114d668ce03d3960c0  .context/pilot-prune-2026-12-14/mission.json
+  (совпал с CP3: 038a6b2e…3960c0)
+$ rg -n -- "-D" src/v2/prune.ts → exit 1 (нет совпадений; удаление только -d argv-массивом, force-формы нет)
+$ rg -n "session" src/v2/prune.ts src/__tests__/v2/prune.test.ts → exit 1 (нет совпадений; пин ADR 1)
+вызов: карточка I6, модель opencode-go/muse-ember-1.1-free
+## I6 — CLI wiring: --prune/--older-than/--dry-run/--prune-token, allowlist, токен §1.2 (2026-12-14)
+$ npm run typecheck → exit 0
+
+> agentic-orchestrator-v2@2.0.0 typecheck
+> tsc --noEmit
+
+$ node --import tsx --test src/__tests__/v2/cli-prune.test.ts → exit 0 (tests 15, pass 15, fail 0)
+  Покрытие: dry+токен без мутаций; delete без токена/чужой хеш/чужой порог/протухший (3601с, хеш пересчитан тестом)/изменившийся снимок → exit 1 и фикстура цела; валидный токен удаляет ровно listed (worktree+смерженная ветка), повтор тем же токеном → exit 1, свежий пустой dry+токен → exit 0; --dry-run --older-than не удаляет; грамматика 0d/-5d/1.5d/30/abc/пусто → exit 1; allowlist таблично 72 кейса (71 флаговая комбинация + позиционный task) с --prune → exit 1, обратно 3 prune-флага без --prune → exit 1; --prune --help/-h → exit 0 без удалений; --older-than=30d → exit 1; битая board.db на delete → exit 1 до токена (sourcesOk-гейт), ноль удалений. ADR-отклонение от литерала плана: --service-url не в парсере и не в allowlist (пин ADR 1, фабрики сессий нет) ⇒ unknown option exit 1 в обеих комбинациях (тест пинит).
+$ node --import tsx --test src/__tests__/v2/prune.test.ts → exit 0 (tests 49, pass 49, fail 0; регрессия I1–I4)
+$ node --import tsx src/v2/cli.ts --cwd <fixture> --prune → exit 0 (smoke dry)
+branch|deus/old-merged|1577923200000|old
+worktree|t-old|1580504400000|old
+skipped|branch|deus/t-old-wt|checked-out
+skipped|branch|deus/unmerged|unmerged
+prune-token: 1797279333.54c15499b84f76de54bddeb6e3ec39f45ea7f70a1e580298c88c3e63c059a74e
+$ node --import tsx src/v2/cli.ts --cwd <fixture> --prune --older-than 30d --prune-token <dry-token> → exit 0 (smoke delete)
+branch|deus/old-merged|1577923200000|old
+worktree|t-old|1580504400000|old
+skipped|branch|deus/t-old-wt|checked-out
+skipped|branch|deus/unmerged|unmerged
+deleted|worktree|t-old
+deleted|branch|deus/old-merged
+$ git branch --format=%(refname:short) → deus/t-old-wt, master, deus/unmerged (listed deleted, unlisted kept)
+deus/t-old-wt
+master
+deus/unmerged
+$ sha256sum .context/pilot-prune-2026-12-14/mission.json → exit 0
+038a6b2e2f766c86698f93c345667736c08504322f9611114d668ce03d3960c0  .context/pilot-prune-2026-12-14/mission.json
+  (совпал с CP3: 038a6b2e…3960c0)
+вызов: карточка I7, модель opencode-go/muse-ember-1.1-free
+## I7 — Тесты: retention, live-protection, dry-run (evidence A3) (2026-12-14)
+$ backup перед волной: tar czf ~/.local/state/deus-pilot/bundles/pilot-deus/pre-i7-20261214T202521Z.tgz .deus → exit 0; test -s <tar> && tar tzf <tar> → exit 0
+$ node --import tsx --test src/__tests__/v2/prune.test.ts → exit 0 (tests 62, pass 62, fail 0; было 49, +13 I7)
+  Покрытие I7 (модуль): базис ветки = committer date (author-old/committer-fresh merged — не кандидат и отсутствует из всех бакетов; author-fresh/committer-old — кандидат; фикстура на GIT_AUTHOR_DATE/GIT_COMMITTER_DATE); live-protection параметризованно по всем нефинальным статусам backlog/claimed/running/review/blocked/awaiting_spec × (ветка+worktree) — каждый защищает оба вида; терминальные done/cancelled не защищают (оба артефакта кандидаты); walk: dangling+loop symlinks не ломают базис (basis = aged regular file), недостижимый подкаталог после chmod 000 → basis undefined → skipped invalid-basis (в привилегированной среде ветка теста честно фиксирует читаемость); доска умирает после удаления 1-й ветки внутри цикла deleteListedBranches (reference-transaction hook фикстуры роняет board.db при committed-удалении 1-й ветки) → 2-я skipped source-error и цела, sourceError=true; cross-kind модульно: та же битая доска → deleteListedWorktrees sourceError, затем deleteListedBranches сам sourceError, удалений веток нет.
+$ node --import tsx --test src/__tests__/v2/cli-prune.test.ts → exit 0 (tests 27, pass 27, fail 0; было 15, +12 I7)
+  Покрытие I7 (CLI): граница порога на dry ±60с от 30d (ровно N и N+1мс запинены модульно в I1); dry FS-снапшот без .deus: дерево фикстуры идентично (хеши файлов вне .git), .deus не создан, кандидатов 0 (fail-closed); с доской: board.db хеш и mtime неизменны; пустой запуск: dry пустой список+токен exit 0, delete свежим токеном exit 0 без удалений; пустой снимок + мёртвая доска: delete → exit 1 source-гейтом до токена (хеш пустого списка совпал бы); битая доска на dry → exit 0, 0 кандидатов, skipped source-error; false-old CLI: свежий файл в подкаталоге worktree → worktree не кандидат на dry; стал-живым между dry и delete (review-задача с artifacts на обоих кандидатов) → mismatch exit 1, фикстура цела; токен-классы: future issued, abc.<hash>, <hash> без issued, пустой hash (issued.), issued без точки, malformed без точки, 3601с → все exit 1, фикстура цела; валиден issued−3595с при верном хеше (ровно 3600с живым спавном не пинится из-за секундного тика старта — граница запинена кодом: PRUNE_TOKEN_TTL_SEC=3600 cli.ts:1865 и условие ageSec<=TTL cli.ts:1989; живой брекет 3595 валиден / 3601 невалиден); lock-busy CLI: prune-lock удержан в тест-процессе (acquireProjectLock) → delete валидным токеном exit 1 «lock is busy», фикстура цела, lock отпущен; cross-kind CLI: board жива на перечислении и токен-проверке, умирает в worktree-фазе (fsmonitor-hook фикстуры на git status до recheck роняет board.db) → worktree skipped source-error, веточная фаза сама skipped source-error, удалений обоих видов нет, exit 1.
+$ npm test → exit 0 (tests 1661, pass 1661, fail 0, suites 231; baseline 1572 + I1–I6 тесты 64 + I7 тесты 25 = 1661)
+$ npm run typecheck → exit 0
+$ sha256sum .context/pilot-prune-2026-12-14/mission.json → 038a6b2e2f766c86698f93c345667736c08504322f9611114d668ce03d3960c0 (совпал с CP3)
+$ rg -n "session" src/v2/prune.ts src/__tests__/v2/prune.test.ts src/__tests__/v2/cli-prune.test.ts → exit 1 (совпадений нет; ADR-пин I5 удалён; литерал --board-flow в allowlist-кейсе cli-prune заменён на stack)
+$ стабильность: hook/граничные тесты прогнаны ×3 (cross-kind CLI + boundary token; mid-loop hook + walk + cross-kind module) → каждый раз pass, fail 0
+Код src/ не изменён; тестами баг не вскрыт (фиксов не было). Вне коммита I7 оставлены чужие изменения рабочего дерева: BACKLOG.md (правка вне этой сессии, не трогали) и untracked RESEARCH-CONDUCTOR-OPENCODE.md.
+вызов: карточка I8, модель opencode-go/muse-ember-1.1-free
+## I8 — Docs: README и инварианты (A4) (2026-12-14)
+doc-builder update-mode (apply=true; waiver не нужен — CP3 расширил mission workspace: SYSTEM_INVARIANTS.md, invariants/** разрешены). Полный отчёт: .context/pilot-prune-2026-12-14/doc-update-report.md
+Что обновлено: src/v2/README.md — секция «--prune: чистка старых worktree и веток» (команда npm run v2 -- --cwd … --prune [--older-than][--dry-run][--prune-token]; dry-run по умолчанию 30d + пример вывода kind|id|basisTs|reason + prune-token; токен двухшагово: TTL 60мин, пересчёт снимка, повтор→mismatch; удаляет только listed worktree без --force и смерженные в master deus/* через -d; НЕ удаляет живые/немерженные/не-deus/чекаунутые/remote/грязные/detached/locked и сессии (их нет в объёме — --service-url отсутствует); доска readonly-источник живости: битая ⇒ dry skipped(source-error) exit0 без кандидатов, delete exit1 ноль удалений; пустой список: dry только токен, delete свежим токеном exit0; exit: dry0/delete ok0/токен-ввод-источник-lock1) + «очистка --prune» в буллете team.md списка документации; src/v2/docs/files.md — строка prune.ts; src/v2/docs/team.md — короткий раздел «Очистка старых worktree и веток (--prune)» с pointer на README-канон; invariants/team.md — домен team/board, новый раздел C23 (4 правила: dry readonly+токен-под-lock; fail-closed источники; только listed без force (-d, база master refs/heads/master); строгий базис возраста committer-date/newest-mtime, ровно порог — не кандидат) каждое с носителем-проверкой (имена тестов сверены rg по prune.test.ts/cli-prune.test.ts — все совпали); SYSTEM_INVARIANTS.md — строка домена Team дополнена C23 по формату индекса.
+$ rg -n -- "--prune" src/v2/README.md → exit 0, 10 совпадений (≥3: команда/dry-run/пример)
+$ npm run typecheck → exit 0
+$ sha256sum .context/pilot-prune-2026-12-14/mission.json → 038a6b2e2f766c86698f93c345667736c08504322f9611114d668ce03d3960c0 (совпал с CP3; дельта применена в diff, waiver/follow-up не нужен)
+$ rg -n -- "-D" src/v2/prune.ts → exit 1 (нет совпадений; носитель инварианта «без force»)
+$ git diff --stat → только docs-scope (README/docs·invariants·SYSTEM_INVARIANTS) + evidence; код src/v2/*.ts не тронут; ADR/options исторические не переписывались (—service-url там — история пина ADR 1)
+Не тронуто: INDEX.md (вне write-scope I8 и mission allow; новый документ не создавался), knowledge/ (новых записей нет), чужие M BACKLOG.md / ?? RESEARCH-CONDUCTOR-OPENCODE.md.
+Аудит (doc-auditor): отложен следующим шагом — причина: полный аудит структуры доков вне write-scope A4; I9/A5 смотрит diff пилота целиком (зафиксировано в doc-update-report.md).
+вызов: карточка I8-rework, модель opencode-go/muse-ember-1.1-free
+## I8-rework — verifier fail (verify_rework 0→1): README про отсутствующую доску (2026-12-14)
+Defect code по verifier: README.md:85-86 «её отсутствие нормально (живых задач нет)» противоречил коду (board.ts readonly-open отсутствующей ⇒ BoardError not_found; prune.ts catch ⇒ sourcesOk=false ⇒ 0 кандидатов, всё skipped(source-error); delete ⇒ source-gate exit1 до токена). Код раннера не тронут — он прав и запинен тестами (prune.test.ts «a missing board fails closed and creates neither board.db nor a lock», cli-prune.test.ts missing-board кейсы).
+Исправлено: README абзац про доску переписан — отсутствие доски = тот же fail-closed, что битая доска (dry: 0 кандидатов, skipped(source-error), exit 0; delete: exit 1 до токена, ноль удалений). Соседи проверены rg («отсутств/живых задач нет»): ошибка была только в README; invariants/team.md C23 её не повторяет (не тронут), src/v2/docs/team.md:118 — про baseline, верно. В коммит rework включён также ранее лежавший M wave-tests.log (фикс опечатки «грязные-длительное» → «грязные/detached/locked», сделан в I8 после коммита). INDEX.md Minor вне скоупа не чинен (вне mission allow) — post-pilot doc-auditor рекомендация.
+$ rg -n -- "--prune" src/v2/README.md → exit 0 (10 совпадений, ≥3)
+$ npm run typecheck → exit 0
+$ sha256sum .context/pilot-prune-2026-12-14/mission.json → 038a6b2e2f766c86698f93c345667736c08504322f9611114d668ce03d3960c0 (совпал с CP3)
+
+вызов: карточка CL1, модель opencode-go/muse-ember-1.1-free
+## CL1 — Acceptance ledger A1–A5 с evidence (2026-12-15)
+$ git worktree list --porcelain (A1, до) → exit 0
+worktree /mnt/disk-e/vibecoding/Project-Systems/deus
+HEAD 93d4605c77b2805441bb59ce5d72b6824f8215a2
+branch refs/heads/pilot/prune-2026-12-14
+
+worktree /mnt/disk-e/vibecoding/Projects/ai-data-extraction-work/benchmark_tasks/task-01/base
+HEAD d6853df3f331f52cd054b4d99228659948e266d9
+detached
+
+worktree /mnt/disk-e/vibecoding/Projects/ai-data-extraction-work/benchmark_tasks/task-04/base
+HEAD 92d6803121ffaeb16145e4e13178fc2e385f123c
+detached
+
+worktree /mnt/disk-e/vibecoding/Projects/ai-data-extraction-work/benchmark_tasks/task-07/base
+HEAD 3458420603fff14d3bad078ab2f34022dba78739
+detached
+
+worktree /mnt/disk-e/vibecoding/Projects/ai-data-extraction-work/benchmark_tasks/task-08/base
+HEAD d8a9ec679cce6f7e6951c36dbe6e5fe2c9e0fe62
+detached
+
+worktree /mnt/disk-e/vibecoding/Projects/ai-data-extraction-work/benchmark_tasks/task-09/base
+HEAD d8a9ec679cce6f7e6951c36dbe6e5fe2c9e0fe62
+detached
+
+worktree /mnt/disk-e/vibecoding/Projects/ai-data-extraction-work/benchmark_tasks/task-10/base
+HEAD b13c18457539201b053d02e3c6ded94e34bb7c8d
+detached
+
+worktree /mnt/disk-e/vibecoding/Projects/ai-data-extraction-work/benchmark_tasks/task-11/base
+HEAD d8a9ec679cce6f7e6951c36dbe6e5fe2c9e0fe62
+detached
+$ git branch --list 'deus/*' (A1, до) → exit 0 (пусто)
+$ npm run v2 -- --prune --dry-run → exit 0 (A1, cwd=deus, живой репозиторий)
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --prune --dry-run
+
+skipped|worktree|base|outside-worktree-root
+skipped|worktree|base|outside-worktree-root
+skipped|worktree|base|outside-worktree-root
+skipped|worktree|base|outside-worktree-root
+skipped|worktree|base|outside-worktree-root
+skipped|worktree|base|outside-worktree-root
+skipped|worktree|base|outside-worktree-root
+prune-token: 1797287941.3d9deb4e95edb4d1aa7c54fdcdfc0595bee2977597f81eedbf3c8fec544c2020
+$ git worktree list --porcelain (A1, после) → exit 0; diff до/после → exit 0 (пуст, 0 байт)
+$ git branch --list 'deus/*' (A1, после) → exit 0; diff до/после → exit 0 (пуст, 0 байт)
+A1 факт: кандидатов нет (worktree живого репо вне .deus/worktrees — skippedExtra outside-worktree-root ×7, веток deus/* нет); dry-run exit 0, токен выдан, дерево не изменено (diff пуст; git status до/после одинаков).
+
+Фикстура A2: временный git-проект вне репозитория (init -b master); доска создана CLI в фикстуре (--team-add --team-name fixture → team team-9553f448a10f; --board-task add --board-team fixture → task: bt-048b2f28fc17, --board-graph: [backlog], нефинальная).
+Манифест A2 (записан до prune-запусков; базисы: worktree mtime 2020-02-01, committer dates старых веток 2020-01-02 unix 1577923200, молодых 2026-12-15 unix 1797287978):
+| worktree t-old (attached deus/t-old, чистый) | объект мёртв | судьба: deleted |
+| worktree t-live-bt-048b2f28fc17 (attached deus/t-live, чистый) | basename содержит id backlog-задачи bt-048b2f28fc17 (prune.ts addBoardLiveKeys: id.includes(boardTaskId)) | судьба: protected |
+| branch deus/old-merged (старая, смержена в master) | — | судьба: deleted |
+| branch deus/old-unmerged (старая, не смержена) | — | судьба: skipped |
+| branch deus/young-merged (молодая смержена) | — | судьба: не кандидат |
+| branch deus/t-old, deus/t-live (tip = HEAD master, checked-out) | checked-out | судьба: остаются |
+Probe снимка до запусков (read-only buildPruneSnapshot): sourcesOk=true; entries branch deus/old-merged|1577923200000, deus/old-unmerged|1577923200000, deus/young-merged|1797287978000, worktree t-live-bt-048b2f28fc17|1580515200000, t-old|1580515200000; liveKey worktree:t-live-bt-048b2f28fc17; merged deus/old-merged, deus/young-merged; skippedExtra deus/t-live, deus/t-old checked-out.
+$ git worktree list --porcelain (A2, до) → exit 0 (main + t-old + t-live-bt-048b2f28fc17); git branch --list 'deus/*' (A2, до) → + deus/t-live, + deus/t-old, deus/young-merged, deus/old-merged, deus/old-unmerged
+$ npm run v2 -- --cwd <fixture> --prune --older-than 30d → exit 1 (A2, delete БЕЗ токена ДО валидного запуска)
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/cl1/fixture --prune --older-than 30d
+
+stderr: error: --prune-token is required to delete; run a dry-run first (--prune) and pass its prune-token
+$ снапшоты после delete без токена ≡ до (diff worktree → exit 0, diff веток → exit 0; оба каталога worktree на месте) — всё цело
+$ npm run v2 -- --cwd <fixture> --prune --older-than 30d --dry-run → exit 0 (A2 dry-run)
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/cl1/fixture --prune --older-than 30d --dry-run
+
+branch|deus/old-merged|1577923200000|old
+worktree|t-old|1580515200000|old
+skipped|branch|deus/old-unmerged|unmerged
+skipped|branch|deus/t-live|checked-out
+skipped|branch|deus/t-old|checked-out
+prune-token: 1797288018.04e6ccefa3d9853e843b79195248ced43d4b8d88bafb9d103d11995c14d52905
+$ npm run v2 -- --cwd <fixture> --prune --older-than 30d --prune-token <токен из dry-run выше> → exit 0 (A2 delete)
+
+> agentic-orchestrator-v2@2.0.0 v2
+> node --import tsx src/v2/cli.ts --cwd /tmp/opencode/cl1/fixture --prune --older-than 30d --prune-token 1797288018.04e6ccefa3d9853e843b79195248ced43d4b8d88bafb9d103d11995c14d52905
+
+branch|deus/old-merged|1577923200000|old
+worktree|t-old|1580515200000|old
+skipped|branch|deus/old-unmerged|unmerged
+skipped|branch|deus/t-live|checked-out
+skipped|branch|deus/t-old|checked-out
+deleted|worktree|t-old
+deleted|branch|deus/old-merged
+$ diff candidate-строк dry-run/delete → exit 0 (printed listed == dry-списку: branch|deus/old-merged|1577923200000|old, worktree|t-old|1580515200000|old)
+$ git worktree list --porcelain (A2, после) → exit 0 (main + t-live-bt-048b2f28fc17; t-old отсутствует)
+$ git branch --list 'deus/*' (A2, после) → + deus/t-live, deus/t-old, deus/young-merged, deus/old-unmerged (deus/old-merged отсутствует)
+Судьбы факт == манифесту: t-old deleted; deus/old-merged deleted; живой t-live-bt-048b2f28fc17 на месте (protected; probe после: liveKey тот же, sourcesOk=true); deus/old-unmerged skipped и на месте; deus/young-merged не кандидат и на месте; ветки deus/t-old/deus/t-live остались. Фикстура удалена после фиксации выводов.
+A3: ссылка на I7 — $ npm test → exit 0 (tests 1661, pass 1661, fail 0; раздел I7 выше) + RB1 merge-node в disposable → exit 0 (1661 pass, drills.md:509,535).
+A4: ссылка на I8 после INDEX-правки CL1 — $ rg -n -- "--prune" src/v2/README.md → exit 0 (10 строк); docs/invariants: src/v2/docs/team.md:245 «Очистка старых worktree и веток (--prune)», invariants/team.md:185 C23, SYSTEM_INVARIANTS.md:11 C23; INDEX.md — owner-directed docs fix вне mission workspace (указание владельца 2026-12-15 «доки проверь, что обновлены»): строка src/v2/docs/team.md += очистка --prune, строка invariants/team.md += C23 (prune); только эти 2 строки.
+A5: ссылка — a5-review.md (manual: true) + запись CP4 в drift.md:119-123 (подтверждено пользователем 2026-12-15).
+Перескан секретов после CL1-выводов — выполнен тем же паттерном, что I9 (a5-review.md §4); перечисление совпадений — в отчёте CL1 (в этот файл паттерн литералом не вписывается): значениями совпадения не являются.
+$ sha256sum .context/pilot-prune-2026-12-14/mission.json → exit 0
+038a6b2e2f766c86698f93c345667736c08504322f9611114d668ce03d3960c0  .context/pilot-prune-2026-12-14/mission.json
+  (совпал с CP3: 038a6b2e…3960c0)

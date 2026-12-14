@@ -97,6 +97,15 @@ import {
 } from "./mission.ts";
 import type { ApplyResult, PipelineStepDef, PlanStep, RunState } from "./types.ts";
 import { acquireProjectLock, RunBusyError } from "./lock.ts";
+import {
+  buildPruneSnapshot,
+  deleteListedBranches,
+  deleteListedWorktrees,
+  selectPruneCandidates,
+  withPruneLock,
+  type PruneCandidate,
+  type PruneSnapshot,
+} from "./prune.ts";
 import { prepareWorkdir, removeWorkdir } from "./worktree.ts";
 
 const DEFAULT_MODEL = "opencode-go/hy4-flash-free#high";
@@ -179,6 +188,13 @@ export interface CliOptions {
   planOnly: boolean;
   fromPlan?: string;
   boardFromPlan?: string;
+  prune: boolean;
+  olderThan?: string;
+  olderThanExplicit: boolean;
+  pruneDryRun: boolean;
+  pruneDryRunExplicit: boolean;
+  pruneToken?: string;
+  pruneTokenExplicit: boolean;
   task: string;
 }
 
@@ -266,6 +282,10 @@ Options:
   --cleanup            Remove the worktree after a successful run
   --json               Print the final run state as JSON
   --smoke              Check service, model and session flow without a project
+  --prune              List old worktrees and merged deus/* branches, then exit (dry-run by default)
+  --older-than <N[smhd]>  Age threshold for --prune (default: 30d); with --prune-token it deletes
+  --dry-run            With --prune, only list candidates and print a prune-token (never deletes)
+  --prune-token <tok>  Token printed by a --prune dry-run; required to delete
   --help               Show this help
 
 Exit codes:
@@ -309,13 +329,25 @@ function parseArgs(argv: string[]): CliOptions {
     swarm: false,
     direct: false,
     planOnly: false,
+    prune: false,
+    olderThanExplicit: false,
+    pruneDryRun: false,
+    pruneDryRunExplicit: false,
+    pruneTokenExplicit: false,
     task: "",
   };
 
   const positional: string[] = [];
+  // Every long flag seen on the command line, for explicit-presence guards
+  // (the --prune allowlist must catch e.g. `--pipeline build` even though
+  // "build" is also the default value).
+  const seenFlags = new Set<string>();
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    if (typeof arg === "string" && arg.startsWith("--") && arg !== "--") {
+      seenFlags.add(arg);
+    }
     const next = (): string => {
       const value = argv[++i];
       if (value === undefined) throw new CliInputError(`missing value for ${arg}`);
@@ -602,6 +634,21 @@ function parseArgs(argv: string[]): CliOptions {
       case "--board-from-plan":
         options.boardFromPlan = path.resolve(next());
         break;
+      case "--prune":
+        options.prune = true;
+        break;
+      case "--older-than":
+        options.olderThan = next();
+        options.olderThanExplicit = true;
+        break;
+      case "--dry-run":
+        options.pruneDryRun = true;
+        options.pruneDryRunExplicit = true;
+        break;
+      case "--prune-token":
+        options.pruneToken = next();
+        options.pruneTokenExplicit = true;
+        break;
       case "--":
         positional.push(...argv.slice(i + 1));
         i = argv.length;
@@ -613,6 +660,29 @@ function parseArgs(argv: string[]): CliOptions {
   }
 
   options.task = positional.join(" ").trim();
+  // --prune allowlist (PLAN I6, S2-2/R3-4): with --prune only --cwd, --prune,
+  // --older-than, --dry-run and --prune-token may be seen (--help/-h exits
+  // inside the switch above). Detection is by seen flags, never by values
+  // against defaults. ADR pin 1 (no session factory): --service-url is
+  // deliberately absent from this parser, so it stays an unknown option in
+  // both combinations.
+  if (options.prune) {
+    const allowed = new Set(["--cwd", "--prune", "--older-than", "--dry-run", "--prune-token"]);
+    for (const flag of seenFlags) {
+      if (!allowed.has(flag)) {
+        throw new CliInputError(`--prune cannot be combined with ${flag}`);
+      }
+    }
+    if (options.task.length > 0) {
+      throw new CliInputError("--prune cannot be combined with a positional task");
+    }
+  } else {
+    for (const flag of ["--older-than", "--dry-run", "--prune-token"]) {
+      if (seenFlags.has(flag)) {
+        throw new CliInputError(`${flag} requires --prune`);
+      }
+    }
+  }
   if (options.wake && options.wakeRegister !== undefined) {
     throw new CliInputError("--wake-register cannot be combined with --wake");
   }
@@ -1781,6 +1851,186 @@ function reportBoardError(error: unknown): number {
   throw error;
 }
 
+// ---------------------------------------------------------------------------
+// --prune (PLAN §1.2 variant B, card I6): strict two-step retention. A delete
+// run is impossible without the token of a preceding separate dry-run.
+// Token payload is pinned here: candidate lines `kind|id|basisTs|reason`
+// sorted by (kind,id), joined with "\n", plus a trailing "\n" only when at
+// least one line exists, plus `threshold=<ms>`; the token hash is the sha256
+// hex of that payload and the issued second is not part of it (TTL is an
+// advisory stale-delete guard, the recomputed snapshot is the real check).
+// ---------------------------------------------------------------------------
+
+const PRUNE_DEFAULT_THRESHOLD_MS = 30 * 24 * 60 * 60 * 1000;
+const PRUNE_TOKEN_TTL_SEC = 3600;
+
+function parsePruneThresholdMs(raw: string): number | null {
+  const match = /^([1-9][0-9]*)([smhd])$/.exec(raw);
+  if (match === null) return null;
+  const unitMs = { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 }[
+    match[2] as "s" | "m" | "h" | "d"
+  ];
+  const amount = Number(match[1]);
+  if (!Number.isSafeInteger(amount)) return null;
+  const ms = amount * unitMs;
+  return Number.isSafeInteger(ms) ? ms : null;
+}
+
+interface PruneListing {
+  candidates: PruneCandidate[];
+  candidateLines: string[];
+  skippedLines: string[];
+  hash: string;
+}
+
+function buildPruneListing(
+  snapshot: PruneSnapshot,
+  thresholdMs: number,
+  nowTs: number,
+): PruneListing {
+  const selection = selectPruneCandidates({
+    thresholdMs,
+    nowTs,
+    entries: snapshot.entries,
+    liveKeys: snapshot.liveKeys,
+    mergedBranches: snapshot.mergedBranches,
+    sourcesOk: snapshot.sourcesOk,
+  });
+  const byKindId = (
+    a: { kind: string; id: string },
+    b: { kind: string; id: string },
+  ): number => {
+    if (a.kind !== b.kind) return a.kind < b.kind ? -1 : 1;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  };
+  const candidates = [...selection.candidates].sort(byKindId);
+  const candidateLines = candidates.map(
+    (candidate) =>
+      `${candidate.kind}|${candidate.id}|${candidate.basisTs}|${candidate.reason}`,
+  );
+  const payload = `${candidateLines.join("\n")}${candidateLines.length > 0 ? "\n" : ""}threshold=${thresholdMs}`;
+  const hash = crypto.createHash("sha256").update(payload, "utf-8").digest("hex");
+  const skipped = [
+    ...snapshot.skippedExtra.map((entry) => ({
+      kind: entry.kind ?? "",
+      id: entry.id ?? "",
+      reason: entry.reason,
+    })),
+    ...selection.skipped.map((entry) => ({
+      kind: entry.kind,
+      id: entry.id,
+      reason: entry.reason,
+    })),
+  ].sort((a, b) => {
+    const byId = byKindId(a, b);
+    if (byId !== 0) return byId;
+    return a.reason < b.reason ? -1 : a.reason > b.reason ? 1 : 0;
+  });
+  return {
+    candidates,
+    candidateLines,
+    hash,
+    skippedLines: skipped.map((entry) => `skipped|${entry.kind}|${entry.id}|${entry.reason}`),
+  };
+}
+
+function printPruneListing(listing: PruneListing): void {
+  for (const line of listing.candidateLines) console.log(line);
+  for (const line of listing.skippedLines) console.log(line);
+}
+
+function runPrune(options: CliOptions): number {
+  const cwd = path.resolve(options.cwd);
+
+  let thresholdMs = PRUNE_DEFAULT_THRESHOLD_MS;
+  if (options.olderThanExplicit) {
+    const parsed = parsePruneThresholdMs(options.olderThan ?? "");
+    if (parsed === null) {
+      console.error("error: --older-than must be <positive integer><s|m|h|d>, e.g. 30d");
+      return 1;
+    }
+    thresholdMs = parsed;
+  }
+
+  const dryRun = !options.olderThanExplicit || options.pruneDryRunExplicit;
+  if (dryRun) {
+    const listing = buildPruneListing(buildPruneSnapshot(cwd), thresholdMs, Date.now());
+    printPruneListing(listing);
+    const issued = Math.floor(Date.now() / 1000);
+    console.log(`prune-token: ${issued}.${listing.hash}`);
+    return 0;
+  }
+
+  if (options.pruneToken === undefined) {
+    console.error(
+      "error: --prune-token is required to delete; run a dry-run first (--prune) and pass its prune-token",
+    );
+    return 1;
+  }
+  const token = options.pruneToken;
+
+  try {
+    return withPruneLock(cwd, makeRunId(), () => {
+      const snapshot = buildPruneSnapshot(cwd);
+      // Source gate before the token (R3-2): a broken source aborts with
+      // zero deletions even when the snapshot (and token) would be empty.
+      if (!snapshot.sourcesOk) {
+        console.error(
+          "error: prune source error during enumeration; aborting, nothing deleted",
+        );
+        return 1;
+      }
+      const listing = buildPruneListing(snapshot, thresholdMs, Date.now());
+      const match = /^(\d{1,12})\.([0-9a-f]{64})$/.exec(token);
+      const ageSec =
+        match === null ? Number.NaN : Math.floor(Date.now() / 1000) - Number(match[1]);
+      if (
+        match === null ||
+        !(ageSec >= 0 && ageSec <= PRUNE_TOKEN_TTL_SEC) ||
+        match[2] !== listing.hash
+      ) {
+        console.error(
+          "error: --prune-token is invalid, stale or does not match the current listing; run a new dry-run (--prune) and retry",
+        );
+        return 1;
+      }
+
+      printPruneListing(listing);
+      let sourceError = false;
+
+      const worktreeResult = deleteListedWorktrees(
+        cwd,
+        listing.candidates.filter((candidate) => candidate.kind === "worktree"),
+        { thresholdMs },
+      );
+      for (const id of worktreeResult.deleted) console.log(`deleted|worktree|${id}`);
+      for (const entry of worktreeResult.skipped) {
+        console.log(`skipped|worktree|${entry.id}|${entry.reason}`);
+      }
+      sourceError = sourceError || worktreeResult.sourceError;
+
+      const branchResult = deleteListedBranches(
+        cwd,
+        listing.candidates.filter((candidate) => candidate.kind === "branch"),
+        { thresholdMs },
+      );
+      for (const id of branchResult.deleted) console.log(`deleted|branch|${id}`);
+      for (const entry of branchResult.skipped) {
+        console.log(`skipped|branch|${entry.id}|${entry.reason}`);
+      }
+      sourceError = sourceError || branchResult.sourceError;
+
+      return sourceError ? 1 : 0;
+    });
+  } catch (error) {
+    if (error instanceof RunBusyError) {
+      console.error(`error: project lock is busy, nothing deleted: ${error.message}`);
+      return 1;
+    }
+    throw error;
+  }
+}
+
 /** A failed card write never undoes an already committed board cancellation. */
 function warnCard(message: string): void {
   log(`warning: card: ${message}; board cancellation succeeded`);
@@ -2651,6 +2901,12 @@ async function main(): Promise<void> {
   // Before `ensureDeusDir`: the adapter owns `.deus` and the board itself.
   if (options.boardFromPlan !== undefined) {
     process.exitCode = runBoardFromPlan(path.resolve(options.cwd), options);
+    return;
+  }
+
+  // Before `ensureDeusDir`: prune enumeration is read-only (M-15).
+  if (options.prune) {
+    process.exitCode = runPrune(options);
     return;
   }
 

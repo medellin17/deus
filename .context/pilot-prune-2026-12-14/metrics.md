@@ -119,3 +119,53 @@ git-артефакты, сессии/тесты; архитекторы — 1–
 | `.context/pilot-prune-2026-12-14/acceptance.md` | создан в S0 |
 | `.context/pilot-prune-2026-12-14/merge-ledger.md` | создан в S0 |
 | `.context/pilot-prune-2026-12-14/mission.json` | DRAFT, не approved (схема `src/v2/mission.ts`) |
+
+## Метрики пилота (CL2, факт)
+
+> Стадия A карточки CL2 (2026-12-15): pilot lead готовит только сырые факты
+> из evidence с ссылками «файл:строка / команда». Оценку ясности 1–5 ставит
+> observer (владелец) на стадии B — здесь цифры нет. Строки таблицы — PILOT §6
+> дословно (цель/провал из `metrics.md:49-65` выше = PILOT §6:200-214).
+
+| Метрика | Цель | Провал | Факт | Источник |
+|---|---|---|---|---|
+| Время до контракта | ≤45 мин | >90 мин | Два якоря, определение не запинено в пилоте: (1) старт → фиксация CP3 `contract.approved.json` коммитом `e5d1c89` 2026-12-14T19:29:57Z = **125 мин 37 с** (>90 — провал по буквальному «approved»); точный момент слов подтверждения CP3 в evidence не проставлен отдельным timestamp. (2) старт → коммит утверждения SPEC+draft `mission.json` `b6349ed` 2026-12-14T17:39:48Z = **15 мин 28 с**, но там статус DRAFT, не approved | старт `2026-12-14T17:24:20Z` — `drift.md:97`; CP3-подтверждение и хеш — `drift.md:82`; коммит CP3 — `git log` (`e5d1c89 2026-12-14T22:29:57+03:00`); draft-статус — `drift.md:23`; коммит SPEC — `git log` (`b6349ed 2026-12-14T20:39:48+03:00`) |
+| Load-bearing допущения до change | 100% | любое после T2 | **100% (3/3 до первого change):** S1/S2/S3 `verified` на CP1; карточки I\* до записи CP3 не стартовали | `mission.json` assumptions S1–S3 `verified`+evidence; CP1 — `drift.md:30`; «I\* до этой записи не стартовали» — `drift.md:82`; synthesis — `recon.md:93,101-107` |
+| Recon-факты | ≥10 | <5 | **25 верхнеуровневых** (R1=13, R2=9, R3=3) / **29 с признаками S2** (R3 +4 строки таблицы) | `recon.md:97`; `drift.md:30` |
+| Recon wall-clock | ≤90 мин | >3 ч | **93 с** (параллельно; ускорение vs последовательного не доказано — нет A/B) | `recon.md:98-99` (ISO `18:44:44Z`→`18:46:17Z`); `drift.md:30` |
+| Ложные таймауты | 0 | ≥1 | **0 случаев в evidence:** `rg -i timeout` по evidence находит только определение метрики и wrapper `timeout 600` запуска DR1; шага, упавшего по timeout при прогрессе, нет | определение — `metrics.md:55`; wrapper — `drills.md:63`; скан CL2 стадия A: `rg -n -i "timeout" .context/pilot-prune-2026-12-14` |
+| D3 до merge | 100% | любой после merge | **1/1 до merge:** единственный D3 пилота (сессии вне объёма, сужение A2) закрыт на CP2 до первого change; merge в master на момент CL2 не выполнялся (G-FINAL pending), случая «D3 после merge» не возникало | пин 1 ADR — `adr.md:12-16`; запись CP2 — `drift.md:42`; pre-hash master и pending-merge — `merge-ledger.md:51-58` |
+| Незапланированные вмешательства | ≤2 | >4 | **0** по пересчёту к CL2: бюджетные записи фиксируют 0 на `budget_50` и 0 в волне I7; решения владельца на плановых гейтах CP1–CP4 и S5 (dry-run вариант B) — предусмотренные гейты, не вмешательства. Отдельно и вне счёта по этому определению: INDEX-правка CL1 по прямому указанию владельца (owner-directed, вне mission workspace) | `drift.md:101` (`budget_50`), `drift.md:115` (`budget_80`), `acceptance.md:73-76` (INDEX owner-directed) |
+| Cost ratio | ≤1.5x | >2x или cap не сработал | **не измерено:** модели free-tier (`opencode-go/muse-ember-1.1-free`); harness сумму в $ не отдаёт — в DR-логах `cost is unknown … no usable reported cost or model price`, шаги `cost=unknown`; пилот ведёт только часы, $ не измерено на обоих бюджет-гейтах; ADR пин 3 фиксирует waiver «$ не измеряется, стоп только по часам», пакет подтверждён целиком | `drills.md:23,257-258,318,461`; `drift.md:100,114`; `adr.md:29,6,115` |
+| Rework | ≤2 попыток на задачу | >3 | **max 1 на задачу:** I2-rework ×1 (verifier Major) и I8-rework ×1 (`verify_rework 0→1`), остальные волны без rework; суммарно 2 rework-карточки волн W3. До пилота: `plan_rework` плана = 1, owner-directed delta remediation раунда 2 и микро-fix раунда 3 — не новый rework | `merge-ledger.md:37` (I2-rework), `merge-ledger.md:43` (I8-rework); план — `PLAN.md:47-54`; определение попыток — `PLAN.md:259-261` |
+| Recovery (pipeline) | ≤15 мин, 0 потерь | любая потеря | **48 с, 0 потерь:** kill -9 на 2-м шаге audit → resume exit 0; succeeded `survey` не повторён (sessionID идентичен pre/post) | `drills.md:14-18,67-71,79-84` (DR1) |
+| Recovery (team) | ≤15 мин, 0 потерь | любая потеря | **18 с kill→retry, 0 потерь; endpoint review:** run1 kill после маркера → run2 exit 2/`blocked` (crashed-run recovery) → retry exit 0/`backlog` за 18 с → run3 exit 2/`review` (маркер есть, worktree без изменений); задача `bt-b38cf43eeed4` прослежена backlog→running→blocked→backlog→review | `drills.md:297-299,440,465,476,498` (DR3) |
+| Acceptance coverage | 100% | любой без evidence | **5/5 (100%):** A1–A5 `pass` по evidence CL1; A5 manual — артефакт `a5-review.md` + запись CP4 | `acceptance.md:10-14`; CP4 — `drift.md:119-123` |
+| Main broken | 0 | любой | **0 на момент CL2:** merge в master/G-FINAL не выполнялся, tip master `51f8687…` неизменен до/после RB1; пилотная ветка зелёная (`npm test` 1661 pass в merge-симуляции RB1 и на I9) | `drills.md:518,556,509-511` (RB1); `a5-review.md:144` |
+| Rollback time | ≤30 мин | >2 ч | **147 с** setup→diff (merge → `npm test` 1661 → `revert -m 1` → `npm test` 1572 → diff по `src/` пуст), без конфликтов | `drills.md:507-511,534-538,547-550` (RB1) |
+| Ясность для человека | ≥4 | ≤2 | 2–3 (observer, владелец: „около 2-3“, 2026-12-15) | роли owner+steward+observer = пользователь — `metrics.md:99-106` |
+
+Дополнительно (не строка §6, сырой факт для §10): суммарный elapsed пилота
+старт → коммит CL1 (`05df379`, 2026-12-14T22:42:58Z) = **5 ч 18 мин 38 с**
+(31.2% от прогноза ≤17 ч). Источник: старт — `drift.md:97`; время коммита —
+`git log` (`05df379 2026-12-15T01:42:58+03:00`); бюджет-гейты — `drift.md:98-99`
+(`budget_50` 2.65 ч, 15.6%) и `drift.md:111-112` (`budget_80` 3.12 ч, 18.3%).
+
+### Финальный аудит моделей W0–W4 (CL2)
+
+Ассерт формулируется точно по доказанному, без CP2-освобождения (освобождения
+не существует: пин 2 ADR выбрал субъекта-оркестратора **с** пином модели на
+каждый вызов — `adr.md:20,22-23`; `a5-review.md:140`):
+
+| Волна | Источник | Факт по моделям |
+|---|---|---|
+| W0 recon (R1–R3), W1 options, W2 регистрация/план | dispatch-строк в `wave-tests.log` нет (лог начинается с I1); сессии поименованы без модели (`ses_…` в `options.md:9,84`); плановый снимок реестра — не доказательство фактических моделей | **не доказано по логу** — дыра evidence шире I3/I4; противоречащих данных нет, пин заявлен механизмом (`model-snapshot.md:21-24`) |
+| W3 реализация I1–I8 (+rework) | строки «вызов: карточка, модель» в `wave-tests.log` | **7/7 имеющихся строк — `opencode-go/muse-ember-1.1-free`** (`wave-tests.log:1,26,123,458,488,501,512`); I3 и I4 dispatch-строк **нет** — модель логом не доказана (Minor M-1, `a5-review.md:132-133,140,152`) |
+| W4 drills DR1–DR3 (deus-сессии) | `run.json.model` / per-step `model` (DR1, DR2), лог run3 + `team.json` (DR3) | **все — muse-ember**: DR1 pre/post и per-step (`drills.md:88-89`); DR2 обе фикстуры `$.model` (`drills.md:246-253`); DR3 все три прогона (`drills.md:475`) |
+| W5 закрытие (CL1) | dispatch-строка `wave-tests.log` | карточка CL1 — muse-ember (`wave-tests.log:520`) — сверх аудита I9 (там 7 строк W3) |
+
+Итог аудита: **все вызовы, для которых есть доказательство (7 dispatch-строк
+волн W3 + строка CL1 + deus-сессии DR1–DR3), — `opencode-go/muse-ember-1.1-free`;
+иных моделей в evidence нет. Недоказанный остаток: I3/I4 (нет dispatch-строк)
+и вызовы W0–W2 (нет dispatch-строк в логе).** Утверждение «все вызовы muse»
+по имеющемуся evidence не доказуемо — доказуемо только перечисленное выше.

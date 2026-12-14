@@ -1,0 +1,15 @@
+Baseline Day0 — источник: .context/pilot-prune-2026-12-14/metrics.md
+Раздел источника: «Baseline Day0» (таблица, строки 12-15) и «Day0-исключение: дерево не на чистом HEAD» (строки 20-31).
+Числа ниже — дословно из metrics.md; в стадии A CP3 прогоны не повторялись.
+
+HEAD | `29a36b8c23fcff599c6232677b031c10987e5940` (`feat(mission): enforce auto-run mission contract`)
+npm test | exit 0 (1572 pass / 0 fail, `duration_ms` 56668.65, 2026-12-14T20:25:36+03:00→20:26:33)
+npm run typecheck | exit 0 (`tsc --noEmit`, только баннер)
+Источник чисел | Day0 recon (сессия `ses_d8a69db64ffeYZnW427El1EkNe`), приведены в задании S0; в S0-сессии тестовые прогоны повторно не запускались
+
+Атрибуция: HEAD 29a36b8 + грязный INDEX.md до коммита b6349ed
+Детали атрибуции из metrics.md:
+- Дерево было грязным до baseline-прогонов: ` M INDEX.md` (1 строка, `:32`), `src/` не изменён, после прогонов статус идентичен.
+- `git status --short` → ` M INDEX.md`; `git diff --stat` → `INDEX.md | 2 +-` (1 insertion, 1 deletion; описание invariants/pipelines в таблице INDEX).
+- Следствие: требование «`npm test`, `npm run typecheck` на чистом HEAD» выполнено с исключением. Задним числом «чистым HEAD» не называть.
+- Resolution checkpoint (2026-12-14): пользователь ответил «согласен со всем. и коммит всего в репо делай.» — `INDEX.md` коммитится по этой явной команде; коммит b6349edac2dc8c61e456d1d10ea9670c9158eb28 (`docs(pilot): утвердить SPEC deus --prune и Day0 evidence`). Baseline-числа атрибутированы BASELINE HEAD `29a36b8` + грязное дерево до коммита.
