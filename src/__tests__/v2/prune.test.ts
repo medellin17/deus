@@ -1268,3 +1268,327 @@ void describe("prune deletion: listed branches", () => {
     assert.equal(result.sourceError, false);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Full contract (card I7): age-basis pinning, live protection by every
+// non-final board status, walk failures, mid-loop source death and the
+// cross-kind source abort. Temp fixtures only; invariants named per test.
+// ---------------------------------------------------------------------------
+
+function commitOnBranchWithDates(
+  repo: string,
+  branchName: string,
+  fileName: string,
+  authorDate: string,
+  committerDate: string,
+): void {
+  fixtureGit(repo, ["checkout", "-q", "-b", branchName, "master"]);
+  fs.writeFileSync(path.join(repo, fileName), "x\n", "utf-8");
+  fixtureGit(repo, ["add", "-A"]);
+  fixtureGit(repo, ["commit", "-qm", branchName], {
+    GIT_COMMITTER_DATE: committerDate,
+    GIT_AUTHOR_DATE: authorDate,
+  });
+  fixtureGit(repo, ["checkout", "-q", "master"]);
+}
+
+function mergedBranchWithDates(
+  repo: string,
+  branchName: string,
+  fileName: string,
+  authorDate: string,
+  committerDate: string,
+): void {
+  commitOnBranchWithDates(repo, branchName, fileName, authorDate, committerDate);
+  fixtureGit(repo, ["merge", "-q", "--no-ff", branchName, "-m", `merge ${branchName}`]);
+}
+
+function corruptBoardDb(repo: string): void {
+  const dbPath = path.join(repo, ".deus", "board.db");
+  fs.writeFileSync(dbPath, "garbage-not-sqlite\n", "utf-8");
+  fs.rmSync(`${dbPath}-wal`, { force: true });
+  fs.rmSync(`${dbPath}-shm`, { force: true });
+}
+
+void describe("prune I7: branch age basis is the committer date, never the author date", () => {
+  void it("author-old/committer-fresh merged branch is young; author-fresh/committer-old is a candidate", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    const freshIso = new Date().toISOString();
+    mergedBranchWithDates(repo, "deus/author-old", "ao.txt", OLD_COMMIT_DATE, freshIso);
+    mergedBranchWithDates(repo, "deus/author-fresh", "af.txt", freshIso, OLD_COMMIT_DATE);
+
+    const snapshot = buildPruneSnapshot(repo);
+
+    assert.equal(snapshot.sourcesOk, true);
+    const authorOld = snapshot.entries.find((e) => e.id === "deus/author-old");
+    assert.ok(authorOld, "author-old branch is enumerated");
+    assert.ok(
+      authorOld.basisTs !== undefined && authorOld.basisTs >= Date.now() - 120_000,
+      `committer date (fresh) is the basis, got ${authorOld.basisTs}`,
+    );
+    const result = selectFromSnapshot(snapshot);
+    assert.deepEqual(
+      result.candidates.map((c) => pruneEntryKey(c.kind, c.id)),
+      ["branch:deus/author-fresh"],
+    );
+    const everyBucket = [...result.candidates, ...result.protected, ...result.skipped];
+    assert.ok(
+      !everyBucket.some((e) => e.id === "deus/author-old"),
+      "the fresh committer date makes author-old young (absent from every bucket)",
+    );
+  });
+});
+
+type I7LiveStatus =
+  | "backlog"
+  | "claimed"
+  | "running"
+  | "review"
+  | "blocked"
+  | "awaiting_spec"
+  | "done"
+  | "cancelled";
+
+function driveTaskToStatus(
+  board: Board,
+  taskId: string,
+  status: I7LiveStatus,
+  artifacts: string[],
+): void {
+  const claimAndStart = (): string => {
+    const claim = board.claim(taskId, "main");
+    assert.ok(claim, "expected to claim the task");
+    board.start(taskId, claim.claimToken, `run-i7/${taskId}`);
+    return claim.claimToken;
+  };
+  switch (status) {
+    case "backlog":
+      return;
+    case "claimed": {
+      const claim = board.claim(taskId, "main");
+      assert.ok(claim, "expected to claim the task");
+      return;
+    }
+    case "running":
+      claimAndStart();
+      return;
+    case "review": {
+      const token = claimAndStart();
+      board.submit(taskId, token, { status: "passed" }, { summary: "ok", artifacts });
+      return;
+    }
+    case "blocked":
+      board.block(taskId, "main", "waiting for a human decision");
+      return;
+    case "awaiting_spec":
+      board.awaitSpec(taskId, "main", { reason: "spec pending" });
+      return;
+    case "done":
+      driveToDone(board, taskId, artifacts);
+      return;
+    case "cancelled":
+      board.cancel(taskId, "main");
+      return;
+  }
+}
+
+void describe("prune I7: live protection by board status (both kinds)", () => {
+  const cases: readonly I7LiveStatus[] = [
+    "backlog",
+    "claimed",
+    "running",
+    "review",
+    "blocked",
+    "awaiting_spec",
+    "done",
+    "cancelled",
+  ];
+  for (const status of cases) {
+    const terminal = status === "done" || status === "cancelled";
+    void it(`${status} task ${terminal ? "does not protect" : "protects"} its branch and worktree`, () => {
+      const repo = makeFixtureRepo();
+      const board = seedBoard(repo);
+      const taskId = addTask(board);
+      const branchName = `deus/t-${taskId}-i7`;
+      const wtId = `wt-${taskId}`;
+      mergedOldBranch(repo, branchName, "live.txt");
+      const wtPath = addFixtureWorktree(repo, wtId);
+      ageTree(wtPath, OLD_MTIME);
+      driveTaskToStatus(board, taskId, status, [branchName, wtPath]);
+      assert.equal(board.getTask(taskId)?.status, status, "fixture really reached the status");
+      board.close();
+
+      const snapshot = buildPruneSnapshot(repo);
+      assert.equal(snapshot.sourcesOk, true);
+      const branchKey = pruneEntryKey("branch", branchName);
+      const worktreeKey = pruneEntryKey("worktree", wtId);
+      const result = selectFromSnapshot(snapshot);
+      if (terminal) {
+        assert.deepEqual(
+          result.candidates.map((c) => pruneEntryKey(c.kind, c.id)).sort(),
+          [branchKey, worktreeKey].sort(),
+          "a terminal task leaves both artifacts deletable",
+        );
+        assert.deepEqual(result.protected, []);
+      } else {
+        assert.deepEqual(result.candidates, []);
+        assert.deepEqual(
+          result.protected.map((p) => pruneEntryKey(p.kind, p.id)).sort(),
+          [branchKey, worktreeKey].sort(),
+          "a non-final task protects both kinds",
+        );
+      }
+    });
+  }
+});
+
+void describe("prune I7: worktree walk failures", () => {
+  void it("dangling and loop symlinks do not break the basis (walk never follows links)", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    const wtPath = addFixtureWorktree(repo, "t-links");
+    ageTree(wtPath, OLD_MTIME);
+    fs.symlinkSync(path.join(repo, "no-such-target-xyz"), path.join(wtPath, "dangling-link"));
+    fs.symlinkSync(wtPath, path.join(wtPath, "loop-link"));
+
+    const snapshot = buildPruneSnapshot(repo);
+
+    assert.equal(snapshot.sourcesOk, true);
+    const entry = snapshot.entries.find((e) => e.id === "t-links");
+    assert.ok(entry, "the worktree is enumerated");
+    assert.equal(entry.basisTs, OLD_MTIME.getTime(), "basis is still the aged regular file");
+    const result = selectFromSnapshot(snapshot);
+    assert.deepEqual(
+      result.candidates.map((c) => pruneEntryKey(c.kind, c.id)),
+      ["worktree:t-links"],
+    );
+  });
+
+  void it("an unreadable subdirectory invalidates the basis (skipped invalid-basis, never a candidate)", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    const wtPath = addFixtureWorktree(repo, "t-locked-dir");
+    const subDir = path.join(wtPath, "sub-locked");
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.writeFileSync(path.join(subDir, "work.txt"), "work\n", "utf-8");
+    ageTree(wtPath, OLD_MTIME);
+    fs.chmodSync(subDir, 0o000);
+    let readable = true;
+    try {
+      fs.readdirSync(subDir);
+    } catch {
+      readable = false;
+    }
+    let snapshot: PruneSnapshot;
+    try {
+      snapshot = buildPruneSnapshot(repo);
+    } finally {
+      fs.chmodSync(subDir, 0o755);
+    }
+
+    const entry = snapshot.entries.find((e) => e.id === "t-locked-dir");
+    assert.ok(entry, "the worktree is enumerated");
+    const result = selectFromSnapshot(snapshot);
+    if (readable) {
+      // A privileged runner ignores mode bits: the subdir stays readable and
+      // the aged basis stands. The invalid-basis pin below needs readable=false.
+      assert.equal(entry.basisTs, OLD_MTIME.getTime());
+      assert.deepEqual(
+        result.candidates.map((c) => pruneEntryKey(c.kind, c.id)),
+        ["worktree:t-locked-dir"],
+      );
+      return;
+    }
+    assert.equal(entry.basisTs, undefined, "a partial walk maximum must not be trusted");
+    assert.deepEqual(result.candidates, []);
+    assert.deepEqual(
+      result.skipped.filter((s) => s.id === "t-locked-dir").map((s) => s.reason),
+      ["invalid-basis"],
+    );
+  });
+});
+
+function installRefTransactionBoardBreaker(repo: string, branchName: string): void {
+  const dbPath = path.join(repo, ".deus", "board.db");
+  const hookPath = path.join(repo, ".git", "hooks", "reference-transaction");
+  const script = [
+    "#!/bin/sh",
+    'if [ "$1" = "committed" ]; then',
+    "  while read -r _old _new refname; do",
+    `    if [ "$refname" = "refs/heads/${branchName}" ]; then`,
+    `      printf 'garbage-not-sqlite\\n' > '${dbPath}'`,
+    `      rm -f '${dbPath}-wal' '${dbPath}-shm'`,
+    "    fi",
+    "  done",
+    "else",
+    "  cat >/dev/null",
+    "fi",
+    "",
+  ].join("\n");
+  fs.writeFileSync(hookPath, script, "utf-8");
+  fs.chmodSync(hookPath, 0o755);
+}
+
+void describe("prune I7: source death mid-loop and cross-kind abort", () => {
+  void it("board dying after the first branch deletion aborts the rest of the loop (source-error)", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    mergedOldBranch(repo, "deus/hook-a", "a.txt");
+    mergedOldBranch(repo, "deus/hook-b", "b.txt");
+
+    const listed = listedBranches(buildPruneSnapshot(repo));
+    assert.deepEqual(listed.map((e) => e.id), ["deus/hook-a", "deus/hook-b"]);
+
+    // Deterministic mid-loop death: the ref-transaction hook corrupts the
+    // board inside the `git branch -d` of the first listed branch, so the
+    // fresh recheck of the second one meets a broken source.
+    installRefTransactionBoardBreaker(repo, "deus/hook-a");
+
+    const result = deleteListedBranches(repo, listed, { thresholdMs: THRESHOLD });
+
+    assert.deepEqual(result.deleted, ["deus/hook-a"], "the first branch is already gone");
+    assert.equal(result.sourceError, true);
+    assert.deepEqual(result.skipped, [{ id: "deus/hook-b", reason: "source-error" }]);
+    assert.equal(branchRefExists(repo, "deus/hook-a"), false);
+    assert.equal(branchRefExists(repo, "deus/hook-b"), true, "the second branch stays");
+  });
+
+  void it("a worktree-phase source error leaves the branch phase to abort itself (cross-kind)", () => {
+    const repo = makeFixtureRepo();
+    const board = seedBoard(repo);
+    board.close();
+    const wtPath = addFixtureWorktree(repo, "t-cross", "deus/t-cross");
+    ageTree(wtPath, OLD_MTIME);
+    mergedOldBranch(repo, "deus/cross-branch", "cross.txt");
+
+    const listing = buildPruneSnapshot(repo);
+    assert.equal(listing.sourcesOk, true);
+    const listedWorktreesOnly = listedWorktrees(listing);
+    const listedBranchesOnly = listedBranches(listing);
+    assert.deepEqual(listedWorktreesOnly.map((e) => e.id), ["t-cross"]);
+    assert.deepEqual(listedBranchesOnly.map((e) => e.id), ["deus/cross-branch"]);
+
+    // Same broken environment for both phases, as the CLI runs them in order.
+    corruptBoardDb(repo);
+
+    const worktreeResult = deleteListedWorktrees(repo, listedWorktreesOnly, {
+      thresholdMs: THRESHOLD,
+    });
+    assert.equal(worktreeResult.sourceError, true);
+    assert.deepEqual(worktreeResult.deleted, []);
+    assert.equal(fs.existsSync(wtPath), true, "worktree stays after its source abort");
+
+    const branchResult = deleteListedBranches(repo, listedBranchesOnly, {
+      thresholdMs: THRESHOLD,
+    });
+    assert.equal(branchResult.sourceError, true, "the branch phase rechecks and aborts itself");
+    assert.deepEqual(branchResult.deleted, []);
+    assert.deepEqual(branchResult.skipped, [{ id: "deus/cross-branch", reason: "source-error" }]);
+    assert.equal(branchRefExists(repo, "deus/cross-branch"), true, "no branch was deleted");
+  });
+});
