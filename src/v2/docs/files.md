@@ -32,6 +32,7 @@
 | `src/v2/sessions.ts` | Адрес сессии, follow-up, резолв задачи доски в сессию |
 | `src/v2/pricing.ts` | Оценка стоимости по токенам |
 | `src/v2/worktree.ts` | Создание/удаление worktree и линк `node_modules` |
+| `src/v2/prune.ts` | `--prune`: чистый селектор кандидатов, перечисление снимка (worktree/ветки `deus/*`, живость по доске readonly), удаление только перечисленных по токену dry-run worktree и смерженных в `master` веток (`branch -d`) |
 | `src/v2/stack.ts` | Stack-пайплайн: роли architect→verifier, SPEC/PLAN, gate, стоимость |
 | `src/v2/stack-plan.ts` | `PLAN.md`/`plan.json`: разбор и валидация карточек, лимит карточек |
 | `src/v2/roles.ts` | Пять фиксированных stack-ролей и mechanical executor, их права |
