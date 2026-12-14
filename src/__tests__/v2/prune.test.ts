@@ -776,3 +776,52 @@ void describe("prune lock helper", () => {
     assert.equal(fs.existsSync(lockFile), false);
   });
 });
+
+void describe("prune snapshot: transitive reverse dependencies (I2 rework)", () => {
+  void it("a non-final task protects a done leaf two hops down the chain", () => {
+    const repo = makeFixtureRepo();
+    const leafBranch = "deus/c-old-branch";
+    mergedOldBranch(repo, leafBranch, "c.txt");
+    const board = seedBoard(repo);
+    const leafId = addTask(board);
+    driveToDone(board, leafId, [leafBranch]);
+    const midId = addTask(board, { dependsOn: [leafId] });
+    driveToDone(board, midId);
+    addTask(board, { dependsOn: [midId] });
+    board.close();
+
+    const snapshot = buildPruneSnapshot(repo);
+
+    assert.equal(snapshot.sourcesOk, true);
+    assert.ok(snapshot.liveKeys.has(pruneEntryKey("branch", leafBranch)));
+    const result = selectFromSnapshot(snapshot);
+    assert.deepEqual(result.candidates, []);
+    assert.deepEqual(
+      result.protected.map((p) => pruneEntryKey(p.kind, p.id)),
+      [pruneEntryKey("branch", leafBranch)],
+    );
+  });
+
+  void it("a done chain without a non-final root leaves its leaf a candidate", () => {
+    const repo = makeFixtureRepo();
+    const leafBranch = "deus/control-old-branch";
+    mergedOldBranch(repo, leafBranch, "control.txt");
+    const board = seedBoard(repo);
+    const leafId = addTask(board);
+    driveToDone(board, leafId, [leafBranch]);
+    const midId = addTask(board, { dependsOn: [leafId] });
+    driveToDone(board, midId);
+    board.close();
+
+    const snapshot = buildPruneSnapshot(repo);
+
+    assert.equal(snapshot.sourcesOk, true);
+    assert.equal(snapshot.liveKeys.has(pruneEntryKey("branch", leafBranch)), false);
+    const result = selectFromSnapshot(snapshot);
+    assert.deepEqual(
+      result.candidates.map((c) => pruneEntryKey(c.kind, c.id)),
+      [pruneEntryKey("branch", leafBranch)],
+    );
+    assert.deepEqual(result.protected, []);
+  });
+});

@@ -431,13 +431,22 @@ function addBoardLiveKeys(
     }
   }
 
-  // A direct dependency of a protected task is protected with it (one hop).
+  // Reverse dependencies of protected tasks are protected with them,
+  // transitively: a protected task shields the whole chain behind it, done
+  // leaves included (CP1 checklist item 2 carries no one-hop limit).
   const protectedIds = new Set<string>(core);
-  for (const id of core) {
-    const task = byId.get(id);
-    if (task === undefined || !task.dependsOnValid) continue;
-    for (const dep of task.dependsOn) {
-      if (byId.has(dep)) protectedIds.add(dep);
+  let closureGrew = true;
+  while (closureGrew) {
+    closureGrew = false;
+    for (const id of protectedIds) {
+      const task = byId.get(id);
+      if (task === undefined || !task.dependsOnValid) continue;
+      for (const dep of task.dependsOn) {
+        if (byId.has(dep) && !protectedIds.has(dep)) {
+          protectedIds.add(dep);
+          closureGrew = true;
+        }
+      }
     }
   }
 
