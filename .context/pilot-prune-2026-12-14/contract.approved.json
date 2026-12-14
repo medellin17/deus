@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "id": "mission-pilot-prune-2026-12-14",
+  "title": "Добавить deus --prune",
+  "goal": "deus --prune --dry-run показывает кандидатов на удаление, а deus --prune --older-than <N> удаляет только старые worktree, смерженные ветки deus/* и, если позволит API, старые сессии, не трогая живые задачи.",
+  "non_goals": [
+    "не добавлять cron/автозапуск",
+    "не трогать remote-ветки",
+    "не делать vacuum БД",
+    "не удалять без dry-run"
+  ],
+  "invariants": [
+    "worktree и ветки живых задач не удаляются",
+    "зависимости живых задач не ломаются",
+    "main остаётся чистым и рабочим",
+    "секреты не попадают в артефакты"
+  ],
+  "acceptance": [
+    { "id": "A1", "check": "deus --prune --dry-run", "evidence": "список кандидатов, exit 0, ничего не изменено" },
+    { "id": "A2", "check": "deus --prune --older-than 30d", "evidence": "удалены только кандидаты; живые задачи и их worktree на месте" },
+    { "id": "A3", "check": "npm test", "evidence": "exit 0; новые тесты на retention, live-protection, dry-run" },
+    { "id": "A4", "check": "manual", "evidence": "src/v2/README.md обновлён" },
+    { "id": "A5", "check": "diff review", "evidence": "нет изменений в gate/merge поведении", "manual": true }
+  ],
+  "assumptions": [
+    { "id": "S1", "text": "worktree лежат в .deus/worktrees, ветки — deus/*", "status": "verified", "load_bearing": true, "evidence": "recon.md R1.5/R1.7/R1.8/R2.2: worktree.ts:112, gitflow.ts:372-374, team.ts:2211-2212" },
+    { "id": "S2", "text": "сессии можно перечислять и удалять через клиент", "status": "verified", "load_bearing": true, "evidence": "recon.md R3 table signs 1-4 types.d.ts:4247-4257,3727-3733,3272-3279 client.d.ts:240,246 executor.ts:435-436,494-495; runtime pins I2 in recon CP1 synthesis; disposable route CP2 decision, I5 unconfirmed" },
+    { "id": "S3", "text": "ни одна живая задача не ссылается на старый worktree", "status": "verified", "load_bearing": true, "evidence": "recon.md CP1 synthesis live checklist pin fail-closed; R2.7-R2.9 board.ts:14-22,454-465; checkout candidates 0" }
+  ],
+  "budgets": { "max_cost_usd": 2.0, "max_hours": 18, "max_attempts_per_task": 3, "max_tasks": 8, "max_waves": 3 },
+  "decision_rights": {
+    "human": ["goal", "non_goals", "acceptance", "budgets", "D3", "D4"],
+    "agent": ["architecture", "task_order", "implementation", "D1", "D2"]
+  },
+  "deviation_policy": {
+    "D1": "continue_and_log",
+    "D2": "continue_and_log_and_recheck",
+    "D3": "checkpoint",
+    "D4": "stop"
+  },
+  "checkpoints": [
+    "after_recon",
+    "after_options",
+    "before_first_change",
+    "milestone",
+    "budget_50",
+    "budget_80"
+  ],
+  "protected_surfaces": [".git", ".deus/board.db", ".env*", "*.pem", "*.key"],
+  "workspace": { "allow": ["src/v2/**", "src/__tests__/**", "src/v2/README.md", "SYSTEM_INVARIANTS.md", "invariants/**"], "deny": [".github/**", "infra/**"] }
+}

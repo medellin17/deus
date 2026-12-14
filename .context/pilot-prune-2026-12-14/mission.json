@@ -47,5 +47,5 @@
     "budget_80"
   ],
   "protected_surfaces": [".git", ".deus/board.db", ".env*", "*.pem", "*.key"],
-  "workspace": { "allow": ["src/v2/**", "src/__tests__/**", "src/v2/README.md"], "deny": [".github/**", "infra/**"] }
+  "workspace": { "allow": ["src/v2/**", "src/__tests__/**", "src/v2/README.md", "SYSTEM_INVARIANTS.md", "invariants/**"], "deny": [".github/**", "infra/**"] }
 }

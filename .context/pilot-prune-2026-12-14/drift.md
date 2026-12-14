@@ -55,3 +55,36 @@ Falsification criteria из ADR (стоп-условия пинов):
 3. Merged-база master не работает на фикстуре I4 (`is-ancestor` неверен) → стоп I4, ветки не удалять, пин 5 переоткрывается.
 
 Проверки карточки CP2 (PLAN:545-552) прогнаны до коммита: принуждающий цикл по ключам пинов, `rg -q "≤17"`, grep подписи — см. отчёт стадии 4 в сессии pilot lead.
+
+## B1 — Регистрация плана на доске пилота + ветка и backup (2026-12-14)
+
+| Дата | Этап | Исполнитель | Что сделано | Evidence / IDs |
+|---|---|---|---|---|
+| 2026-12-14 | B1 регистрация на доске | pilot lead (сессия исполнителя B1) | Сначала backup `.deus` до любых мутаций доски/ветки (`test -s <tar> && tar tzf <tar>` → exit 0; ts в имени — UTC `%Y%m%dT%H%M%SZ`); наличие команды `pilot` — по тексту вывода `--board-graph` (`board: not created yet`, exit 0 → команды нет) → создана через CLI `--team-add`; задачи T1–T6 созданы только CLI `--board-task add` с обязательным `--board-goal` (Contract = goal+invariants из `mission.json` дословно, многострочно `$'…'`) и `--board-done-when` из проверок I-карточек (T2 = I2–I4 без I5 по ADR CP2); рёбра точно: T2←T1, T3←T2, T4←T2, T5←T3, T6←T3,T4,T5; локальная ветка создана от базы ниже; код, SPEC, PLAN и `mission.json` не менялись, push нет, коммита карточки нет (evidence коммитится на CP3) | backup: `/home/medellin17/.local/state/deus-pilot/bundles/pilot-deus/day1-20261214T192154Z.tgz`; команда `pilot` = `team-91a1bf210175`; `board-events.jsonl` (снимок графа, событие B1), `plan.json` (тот же граф, JSON-вывод `--json`); база HEAD до ветки: `51f868760198ac3277476228a4f0f2f5d84cb98c` |
+
+IDs задач board (дословно из CLI):
+
+- T1 retention rules: `bt-1ba814fd1408`
+- T2 prune core: `bt-d043aba62740` (зависит от T1)
+- T3 CLI: `bt-c35a2da82118` (зависит от T2)
+- T4 тесты: `bt-2bd4575e513b` (зависит от T2)
+- T5 docs: `bt-9283a963a142` (зависит от T3)
+- T6 review: `bt-e917544b5bf2` (зависит от T3, T4, T5)
+
+Бюджетный прогноз CP2 (пин 3 ADR): ≤17 ч всего при капе 18 ч (`max_hours` миссии); удерживается кап-гейтами `budget_50` (после I4) и `budget_80` (после I7, стоп нового скоупа). Board-граф снимок сохранён и проверен по тексту: содержит `pilot`, все шесть заголовков и рёбра выше; JSON-режим графа есть (`--json` в `showBoardGraph`, `src/v2/cli.ts:1568-1569`) — `plan.json` записан JSON-выводом, `board-events.jsonl` — текстовым снимком в JSON-строке события.
+
+Проверки карточки B1 (PLAN:596-601) прогнаны до коммита — см. отчёт исполнителя B1 (команды → exit → хвост); коммит evidence — на CP3, CP3 не выполнялся.
+
+## CP3 — подтверждено пользователем 2026-12-14
+
+| Дата | Этап | Подтвердил | Решение | Evidence / хеш |
+|---|---|---|---|---|
+| 2026-12-14 | CP3 пред-change гейт (human gate, `before_first_change`) | Владелец подтвердил пакет стадии A словами «та делай» после plain-language показа | Пакет стадии A принят; CP3-«да» дан. Хеш совпал: CP1 `99562bac9e00b07713c176b097e4ba25dfbc45e0db70f011768e01e4fb4a1671` → CP3 `038a6b2e2f766c86698f93c345667736c08504322f9611114d668ce03d3960c0` (новый хеш — после расширения `workspace`, loader exit 0 на стадии A). Backup проверен: `/home/medellin17/.local/state/deus-pilot/bundles/pilot-deus/day1-20261214T192154Z.tgz` (`test -s` + `tar tzf` exit 0). Board-граф соответствует плану (см. ниже, снимок `plan.json` + текстовый `board-events.jsonl`). Docs-решение M-06 исполнено: `workspace.allow` расширен на `+SYSTEM_INVARIANTS.md`, `+invariants/**` (`src/v2/docs/**` уже внутри `src/v2/**`); waiver отвергнут, follow-up board-задача не нужна. Stop-rule precheck чист: хеш совпал, tar читается, граф по тексту содержит T1–T6 и рёбра (перепроверено на стадии B по PLAN:625-634 — см. отчёт стадии B). Карточки I* до этой записи не стартовали | `contract.approved.json` (копия расширенной `mission.json`), `contract.sha256` = `038a6b2e2f766c86698f93c345667736c08504322f9611114d668ce03d3960c0`, `baseline-tests.txt` (Day0 из `metrics.md`), `model-snapshot.md` (реестр как есть + механизм пина; фактические модели — аудит I9/CL2), `plan.json`, `board-events.jsonl`, эта запись |
+
+Board-граф на CP3 (переверифицирован по тексту, exit графа сам по себе не трактуется — m-06): team `pilot` = `team-91a1bf210175` (active); T1 `bt-1ba814fd1408` retention rules → T2 `bt-d043aba62740` prune core → T3 `bt-c35a2da82118` CLI, T4 `bt-2bd4575e513b` тесты; T5 `bt-9283a963a142` docs ← T3; T6 `bt-e917544b5bf2` review ← T3, T4, T5. Рёбра: T1→T2, T2→T3, T2→T4, T3→T5, T3→T6, T4→T6, T5→T6.
+
+Кап RB1: wave-коммитов в ledger ≤10 (карточки I1, I2, I3, I4, I6, I7, I8, I9 = 8 — узел I5 удалён пином 1 ADR — + drills/rework запас до 10). Форкаст RB1: `count × npm test` + merge/revert; по Day0 `npm test` = 56668.65 мс ≈ 56.7 с (1572 pass, exit 0): при капе 10 — `10 × npm test` ≈ 9.4 мин чистого тестового времени, `2 × npm test` ≈ 1.9 мин; + merge/revert с запасом внутри 30 мин ≪ 30 мин. Оговорка: время merge/revert в Day0 не измерено — запас берётся из разницы до 30 мин, а не из замера. Превышение капа/форкаста → I-карточки объединяют коммиты (решение до старта I*).
+
+Baseline зафиксирован в `baseline-tests.txt` дословно из `metrics.md`: `npm test` exit 0 (1572 pass / 0 fail, `duration_ms` 56668.65), `npm run typecheck` exit 0, атрибуция HEAD `29a36b8` + грязный `INDEX.md` до коммита `b6349ed`. `model-snapshot.md`: плановые пины реестра `rg -n "^model:" .opencode/agents/*.md` как есть + механизм пина (субъект — агенты оркестратора, исход 3 ADR; пин `opencode-go/muse-ember-1.1-free` на каждый вызов старше реестра; deus-механизм `--model`/`--board-model` R1.13 не выбран); фактические модели доказывает аудит I9/CL2, не снимок.
+
+Проверки карточки CP3 (PLAN:625-634) прогнаны на стадии B до коммита — см. отчёт стадии B (команды → exit → вывод); evidence коммитится локально сообщением «docs(pilot): CP3 gate, contract approved, board registered», push нет.

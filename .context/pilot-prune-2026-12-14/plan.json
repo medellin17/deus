@@ -1,0 +1,230 @@
+{
+  "version": 1,
+  "generatedAt": "2026-12-14T19:22:49.415Z",
+  "boardCreated": true,
+  "teams": [
+    {
+      "teamId": "team-91a1bf210175",
+      "name": "pilot",
+      "status": "active",
+      "nodes": [
+        {
+          "id": "bt-1ba814fd1408",
+          "title": "T1 retention rules",
+          "status": "backlog",
+          "priority": 0,
+          "attempt": 1,
+          "assignee": null,
+          "model": null,
+          "dependsOn": [],
+          "dependencies": [],
+          "dependsOnValid": true,
+          "layer": 0,
+          "ready": true,
+          "waiting": false,
+          "unresolved": false,
+          "missingDependencies": []
+        },
+        {
+          "id": "bt-d043aba62740",
+          "title": "T2 prune core",
+          "status": "backlog",
+          "priority": 0,
+          "attempt": 1,
+          "assignee": null,
+          "model": null,
+          "dependsOn": [
+            "bt-1ba814fd1408"
+          ],
+          "dependencies": [
+            {
+              "id": "bt-1ba814fd1408",
+              "status": "backlog",
+              "present": true
+            }
+          ],
+          "dependsOnValid": true,
+          "layer": 1,
+          "ready": false,
+          "waiting": true,
+          "unresolved": false,
+          "missingDependencies": []
+        },
+        {
+          "id": "bt-c35a2da82118",
+          "title": "T3 CLI",
+          "status": "backlog",
+          "priority": 0,
+          "attempt": 1,
+          "assignee": null,
+          "model": null,
+          "dependsOn": [
+            "bt-d043aba62740"
+          ],
+          "dependencies": [
+            {
+              "id": "bt-d043aba62740",
+              "status": "backlog",
+              "present": true
+            }
+          ],
+          "dependsOnValid": true,
+          "layer": 2,
+          "ready": false,
+          "waiting": true,
+          "unresolved": false,
+          "missingDependencies": []
+        },
+        {
+          "id": "bt-2bd4575e513b",
+          "title": "T4 тесты",
+          "status": "backlog",
+          "priority": 0,
+          "attempt": 1,
+          "assignee": null,
+          "model": null,
+          "dependsOn": [
+            "bt-d043aba62740"
+          ],
+          "dependencies": [
+            {
+              "id": "bt-d043aba62740",
+              "status": "backlog",
+              "present": true
+            }
+          ],
+          "dependsOnValid": true,
+          "layer": 2,
+          "ready": false,
+          "waiting": true,
+          "unresolved": false,
+          "missingDependencies": []
+        },
+        {
+          "id": "bt-9283a963a142",
+          "title": "T5 docs",
+          "status": "backlog",
+          "priority": 0,
+          "attempt": 1,
+          "assignee": null,
+          "model": null,
+          "dependsOn": [
+            "bt-c35a2da82118"
+          ],
+          "dependencies": [
+            {
+              "id": "bt-c35a2da82118",
+              "status": "backlog",
+              "present": true
+            }
+          ],
+          "dependsOnValid": true,
+          "layer": 3,
+          "ready": false,
+          "waiting": true,
+          "unresolved": false,
+          "missingDependencies": []
+        },
+        {
+          "id": "bt-e917544b5bf2",
+          "title": "T6 review",
+          "status": "backlog",
+          "priority": 0,
+          "attempt": 1,
+          "assignee": null,
+          "model": null,
+          "dependsOn": [
+            "bt-c35a2da82118",
+            "bt-2bd4575e513b",
+            "bt-9283a963a142"
+          ],
+          "dependencies": [
+            {
+              "id": "bt-c35a2da82118",
+              "status": "backlog",
+              "present": true
+            },
+            {
+              "id": "bt-2bd4575e513b",
+              "status": "backlog",
+              "present": true
+            },
+            {
+              "id": "bt-9283a963a142",
+              "status": "backlog",
+              "present": true
+            }
+          ],
+          "dependsOnValid": true,
+          "layer": 4,
+          "ready": false,
+          "waiting": true,
+          "unresolved": false,
+          "missingDependencies": []
+        }
+      ],
+      "edges": [
+        {
+          "from": "bt-1ba814fd1408",
+          "to": "bt-d043aba62740"
+        },
+        {
+          "from": "bt-d043aba62740",
+          "to": "bt-c35a2da82118"
+        },
+        {
+          "from": "bt-d043aba62740",
+          "to": "bt-2bd4575e513b"
+        },
+        {
+          "from": "bt-c35a2da82118",
+          "to": "bt-9283a963a142"
+        },
+        {
+          "from": "bt-c35a2da82118",
+          "to": "bt-e917544b5bf2"
+        },
+        {
+          "from": "bt-2bd4575e513b",
+          "to": "bt-e917544b5bf2"
+        },
+        {
+          "from": "bt-9283a963a142",
+          "to": "bt-e917544b5bf2"
+        }
+      ],
+      "layers": [
+        [
+          "bt-1ba814fd1408"
+        ],
+        [
+          "bt-d043aba62740"
+        ],
+        [
+          "bt-c35a2da82118",
+          "bt-2bd4575e513b"
+        ],
+        [
+          "bt-9283a963a142"
+        ],
+        [
+          "bt-e917544b5bf2"
+        ]
+      ],
+      "ready": [
+        "bt-1ba814fd1408"
+      ],
+      "waiting": [
+        "bt-d043aba62740",
+        "bt-c35a2da82118",
+        "bt-2bd4575e513b",
+        "bt-9283a963a142",
+        "bt-e917544b5bf2"
+      ],
+      "unresolved": [],
+      "cycles": [],
+      "missingDependencies": []
+    }
+  ],
+  "diagnostics": []
+}
