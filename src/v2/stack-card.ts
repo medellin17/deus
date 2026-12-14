@@ -7,7 +7,7 @@ import type { GateResult, StepExecution } from "./types.ts";
 import { formatVerdict, type Verdict } from "./verdict.ts";
 import { IMPLEMENTER_LOCAL, type StackAgents } from "./roles.ts";
 import { assertModelRef } from "./model.ts";
-import type { StackPlanCard } from "./stack-plan.ts";
+import { normalizeRepoPath, type StackPlanCard } from "./stack-plan.ts";
 
 /**
  * Pure helpers shared by the single-run `runStack` path and the card-stack
@@ -80,6 +80,142 @@ export function stackFingerprint(workDir: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+export interface ChangedPath {
+  path: string;
+  hash: string;
+}
+
+const DELETED_HASH = "<deleted>";
+
+function hashChangedFile(workDir: string, relative: string, deleted: boolean): string {
+  if (deleted) return DELETED_HASH;
+  const absolute = path.resolve(workDir, relative);
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(absolute);
+  } catch {
+    return DELETED_HASH;
+  }
+  if (stat.isSymbolicLink()) {
+    return crypto.createHash("sha256").update(fs.readlinkSync(absolute)).digest("hex");
+  }
+  if (!stat.isFile()) return DELETED_HASH;
+  return crypto.createHash("sha256").update(fs.readFileSync(absolute)).digest("hex");
+}
+
+/**
+ * Changed paths with content hashes (the set form of the stack diff), with the
+ * same runner-owned excludes as {@link stackFingerprint}. Returns `undefined`
+ * outside a git repository or without HEAD (unborn), mirroring the fingerprint
+ * fail-open degradation.
+ */
+export function collectStackChangedPaths(workDir: string): ChangedPath[] | undefined {
+  try {
+    const excludes = [...STACK_FINGERPRINT_EXCLUDES];
+    const diff = stackGit(workDir, [
+      "diff",
+      "--name-status",
+      "-z",
+      "--no-renames",
+      "HEAD",
+      "--",
+      ".",
+      ...excludes,
+    ]);
+    const untracked = stackGit(workDir, [
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+      "--",
+      ".",
+      ...excludes,
+    ]);
+    const byPath = new Map<string, ChangedPath>();
+    const add = (rawPath: string, hash: string): void => {
+      const normalized = normalizeRepoPath(rawPath);
+      if (normalized.length === 0) return;
+      const existing = byPath.get(normalized);
+      // Dedupe priority: an existing file beats a deletion marker.
+      if (existing !== undefined && existing.hash !== DELETED_HASH) return;
+      byPath.set(normalized, { path: normalized, hash });
+    };
+    const tokens = diff.split("\0").filter((token) => token.length > 0);
+    for (let index = 0; index + 1 < tokens.length; index += 2) {
+      const status = tokens[index];
+      const file = tokens[index + 1];
+      add(file, hashChangedFile(workDir, file, status.startsWith("D")));
+    }
+    for (const file of untracked.split("\0").filter(Boolean)) {
+      add(file, hashChangedFile(workDir, file, false));
+    }
+    return [...byPath.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  } catch {
+    return undefined;
+  }
+}
+
+function isCoveredByScope(files: readonly string[], candidate: string): boolean {
+  return files.some((entry) => candidate === entry || candidate.startsWith(`${entry}/`));
+}
+
+/**
+ * Pure scope check: a changed path is a violation when it is outside `files`
+ * and not present in the pre-card baseline with the same hash (a file touched
+ * or deleted after the baseline therefore still counts).
+ */
+export function scopeViolations(
+  files: string[],
+  changed: ChangedPath[],
+  baseline?: ChangedPath[],
+): string[] {
+  const scope = files.map(normalizeRepoPath);
+  const baselineByPath = new Map(
+    (baseline ?? []).map((entry) => [normalizeRepoPath(entry.path), entry.hash]),
+  );
+  const violations: string[] = [];
+  for (const entry of changed) {
+    const candidate = normalizeRepoPath(entry.path);
+    if (isCoveredByScope(scope, candidate)) continue;
+    if (baselineByPath.get(candidate) === entry.hash) continue;
+    violations.push(candidate);
+  }
+  return violations;
+}
+
+export function scopeViolationGate(violations: string[], cardId: string): GateResult {
+  return {
+    status: "failed",
+    checks: [
+      {
+        name: "card scope",
+        command: `scope ${cardId}`,
+        status: "failed",
+        exitCode: null,
+        durationMs: 0,
+        output: `files outside card scope:\n${violations.map((file) => `- ${file}`).join("\n")}`,
+      },
+    ],
+    durationMs: 0,
+    error: `step changed ${violations.length} file(s) outside card scope`,
+  };
+}
+
+/**
+ * One-time per-card snapshot: the fingerprint (existing `requireChanges`
+ * semantics) plus the changed-paths baseline the scope check compares
+ * against. Called only at card entry points, never per attempt.
+ */
+export function cardChangeBaseline(workDir: string): {
+  preCardFingerprint: string | undefined;
+  preCardBaseline: ChangedPath[] | undefined;
+} {
+  return {
+    preCardFingerprint: stackFingerprint(workDir),
+    preCardBaseline: collectStackChangedPaths(workDir),
+  };
 }
 
 export function formatGateEvidence(gate: GateResult): string {

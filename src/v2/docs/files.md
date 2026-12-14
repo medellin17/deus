@@ -8,6 +8,7 @@
 | `src/v2/pipelines.ts` | Определения `build`, `fix`, `audit` |
 | `src/v2/planner.ts` | Промпт планировщика, валидация плана, `--plan-only` |
 | `src/v2/gate.ts` | Запуск проверок, baseline и сравнение падений |
+| `src/v2/preflight.ts` | Preflight stack-пайплайна: разбор gate-команд в executable и резолв до платной сессии (парсер сегментов, подтверждённые команды) |
 | `src/v2/config.ts` | `deus.json` и автоопределение проверок |
 | `src/v2/apply.ts` | Коммит worktree, авто-мерж и разрешение конфликтов |
 | `src/v2/permissions.ts` | Политика разрешений |

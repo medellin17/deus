@@ -21,6 +21,11 @@ import { formatImplementerBlock, parseImplementerBlock } from "./block.ts";
 import { isStepCostKnown } from "./pricing.ts";
 import { applyBaseline, runGate } from "./gate.ts";
 import { formatGateFeedback } from "./pipeline.ts";
+import {
+  confirmedExecutables,
+  resolveCheckPreflight,
+  type PreflightMissing,
+} from "./preflight.ts";
 import { stackPermissions, type StackAgents } from "./roles.ts";
 import {
   buildArchitectPrompt,
@@ -40,16 +45,21 @@ import {
   assertMechanicalAgents,
   cardAgent,
   cardKind,
+  collectStackChangedPaths,
   collectStackDiff,
   formatGateEvidence,
   resolveImplementerModel,
+  scopeViolationGate,
+  scopeViolations,
   stackFingerprint,
   writeCardDiffArtifact,
   writeCardVerificationArtifact,
 } from "./stack-card.ts";
 import {
+  assertMechanicalScope,
   parseStackPlan,
   PlanCardLimitError,
+  PlanScopeError,
   renderStackPlanMarkdown,
   serializeStackPlan,
   STACK_PLAN_JSON_PATH,
@@ -1114,7 +1124,9 @@ async function runPlanning(
     }
   }
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  // Budget per source (D7): reviewer, limit and scope each get one rework, so
+  // the loop ceiling is the number of sources plus the accepted plan.
+  for (let attempt = 0; attempt < 3; attempt++) {
     const number = nextArtifactNumber(options.cardDir, PLAN_ARTIFACT);
     const step = plannerStep(
       options,
@@ -1158,9 +1170,28 @@ async function runPlanning(
     let plan: StackPlan;
     try {
       plan = parseStackPlan(execution.text);
+      assertMechanicalScope(plan);
     } catch (error) {
+      if (error instanceof PlanScopeError) {
+        if (card.planScopeRework !== true) {
+          const feedback = `Карточки mechanical без объявленного scope: ${error.cards.join(", ")}. Для каждой mechanical-карточки заполни поле files литеральными относительными путями (без glob) — всеми файлами, которые карточка затронет. Если файлы заранее не известны, измени kind на exploratory.`;
+          const retry = persist(options, withUsage, {
+            ...withUsage.card,
+            planScopeRework: true,
+            planFeedback: feedback,
+          });
+          current = retry;
+          card = retry.card;
+          continue;
+        }
+        const stopped = persist(options, withUsage, {
+          ...withUsage.card,
+          status: "blocked",
+        });
+        return blocked(stopped.card, `plan rework limit reached\n\n${error.message}`);
+      }
       if (error instanceof PlanCardLimitError) {
-        if (card.planRework === 0 && card.planLimitRework !== true) {
+        if (card.planLimitRework !== true) {
           const feedback = `План содержит ${error.count} карточек при потолке 8. Объедини связанные карточки и верни не больше восьми. Если задача не помещается в восемь карточек, сократи скоуп до SPEC, а не дроби карточки ниже одной сессии.`;
           const retry = persist(options, withUsage, {
             ...withUsage.card,
@@ -1327,6 +1358,7 @@ async function runPlanReview(
       reworkFeedback: undefined,
       escalationFeedback: undefined,
       gateFeedback: undefined,
+      preCardBaseline: collectStackChangedPaths(options.workDir),
     });
     options.onProgress?.({ type: "phase-change", phase: "implementing" });
     return { advance: acceptedCard };
@@ -1379,6 +1411,7 @@ interface CardProgress {
   gateFeedback?: string;
   verifiedPlanHash?: string;
   preCardFingerprint?: string;
+  preCardBaseline?: { path: string; hash: string }[];
 }
 
 function progressOf(card: CardCheckpoint): CardProgress {
@@ -1393,6 +1426,7 @@ function progressOf(card: CardCheckpoint): CardProgress {
     gateFeedback: card.gateFeedback,
     verifiedPlanHash: card.verifiedPlanHash,
     preCardFingerprint: card.preCardFingerprint,
+    preCardBaseline: card.preCardBaseline,
   };
 }
 
@@ -1552,9 +1586,23 @@ function implementerStep(
   };
 }
 
+function formatCardPreflightFeedback(missing: PreflightMissing[], checks: CheckCommand[]): string {
+  const lines = missing.map((entry) => {
+    const requiredBy = entry.checks
+      .map((name) => {
+        const check = checks.find((item) => item.name === name);
+        return check === undefined ? `"${name}"` : `"${name}" (${check.command})`;
+      })
+      .join(", ");
+    return `- missing executable "${entry.executable}" required by check ${requiredBy}`;
+  });
+  return `Preflight: gate executables missing in the worktree:\n${lines.join("\n")}`;
+}
+
 async function runImplementing(
   options: CardStackOptions,
   snapshot: CardSnapshot,
+  confirmed: Set<string>,
 ): Promise<PhaseOutcome> {
   const normalized = normalizeResumable(options, snapshot);
   let current = normalized;
@@ -1568,7 +1616,7 @@ async function runImplementing(
   const accepted = readAcceptedPlan(options.cardDir, card);
   if (!accepted.ok) return blocked(card, accepted.message);
   const plan = accepted.plan;
-  const progress = progressOf(card);
+  let progress = progressOf(card);
   if (progress.currentCard < 0 || progress.currentCard >= plan.cards.length) {
     return blocked(card, "card checkpoint currentCard is outside the accepted PLAN");
   }
@@ -1579,6 +1627,29 @@ async function runImplementing(
     return blocked(card, errorMessage(error));
   }
   const route = routeImplementer(options, planCard, progress);
+
+  // Snapshot the scope baseline before the card's first session only. A
+  // checkpoint that already entered a session (gateAttempt/cardPlanRework
+  // marker) with no baseline is legacy: never snapshot post-session, that
+  // would launder rogue files into the baseline. Escalation and verifier
+  // rework reset gateAttempt to 0, so cardEscalated/cardRework markers must
+  // be part of the guard too (F1): a legacy checkpoint that already ran a
+  // local session or a verifier round is not a first-session entry.
+  if (
+    planCard.files !== undefined &&
+    progress.preCardBaseline === undefined &&
+    progress.gateAttempt === 0 &&
+    progress.cardPlanRework === 0 &&
+    progress.cardEscalated !== true &&
+    progress.cardRework === 0
+  ) {
+    const baseline = collectStackChangedPaths(options.workDir);
+    if (baseline !== undefined) {
+      current = persist(options, current, { ...card, preCardBaseline: baseline });
+      card = current.card;
+      progress = progressOf(card);
+    }
+  }
 
   const checks = options.checks ?? [];
   const useBaseline = options.baseline !== false;
@@ -1610,6 +1681,41 @@ async function runImplementing(
   for (;;) {
     const cancelled = assertNotCancelled(options, current);
     if (cancelled !== undefined) return cancelled;
+    // Preflight runs before any pending mutation, on every paid attempt
+    // (including gate retries): a missing gate executable must not create a
+    // session, a pending checkpoint or a gateAttempt increment. The
+    // confirmed set is seeded lazily here from the baseline gate and the
+    // recorded implementation gate, unioned with the run-scoped set.
+    if (route.executor === "paid" && checks.length > 0) {
+      const seeded = confirmedExecutables([
+        readCardBaseline(card),
+        readImplementationEvidence(card)?.gate,
+      ]);
+      for (const executable of confirmed) seeded.add(executable);
+      const preflight = resolveCheckPreflight(checks, options.workDir, seeded);
+      if (!preflight.ok) {
+        const feedback = formatCardPreflightFeedback(preflight.missing, checks);
+        if (progress.cardPlanRework >= 1) {
+          const stopped = persist(options, current, {
+            ...card,
+            status: "blocked",
+          });
+          return blocked(stopped.card, `card plan rework limit reached\n\n${feedback}`);
+        }
+        const replanning = persist(options, current, {
+          ...card,
+          phase: "planning",
+          status: "running",
+          currentCard: progress.currentCard,
+          cardPlanRework: 1,
+          cardReplan: true,
+          reworkFeedback: feedback,
+          cardImplementation: undefined,
+        });
+        options.onProgress?.({ type: "phase-change", phase: "planning" });
+        return { advance: replanning };
+      }
+    }
     const nextAttempt = attempt + 1;
     preSessionFingerprint = stackFingerprint(options.workDir);
     // Durable pending state before the paid call.
@@ -1619,6 +1725,7 @@ async function runImplementing(
       status: "running",
       gateAttempt: nextAttempt,
       preCardFingerprint: preSessionFingerprint,
+      preCardBaseline: progressOf(card).preCardBaseline,
       gateFeedback: feedback.trim().length > 0 ? feedback : undefined,
       cardImplementation: undefined,
     });
@@ -1700,6 +1807,7 @@ async function runImplementing(
           gateAttempt: 0,
           cardImplementation: undefined,
           preCardFingerprint: stackFingerprint(options.workDir),
+          preCardBaseline: progressOf(card).preCardBaseline,
         });
         options.onProgress?.({ type: "phase-change", phase: "implementing" });
         return { advance: escalated };
@@ -1753,12 +1861,37 @@ async function runImplementing(
     }
 
     options.onProgress?.({ type: "phase-change", phase: "implementing" });
-    const gate = await runGate(checks, options.workDir, {
-      timeoutMs: options.checkTimeoutMs,
-      stopOnFirstFailure: (useBaseline ? readCardBaseline(card)?.status : undefined) !== "failed",
-      signal: options.signal,
-    });
-    const applied = applyBaseline(useBaseline ? readCardBaseline(card) : undefined, gate);
+    let scopeSkippedLegacy = false;
+    let scopeGate: GateResult | undefined;
+    if (planCard.files !== undefined) {
+      const changed = collectStackChangedPaths(options.workDir);
+      if (changed !== undefined) {
+        const baseline = progressOf(card).preCardBaseline;
+        if (baseline === undefined) {
+          scopeSkippedLegacy = true;
+        } else {
+          const violations = scopeViolations(planCard.files, changed, baseline);
+          if (violations.length > 0) scopeGate = scopeViolationGate(violations, planCard.id);
+        }
+      }
+    }
+    let applied: GateResult;
+    if (scopeGate !== undefined) {
+      applied = scopeGate;
+    } else {
+      const gate = await runGate(checks, options.workDir, {
+        timeoutMs: options.checkTimeoutMs,
+        stopOnFirstFailure: (useBaseline ? readCardBaseline(card)?.status : undefined) !== "failed",
+        signal: options.signal,
+      });
+      applied = applyBaseline(useBaseline ? readCardBaseline(card) : undefined, gate);
+      if (scopeSkippedLegacy) {
+        applied = {
+          ...applied,
+          warnings: [...(applied.warnings ?? []), "scope check skipped: no baseline (legacy)"],
+        };
+      }
+    }
     if (options.signal?.aborted || applied.aborted) {
       const interrupted = persist(options, withUsage, {
         ...card,
@@ -1768,6 +1901,7 @@ async function runImplementing(
     }
 
     if (applied.status !== "failed") {
+      for (const executable of confirmedExecutables([applied])) confirmed.add(executable);
       const diff = collectStackDiff(options.workDir);
       const diffArtifact = writeCardDiffArtifact(
         options.cardDir,
@@ -1970,6 +2104,7 @@ async function runVerifying(
       escalationFeedback: undefined,
       gateFeedback: undefined,
       preCardFingerprint: stackFingerprint(options.workDir),
+      preCardBaseline: progressOf(verified.card).preCardBaseline,
     });
     options.onProgress?.({ type: "phase-change", phase: "implementing" });
     return { advance: reworking };
@@ -1991,6 +2126,7 @@ async function runVerifying(
     escalationFeedback: undefined,
     gateFeedback: undefined,
     preCardFingerprint: stackFingerprint(options.workDir),
+    preCardBaseline: collectStackChangedPaths(options.workDir),
   });
   options.onProgress?.({ type: "phase-change", phase: lastCard ? "closing" : "implementing" });
   return { advance: next };
@@ -2096,6 +2232,24 @@ async function runCardReplan(
     return blocked(stopped.card, `card plan rework rejected: ${errorMessage(error)}`);
   }
 
+  // Scope is checked only on the merged revised card (D9): a legacy neighbour
+  // mechanical card without files must not block a valid replanning.
+  try {
+    assertMechanicalScope({
+      goal: revised.goal,
+      cards: [revised.cards[progress.currentCard]],
+    });
+  } catch (error) {
+    if (error instanceof PlanScopeError) {
+      const stopped = persist(options, current, {
+        ...current.card,
+        status: "blocked",
+      });
+      return blocked(stopped.card, error.message);
+    }
+    throw error;
+  }
+
   const revisedMarkdown = renderStackPlanMarkdown(revised);
   const reviewStep: PipelineStepDef = {
     id: `card-plan-review-${planCard.id}`,
@@ -2180,6 +2334,7 @@ async function runCardReplan(
     gateFeedback: undefined,
     cardImplementation: undefined,
     preCardFingerprint: stackFingerprint(options.workDir),
+    preCardBaseline: progressOf(withReviewUsage.card).preCardBaseline,
   });
   options.onProgress?.({ type: "phase-change", phase: "implementing" });
   return { advance: implementing };
@@ -2266,6 +2421,8 @@ async function runClosing(
   for (;;) {
     const cancelled = assertNotCancelled(options, current);
     if (cancelled !== undefined) return cancelled;
+    // No preflight for the close session (R8): it launches without resolving
+    // gate executables, unlike the paid implement attempts in runImplementing.
     const nextAttempt = attempt + 1;
     current = persist(options, current, {
       ...card,
@@ -2409,6 +2566,8 @@ async function dispatch(
       ? Math.max(1, Math.floor(options.maxPhaseTransitions))
       : Math.max(1, initialBudget);
   let budgetExpanded = options.maxPhaseTransitions !== undefined;
+  // Run-scoped set of gate executables proven by green gates in this call.
+  const confirmed = new Set<string>();
 
   for (let transition = 0; transition < budget; transition++) {
     const card = current.card;
@@ -2427,7 +2586,7 @@ async function dispatch(
     } else if (card.phase === "plan_review") {
       outcome = await runPlanReview(options, current);
     } else if (card.phase === "implementing") {
-      outcome = await runImplementing(options, current);
+      outcome = await runImplementing(options, current, confirmed);
     } else if (card.phase === "verifying") {
       outcome = await runVerifying(options, current);
     } else if (card.phase === "closing") {

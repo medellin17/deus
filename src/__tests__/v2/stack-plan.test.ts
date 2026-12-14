@@ -3,7 +3,9 @@ import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
 
 import {
+  assertMechanicalScope,
   parseStackPlan,
+  PlanScopeError,
   renderStackPlanMarkdown,
   serializeStackPlan,
   validateStackPlan,
@@ -109,6 +111,40 @@ void describe("stack plan schema", () => {
       raw.cards[0].files = files;
       assert.throws(() => validateStackPlan(raw), /files/);
     }
+  });
+});
+
+void describe("assertMechanicalScope", () => {
+  void it("throws on a mechanical card without files and names its id", () => {
+    const raw = plan() as { cards: Array<Record<string, unknown>> };
+    raw.cards[0].kind = "mechanical";
+    const parsed = validateStackPlan(raw);
+    assert.throws(
+      () => assertMechanicalScope(parsed),
+      (error: unknown) => {
+        assert.ok(error instanceof PlanScopeError);
+        assert.deepEqual(error.cards, ["inspect"]);
+        assert.match(error.message, /mechanical cards must declare files: inspect/);
+        return true;
+      },
+    );
+  });
+
+  void it("passes exploratory without files, mechanical with files, and legacy cards without kind", () => {
+    const raw = plan() as { cards: Array<Record<string, unknown>> };
+    raw.cards[0].kind = "exploratory";
+    raw.cards[1].kind = "mechanical";
+    raw.cards[1].files = ["src/a.ts"];
+    assert.doesNotThrow(() => assertMechanicalScope(validateStackPlan(raw)));
+    // Legacy object without kind (reads as exploratory) and without files.
+    assert.doesNotThrow(() => assertMechanicalScope(validateStackPlan(plan())));
+  });
+
+  void it("does not affect validateStackPlan: legacy reads stay valid", () => {
+    const raw = plan() as { cards: Array<Record<string, unknown>> };
+    raw.cards[0].kind = "mechanical";
+    assert.doesNotThrow(() => validateStackPlan(raw));
+    assert.doesNotThrow(() => parseStackPlan(JSON.stringify(raw)));
   });
 });
 

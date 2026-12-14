@@ -16,6 +16,11 @@ import {
   type FanoutSummaryNode,
 } from "./fanout.ts";
 import { applyBaseline, runGate } from "./gate.ts";
+import {
+  confirmedExecutables,
+  resolveCheckPreflight,
+  type PreflightMissing,
+} from "./preflight.ts";
 import { isCostKnown, isStepCostKnown, preflightCostCap } from "./pricing.ts";
 import {
   formatGateFeedback,
@@ -38,8 +43,10 @@ import {
   type AgentUsage,
 } from "./registry.ts";
 import {
+  assertMechanicalScope,
   parseStackPlan,
   PlanCardLimitError,
+  PlanScopeError,
   renderStackPlanMarkdown,
   serializeStackPlan,
   STACK_PLAN_JSON_PATH,
@@ -79,11 +86,16 @@ import {
 import {
   assertMechanicalAgents,
   cardAgent,
+  cardChangeBaseline,
+  collectStackChangedPaths,
   collectStackDiff,
   formatGateEvidence,
+  scopeViolationGate,
+  scopeViolations,
   stackFingerprint,
   writeCardDiffArtifact,
   writeCardVerificationArtifact,
+  type ChangedPath,
 } from "./stack-card.ts";
 
 export const STACK_SPEC_PATH = "SPEC.md";
@@ -134,6 +146,8 @@ interface ApprovedStackCore extends StackCore {
   approval: StackApproval;
   /** The oversized-plan rework was already used; reviewer rework stays separate. */
   planLimitRework?: boolean;
+  /** The mechanical-without-files rework was already used; reviewer rework stays separate. */
+  planScopeRework?: boolean;
 }
 
 interface StackCardProgress {
@@ -151,6 +165,12 @@ interface StackCardProgress {
   verifiedPlanHash?: string;
   /** Snapshot before the latest implement/close attempt; absent outside git. */
   preCardFingerprint?: string;
+  /**
+   * Changed paths at card entry (scope baseline). Snapshotted once per card;
+   * copied verbatim across retries/rework/escalation/replanning so a rogue
+   * file from an earlier attempt stays visible. Absent in legacy checkpoints.
+   */
+  preCardBaseline?: ChangedPath[];
   /** Actionable verifier findings for the next implement attempt. */
   reworkFeedback?: string;
   /** Paid attempts in the current gate retry cycle. */
@@ -190,6 +210,7 @@ export type StackState =
       currentCard: number;
       cardPlanRework: number;
       reworkFeedback?: string;
+      preCardBaseline?: ChangedPath[];
     })
   | (AcceptedStackCore & { phase: "closing" } & StackCardProgress & { closedAt?: string });
 
@@ -396,6 +417,18 @@ function assertCardProgress(value: Record<string, unknown>): void {
   if (value.preCardFingerprint !== undefined && !isHash(value.preCardFingerprint)) {
     throw new Error("stack checkpoint preCardFingerprint is invalid");
   }
+  if (value.preCardBaseline !== undefined) {
+    if (!Array.isArray(value.preCardBaseline)) {
+      throw new Error("stack checkpoint preCardBaseline must be an array");
+    }
+    for (const [index, entry] of value.preCardBaseline.entries()) {
+      if (!isRecord(entry)) {
+        throw new Error(`stack checkpoint preCardBaseline[${index}] must be an object`);
+      }
+      requiredString(entry.path, `stack checkpoint preCardBaseline[${index}].path`);
+      requiredString(entry.hash, `stack checkpoint preCardBaseline[${index}].hash`);
+    }
+  }
   if (value.reworkFeedback !== undefined) requiredString(value.reworkFeedback, "stack checkpoint reworkFeedback");
   if (value.gateFeedback !== undefined) requiredString(value.gateFeedback, "stack checkpoint gateFeedback");
 }
@@ -464,7 +497,8 @@ function assertStackState(
     if (
       value.planRework === 1 ||
       value.reworkFeedback !== undefined ||
-      value.planLimitRework === true
+      value.planLimitRework === true ||
+      value.planScopeRework === true
     ) {
       throw new FanoutCheckpointError("plan fan-out manifest exists on a single-planner rework path");
     }
@@ -509,6 +543,9 @@ function assertStackState(
   if (value.planLimitRework !== undefined && typeof value.planLimitRework !== "boolean") {
     throw new Error("stack checkpoint planLimitRework is invalid");
   }
+  if (value.planScopeRework !== undefined && typeof value.planScopeRework !== "boolean") {
+    throw new Error("stack checkpoint planScopeRework is invalid");
+  }
   assertRework(value.planRework);
   if (value.phase === "planning") {
     if (value.planRework === 1) requiredString(value.reworkFeedback, "stack checkpoint reworkFeedback");
@@ -531,6 +568,7 @@ function assertStackState(
       value.verifiedPlanHash !== undefined ||
       value.gateAttempt !== undefined ||
       value.preCardFingerprint !== undefined ||
+      value.preCardBaseline !== undefined ||
       value.reworkFeedback !== undefined ||
       value.gateFeedback !== undefined;
     if (hasProgress) assertCardProgress(value);
@@ -734,7 +772,7 @@ ${specMarkdown}${acceptedQuestions}
 - dependsOn может ссылаться только на более раннюю карточку.
 - checks — конкретные команды или проверяемые сценарии. Не выдумывай агентов и права.
 - kind: "mechanical" — только если файлы, образец и проверка уже известны из плана/SPEC; иначе "exploratory". Верни kind в каждой карточке.
-- files — только литеральные относительные пути, без glob; укажи, если файлы карточки известны заранее; поле необязательное.
+- files — только литеральные относительные пути, без glob; files обязательное для kind: "mechanical" — укажи все файлы, которые карточка затронет; для exploratory необязательное.
 - SPEC.md, PLAN.md и plan.json — runner-owned артефакты. Не включай их в diff карточек и не требуй их отсутствия, неизменности или чистого git status: они появляются до реализации и не являются изменениями карточки.
 - Не добавляй работу вне SPEC.
 - Если задача меняет поведение/API/конфиг/инвариант, по умолчанию добавляй docs-карточку (doc-builder update-mode: затронутые доки — из INDEX.md целиком, включая статусы в DESIGN-*/ARCHITECTURE, с grep-проверками).${rework}${accentBlock}
@@ -917,6 +955,7 @@ ${feedback || "Карточка признана дефектной."}
 - Карточка должна стать выполнимой и соответствовать SPEC: acceptance, non-goals, инварианты.
 - kind текущей карточки можно изменить, если она была размечена неверно; сама правка всё равно проходит review.
 - В ответе верни kind у текущей карточки.
+- files обязателен и непуст для kind: "mechanical": литеральные относительные пути без glob — всеми файлами, которые карточка затронет. Для kind: "exploratory" поле files необязательно.
 - Не включай runner-owned файлы (SPEC.md, PLAN.md, plan.json) в diff карточки и проверки.
 - Не добавляй новые карточки, не переписывай весь план, не меняй SPEC.
 - Если противоречие в самом SPEC, верни вместо плана: {\"defect\":\"spec\",\"reason\":\"...\"}.`;
@@ -1364,6 +1403,19 @@ function failedExecution(step: PipelineStepDef, role: StackRole, error: string):
 }
 
 /** Runs and checkpoints one paid stack attempt before parsing its output. */
+function formatPreflightFeedback(missing: PreflightMissing[], checks: CheckCommand[]): string {
+  const lines = missing.map((entry) => {
+    const requiredBy = entry.checks
+      .map((name) => {
+        const check = checks.find((item) => item.name === name);
+        return check === undefined ? `"${name}"` : `"${name}" (${check.command})`;
+      })
+      .join(", ");
+    return `- missing executable "${entry.executable}" required by check ${requiredBy}`;
+  });
+  return `Preflight: gate executables missing in the worktree:\n${lines.join("\n")}`;
+}
+
 async function executeStackStep(
   options: RunStackOptions,
   state: RunState,
@@ -1871,6 +1923,7 @@ async function runFanoutPhase(
         verifiedPlanHash: undefined,
         gateAttempt: 0,
         preCardFingerprint: stackFingerprint(state.workDir),
+        preCardBaseline: stack.preCardBaseline,
         reworkFeedback: formatVerdict(verdict),
         escalationFeedback: undefined,
         gateFeedback: undefined,
@@ -1891,6 +1944,7 @@ async function runFanoutPhase(
 
     const { summary, rest } = summarize();
     const lastCard = stack.currentCard === checkedPlan.plan.cards.length - 1;
+    const nextBaseline = cardChangeBaseline(state.workDir);
     state.stack = {
       ...stack,
       phase: lastCard ? "closing" : "implementing",
@@ -1900,7 +1954,8 @@ async function runFanoutPhase(
       cardEscalated: false,
       verifiedPlanHash: undefined,
       gateAttempt: 0,
-      preCardFingerprint: stackFingerprint(state.workDir),
+      preCardFingerprint: nextBaseline.preCardFingerprint,
+      preCardBaseline: nextBaseline.preCardBaseline,
       reworkFeedback: undefined,
       escalationFeedback: undefined,
       gateFeedback: undefined,
@@ -2387,8 +2442,17 @@ async function runPlanFanout(
       if (node.valid === false) continue;
       if (slot === undefined || slot.status !== "succeeded") continue;
       try {
-        valid.push({ index: node.index, plan: parseStackPlan(slot.text) });
+        const plan = parseStackPlan(slot.text);
+        assertMechanicalScope(plan);
+        valid.push({ index: node.index, plan });
       } catch (error) {
+        if (error instanceof PlanScopeError) {
+          // A stale `valid: true` slot from before the scope check is not a
+          // broken checkpoint: the candidate simply stops being valid.
+          node.valid = false;
+          node.invalidReason = error.message;
+          continue;
+        }
         if (node.valid === true) {
           throw new FanoutCheckpointError(
             `plan fan-out candidate ${node.index} slot does not parse: ${error instanceof Error ? error.message : String(error)}`,
@@ -2430,6 +2494,7 @@ async function runPlanFanout(
     }
     try {
       assertMechanicalAgents(winnerPlan, options.agents, options.modelExplicit === true);
+      assertMechanicalScope(winnerPlan);
     } catch (error) {
       return { kind: "return", result: finish("failed", error instanceof Error ? error.message : String(error)) };
     }
@@ -2652,6 +2717,7 @@ async function runPlanFanout(
         } else {
           try {
             parsedPlan = parseStackPlan(result.text);
+            assertMechanicalScope(parsedPlan);
             valid = true;
           } catch (error) {
             invalidReason = error instanceof Error ? error.message : String(error);
@@ -3269,6 +3335,9 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
   };
 
   const checks = options.checks ?? [];
+  // Executables proven by green gates during this call; the confirmed set is
+  // rebuilt lazily at each preflight point from baseline + step gates.
+  const preflightConfirmed = new Set<string>();
   const effectiveBaseline = (): GateResult | undefined =>
     options.baseline === false ? undefined : state.baseline;
   const cardProgress = (): StackCardProgress => {
@@ -3291,6 +3360,7 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       verifiedPlanHash: stack.verifiedPlanHash,
       gateAttempt: stack.gateAttempt,
       preCardFingerprint: stack.preCardFingerprint,
+      preCardBaseline: stack.preCardBaseline,
       reworkFeedback: stack.reworkFeedback,
       gateFeedback: stack.gateFeedback,
     };
@@ -3317,9 +3387,11 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
   const runChangeStep = async (
     step: PipelineStepDef,
     initialFeedback: string,
+    scope?: { cardId: string; files: string[] },
   ): Promise<
     | { kind: "ready"; result: StepExecution; gate: GateResult; diff: string }
     | { kind: "blocked"; result: StepExecution; report: ImplementerBlock }
+    | { kind: "preflight"; missing: PreflightMissing[] }
     | { kind: "failed"; error: string; interrupted: boolean }
   > => {
     let index = state.steps.findIndex((item) => item.stepId === step.id);
@@ -3347,6 +3419,29 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
 
     for (;;) {
       if (shouldExecute) {
+        // Preflight runs before any pending mutation, on every paid attempt:
+        // a missing gate executable must not create a session, a pending
+        // marker, a fingerprint snapshot or a gateAttempt increment.
+        if (step.id !== "close" && step.agent !== options.agents.implementerLocal && checks.length > 0) {
+          const confirmed = confirmedExecutables([
+            state.baseline,
+            ...state.steps.map((item) => item.gate),
+          ]);
+          for (const executable of preflightConfirmed) confirmed.add(executable);
+          const preflight = resolveCheckPreflight(checks, state.workDir, confirmed);
+          if (!preflight.ok) return { kind: "preflight", missing: preflight.missing };
+        }
+        // Snapshot the scope baseline before the card's first session only.
+        // A completed session (record exists) with no baseline is a legacy
+        // checkpoint: never snapshot post-session, that would launder the
+        // rogue files of the first attempt into the baseline.
+        if (
+          scope !== undefined &&
+          cardProgress().preCardBaseline === undefined &&
+          !state.steps.some((item) => item.stepId === `implement-${scope.cardId}`)
+        ) {
+          updateCardProgress({ preCardBaseline: collectStackChangedPaths(state.workDir) });
+        }
         if (result?.status === "succeeded" && (retryingGate || cardProgress().gateAttempt === 0)) {
           // Persist a pending retry before the paid call. A crash between this
           // checkpoint and session creation must not reuse the prior gate result.
@@ -3405,13 +3500,39 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       }
 
       if (result.gate === undefined) {
-        options.onProgress?.({ type: "gate-start", step, attempt: result.attempt ?? 1 });
-        const current = await runGate(checks, state.workDir, {
-          timeoutMs: options.checkTimeoutMs,
-          stopOnFirstFailure: effectiveBaseline()?.status !== "failed",
-          signal: options.signal,
-        });
-        result.gate = applyBaseline(effectiveBaseline(), current);
+        let scopeSkippedLegacy = false;
+        let scopeGate: GateResult | undefined;
+        if (scope !== undefined) {
+          const changed = collectStackChangedPaths(state.workDir);
+          if (changed !== undefined) {
+            const baseline = cardProgress().preCardBaseline;
+            if (baseline === undefined) {
+              // Legacy checkpoint whose card session already ran: skip this
+              // attempt instead of treating the baseline as empty.
+              scopeSkippedLegacy = true;
+            } else {
+              const violations = scopeViolations(scope.files, changed, baseline);
+              if (violations.length > 0) scopeGate = scopeViolationGate(violations, scope.cardId);
+            }
+          }
+        }
+        if (scopeGate !== undefined) {
+          result.gate = scopeGate;
+        } else {
+          options.onProgress?.({ type: "gate-start", step, attempt: result.attempt ?? 1 });
+          const current = await runGate(checks, state.workDir, {
+            timeoutMs: options.checkTimeoutMs,
+            stopOnFirstFailure: effectiveBaseline()?.status !== "failed",
+            signal: options.signal,
+          });
+          result.gate = applyBaseline(effectiveBaseline(), current);
+          if (scopeSkippedLegacy) {
+            result.gate.warnings = [
+              ...(result.gate.warnings ?? []),
+              "scope check skipped: no baseline (legacy)",
+            ];
+          }
+        }
         options.onProgress?.({ type: "gate-end", step, gate: result.gate });
         if (options.signal?.aborted || result.gate.aborted) {
           result.status = "failed";
@@ -3426,6 +3547,7 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
 
       const gate = result.gate;
       if (gate.status !== "failed") {
+        for (const executable of confirmedExecutables([gate])) preflightConfirmed.add(executable);
         return { kind: "ready", result, gate, diff: collectStackDiff(state.workDir) };
       }
       if (cardProgress().gateAttempt >= maxAttempts) {
@@ -3486,7 +3608,8 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       planFanoutN <= 1 ||
       (state.stack.planRework ?? 0) >= 1 ||
       state.stack.reworkFeedback !== undefined ||
-      state.stack.planLimitRework === true;
+      state.stack.planLimitRework === true ||
+      state.stack.planScopeRework === true;
     if (state.stack.planFanout !== undefined || !planSinglePath) {
       const fanoutOutcome = await runPlanFanout(options, state, runDir, finish);
       if (fanoutOutcome.kind === "return") return fanoutOutcome.result;
@@ -3516,12 +3639,29 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
     let plan: StackPlan;
     try {
       plan = parseStackPlan(result.text);
+      assertMechanicalScope(plan);
     } catch (error) {
+      if (error instanceof PlanScopeError && state.stack.phase === "planning") {
+        result.status = "failed";
+        result.error = `planner returned mechanical cards without files: ${error.message}`;
+        writeStepArtifact(runDir, index, step, result);
+        if (state.stack.planScopeRework !== true) {
+          const feedback = `Карточки mechanical без объявленного scope: ${error.cards.join(", ")}. Для каждой mechanical-карточки заполни поле files литеральными относительными путями (без glob) — всеми файлами, которые карточка затронет. Если файлы заранее не известны, измени kind на exploratory.`;
+          state.stack = {
+            ...state.stack,
+            planScopeRework: true,
+            reworkFeedback: feedback,
+          };
+          persistRunState(runDir, state);
+          return runStack({ ...options, resume: state, approveSpec: false });
+        }
+        return finish("blocked", `plan rework limit reached\n\n${result.error}`);
+      }
       if (error instanceof PlanCardLimitError && state.stack.phase === "planning") {
         result.status = "failed";
         result.error = `planner returned too many cards: ${error.message}`;
         writeStepArtifact(runDir, index, step, result);
-        if (state.stack.planRework === 0 && state.stack.planLimitRework !== true) {
+        if (state.stack.planLimitRework !== true) {
           const feedback = `План содержит ${error.count} карточек при потолке 8. Объедини связанные карточки и верни не больше восьми. Если задача не помещается в восемь карточек, сократи скоуп до SPEC, а не дроби карточки ниже одной сессии.`;
           state.stack = {
             ...state.stack,
@@ -3722,13 +3862,15 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       return finish("failed", error instanceof Error ? error.message : String(error));
     }
     if (state.stack.currentCard === undefined) {
+      const firstBaseline = cardChangeBaseline(state.workDir);
       state.stack = {
         ...state.stack,
         currentCard: 0,
         cardRework: 0,
         cardPlanRework: 0,
         gateAttempt: 0,
-        preCardFingerprint: stackFingerprint(state.workDir),
+        preCardFingerprint: firstBaseline.preCardFingerprint,
+        preCardBaseline: firstBaseline.preCardBaseline,
       };
       persistRunState(runDir, state);
     }
@@ -3767,7 +3909,27 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       // same applies after escalation: the local executor may have left a diff.
       requireChanges: progress.cardPlanRework === 0 && progress.cardEscalated !== true,
     };
-    const outcome = await runChangeStep(step, progress.gateFeedback ?? "");
+    const outcome = await runChangeStep(
+      step,
+      progress.gateFeedback ?? "",
+      card.files === undefined ? undefined : { cardId: card.id, files: card.files },
+    );
+    if (outcome.kind === "preflight") {
+      const feedback = formatPreflightFeedback(outcome.missing, checks);
+      if (progress.cardPlanRework >= 1) {
+        return finish("blocked", `card plan rework limit reached\n\n${feedback}`);
+      }
+      state.stack = {
+        ...state.stack,
+        phase: "replanning",
+        currentCard: progress.currentCard,
+        cardPlanRework: 1,
+        reworkFeedback: feedback,
+      };
+      options.onProgress?.({ type: "phase-change", phase: "replanning" });
+      persistRunState(runDir, state);
+      return runStack({ ...options, resume: state, approveSpec: false });
+    }
     if (outcome.kind === "blocked") {
       const report = outcome.report;
       const fromLocal =
@@ -3794,6 +3956,7 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
           escalationFeedback: formatImplementerBlock(report),
           gateAttempt: 0,
           preCardFingerprint: stackFingerprint(state.workDir),
+          preCardBaseline: progress.preCardBaseline,
         };
         if (state.plan !== undefined) {
           state.plan[progress.currentCard] = {
@@ -3856,6 +4019,7 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       verifiedPlanHash: completedProgress.verifiedPlanHash,
       gateAttempt: completedProgress.gateAttempt,
       preCardFingerprint: completedProgress.preCardFingerprint,
+      preCardBaseline: completedProgress.preCardBaseline,
       reworkFeedback: completedProgress.reworkFeedback,
       gateFeedback: completedProgress.gateFeedback,
     };
@@ -3928,6 +4092,19 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
         "blocked",
         `card plan rework rejected: ${error instanceof Error ? error.message : String(error)}`,
       );
+    }
+    // Scope is checked only on the merged revised card (D9): a legacy neighbour
+    // mechanical card without files must not block a valid replanning.
+    try {
+      assertMechanicalScope({
+        goal: revised.goal,
+        cards: [revised.cards[progress.currentCard]],
+      });
+    } catch (error) {
+      if (error instanceof PlanScopeError) {
+        return finish("blocked", error.message);
+      }
+      throw error;
     }
     try {
       assertMechanicalAgents(revised, options.agents, options.modelExplicit === true);
@@ -4002,6 +4179,7 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       verifiedPlanHash: undefined,
       gateAttempt: 0,
       preCardFingerprint: stackFingerprint(state.workDir),
+      preCardBaseline: state.stack.preCardBaseline,
       reworkFeedback: undefined,
       escalationFeedback: undefined,
       gateFeedback: undefined,
@@ -4173,6 +4351,7 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
         verifiedPlanHash: undefined,
         gateAttempt: 0,
         preCardFingerprint: stackFingerprint(state.workDir),
+        preCardBaseline: progress.preCardBaseline,
         reworkFeedback: formatVerdict(verdict),
         escalationFeedback: undefined,
         gateFeedback: undefined,
@@ -4189,6 +4368,7 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
     }
 
     const lastCard = progress.currentCard === checkedPlan.plan.cards.length - 1;
+    const nextBaseline = cardChangeBaseline(state.workDir);
     state.stack = {
       ...state.stack,
       phase: lastCard ? "closing" : "implementing",
@@ -4198,7 +4378,8 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       cardEscalated: false,
       verifiedPlanHash: undefined,
       gateAttempt: 0,
-      preCardFingerprint: stackFingerprint(state.workDir),
+      preCardFingerprint: nextBaseline.preCardFingerprint,
+      preCardBaseline: nextBaseline.preCardBaseline,
       reworkFeedback: undefined,
       escalationFeedback: undefined,
       gateFeedback: undefined,
@@ -4237,6 +4418,10 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       gate: true,
     };
     const outcome = await runChangeStep(step, progress.gateFeedback ?? "");
+    if (outcome.kind === "preflight") {
+      // Unreachable: close steps never get preflight. Fail closed if that changes.
+      return finish("failed", formatPreflightFeedback(outcome.missing, checks));
+    }
     if (outcome.kind === "blocked") {
       return finish("blocked", formatImplementerBlock(outcome.report));
     }

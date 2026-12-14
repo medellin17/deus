@@ -38,6 +38,13 @@
 склеивается через `&&`. Если `checks` нет, раннер ищет `test` в `package.json`.
 Файл конфига должен быть закоммичен: `.deus/` целиком в `.gitignore`.
 
+В stack-пайплайне первые executable каждой команды из `checks` используются как
+preflight перед платной implement-сессией карточки: отсутствующий executable —
+сессия не запускается (plan-дефект одной карточки); уже подтверждённая зелёным
+gate в этом run команда повторно не проверяется. Источник preflight — только
+`checks` (`options.checks`), текст `card.checks` карточки не разрешается.
+Static-пайплайны `build`/`fix` preflight не выполняют.
+
 `modelProfile` принимает `default` или `local`. Профиль задаёт модели для ролей
 `architect`, `planner`, `reviewer`, `implementer`, `verifier`; обычные `plan`/`build`
 без role metadata сохраняют прежнюю модель. `stepModels` переопределяет модель

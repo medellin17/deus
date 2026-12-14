@@ -148,6 +148,7 @@ export interface CardCheckpoint {
   plan?: CardPlanRef;
   planRework: number;
   planLimitRework: boolean;
+  planScopeRework?: boolean;
   currentCard: number;
   cardRework: number;
   cardPlanRework: number;
@@ -157,6 +158,7 @@ export interface CardCheckpoint {
   escalationFeedback?: string;
   verifiedPlanHash?: string;
   preCardFingerprint?: string;
+  preCardBaseline?: { path: string; hash: string }[];
   reworkFeedback?: string;
   gateFeedback?: string;
   /** Durable worktree identity, needed by the finalizer after a cross-run retry. */
@@ -372,8 +374,23 @@ export function validateCard(value: unknown): asserts value is CardCheckpoint {
       invalid(`card.${field} must be a non-empty string when present`);
     }
   }
+  if (value.preCardBaseline !== undefined) {
+    if (!Array.isArray(value.preCardBaseline)) invalid("card.preCardBaseline must be an array");
+    for (const [index, entry] of value.preCardBaseline.entries()) {
+      if (!isRecord(entry)) invalid(`card.preCardBaseline[${index}] must be an object`);
+      if (!isNonEmptyString(entry.path)) {
+        invalid(`card.preCardBaseline[${index}].path must be a non-empty string`);
+      }
+      if (!isNonEmptyString(entry.hash)) {
+        invalid(`card.preCardBaseline[${index}].hash must be a non-empty string`);
+      }
+    }
+  }
   if (typeof value.planLimitRework !== "boolean") {
     invalid("card.planLimitRework must be boolean");
+  }
+  if (value.planScopeRework !== undefined && typeof value.planScopeRework !== "boolean") {
+    invalid("card.planScopeRework must be boolean when present");
   }
   if (!isNonEmptyString(value.createdAt)) invalid("card.createdAt must be a non-empty string");
   if (!isNonEmptyString(value.updatedAt)) invalid("card.updatedAt must be a non-empty string");
@@ -618,6 +635,7 @@ const KNOWN_KEYS = new Set<string>([
   "plan",
   "planRework",
   "planLimitRework",
+  "planScopeRework",
   "currentCard",
   "cardRework",
   "cardPlanRework",
@@ -626,6 +644,7 @@ const KNOWN_KEYS = new Set<string>([
   "escalationFeedback",
   "verifiedPlanHash",
   "preCardFingerprint",
+  "preCardBaseline",
   "reworkFeedback",
   "gateFeedback",
   "worktreeBranch",

@@ -1,4 +1,5 @@
 import assert from "node:assert";
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -151,6 +152,7 @@ function planText(
       checks: ["node --test"],
       rollback: "Revert the commit",
       kind,
+      files: ["card-artifacts"],
     })),
   });
 }
@@ -936,6 +938,136 @@ void describe("runCardStack planning", () => {
     assert.strictEqual(fs.existsSync(path.join(cardDir(dir), "PLAN.md")), false);
   });
 
+  function scopeDefectText(): string {
+    const plan = JSON.parse(planText(1)) as { cards: Array<Record<string, unknown>> };
+    delete plan.cards[0].files;
+    return JSON.stringify(plan);
+  }
+
+  function countingPlanner(
+    planForCall: (call: number) => string,
+    reviewForCall: (call: number) => string = () => verdictText("pass"),
+  ): { executor: FakeExecutor; plannerCalls: () => number; reviews: () => number } {
+    let plannerCalls = 0;
+    let reviews = 0;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "plan") {
+        plannerCalls += 1;
+        return ok(input, planForCall(plannerCalls));
+      }
+      if (input.step.id === "plan-review") {
+        reviews += 1;
+        return ok(input, reviewForCall(reviews));
+      }
+      return ok(input, defaultText(input));
+    });
+    return { executor, plannerCalls: () => plannerCalls, reviews: () => reviews };
+  }
+
+  void it("turns a mechanical card without files into one scope rework instead of a blocked run", async () => {
+    const dir = project();
+    planningCard(dir);
+    const { executor, plannerCalls } = countingPlanner((call) =>
+      call === 1 ? scopeDefectText() : planText(),
+    );
+
+    const result = await runCardStack(options(dir, executor));
+    const card = readSnapshot(dir);
+
+    assert.strictEqual(result.status, "succeeded");
+    assert.strictEqual(plannerCalls(), 2);
+    assert.strictEqual(card.planRework, 0);
+    assert.strictEqual(card.planScopeRework, true);
+    assert.strictEqual(card.planLimitRework, false);
+  });
+
+  void it("blocks on the second plan that still omits files for a mechanical card", async () => {
+    const dir = project();
+    planningCard(dir);
+    const { executor, plannerCalls } = countingPlanner(() => scopeDefectText());
+
+    const result = await runCardStack(options(dir, executor));
+    const card = readSnapshot(dir);
+
+    assert.strictEqual(result.status, "blocked");
+    assert.match(result.error ?? "", /plan rework limit reached/);
+    assert.strictEqual(plannerCalls(), 2);
+    assert.strictEqual(card.planRework, 0);
+    assert.strictEqual(card.planScopeRework, true);
+  });
+
+  void it("reviewer -> limit: both reworks run before the corrected plan is accepted", async () => {
+    const dir = project();
+    planningCard(dir);
+    const { executor, plannerCalls, reviews } = countingPlanner(
+      (call) => (call === 2 ? planText(9) : planText()),
+      (call) => (call === 1 ? verdictText("changes_requested") : verdictText("pass")),
+    );
+
+    const result = await runCardStack(options(dir, executor));
+    const card = readSnapshot(dir);
+
+    assert.strictEqual(result.status, "succeeded");
+    assert.strictEqual(plannerCalls(), 3);
+    assert.strictEqual(reviews(), 2);
+    assert.strictEqual(card.planRework, 1);
+    assert.strictEqual(card.planLimitRework, true);
+    assert.notStrictEqual(card.planScopeRework, true);
+  });
+
+  void it("reviewer -> scope: both reworks run before the corrected plan is accepted", async () => {
+    const dir = project();
+    planningCard(dir);
+    const { executor, plannerCalls, reviews } = countingPlanner(
+      (call) => (call === 2 ? scopeDefectText() : planText()),
+      (call) => (call === 1 ? verdictText("changes_requested") : verdictText("pass")),
+    );
+
+    const result = await runCardStack(options(dir, executor));
+    const card = readSnapshot(dir);
+
+    assert.strictEqual(result.status, "succeeded");
+    assert.strictEqual(plannerCalls(), 3);
+    assert.strictEqual(reviews(), 2);
+    assert.strictEqual(card.planRework, 1);
+    assert.strictEqual(card.planScopeRework, true);
+    assert.strictEqual(card.planLimitRework, false);
+  });
+
+  void it("limit -> scope: both reworks run and the loop ceiling does not strand the second rework", async () => {
+    const dir = project();
+    planningCard(dir);
+    const { executor, plannerCalls } = countingPlanner((call) =>
+      call === 1 ? planText(9) : call === 2 ? scopeDefectText() : planText(),
+    );
+
+    const result = await runCardStack(options(dir, executor));
+    const card = readSnapshot(dir);
+
+    assert.strictEqual(result.status, "succeeded");
+    assert.strictEqual(plannerCalls(), 3);
+    assert.strictEqual(card.planRework, 0);
+    assert.strictEqual(card.planLimitRework, true);
+    assert.strictEqual(card.planScopeRework, true);
+  });
+
+  void it("scope -> limit: both reworks run before the corrected plan is accepted", async () => {
+    const dir = project();
+    planningCard(dir);
+    const { executor, plannerCalls } = countingPlanner((call) =>
+      call === 1 ? scopeDefectText() : call === 2 ? planText(9) : planText(),
+    );
+
+    const result = await runCardStack(options(dir, executor));
+    const card = readSnapshot(dir);
+
+    assert.strictEqual(result.status, "succeeded");
+    assert.strictEqual(plannerCalls(), 3);
+    assert.strictEqual(card.planRework, 0);
+    assert.strictEqual(card.planScopeRework, true);
+    assert.strictEqual(card.planLimitRework, true);
+  });
+
   void it("blocks an invalid planner response without starting review", async () => {
     const dir = project();
     planningCard(dir);
@@ -1457,6 +1589,75 @@ void describe("runCardStack card gates and rework", () => {
       assert.strictEqual(planReworkAtSecondImplement, 1);
     });
   }
+
+  void it("blocks replanning that returns a mechanical card without files", async () => {
+    const dir = project();
+    reviewCard(dir, 1);
+    let implementations = 0;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id.startsWith("implement-")) {
+        implementations += 1;
+        return ok(input, implementations === 1 ? blockText("plan") : "Implemented.");
+      }
+      if (input.step.id === "card-plan-card-1") {
+        const plan = JSON.parse(planText(1)) as { cards: Array<Record<string, unknown>> };
+        delete plan.cards[0].files;
+        plan.cards[0].what = "Revised without scope";
+        return ok(input, JSON.stringify(plan));
+      }
+      if (input.step.id === "card-plan-review-card-1") return ok(input, verdictText("pass"));
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(
+      options(dir, executor, {
+        task: { ...options(dir, executor).task, model: "test/model#high" },
+      }),
+    );
+
+    assert.strictEqual(result.status, "blocked");
+    assert.match(result.error ?? "", /mechanical cards must declare files: card-1/);
+    assert.strictEqual(executor.calls.includes("card-plan-review-card-1"), false);
+  });
+
+  void it("replans past a legacy neighbour mechanical card without files", async () => {
+    const dir = project();
+    reviewCard(dir, 2);
+    const legacy = JSON.parse(planText(2)) as { cards: Array<Record<string, unknown>> };
+    delete legacy.cards[1].files;
+    const legacyPlan = validateStackPlan(legacy);
+    const markdown = renderStackPlanMarkdown(legacyPlan);
+    writeFile(path.join(cardDir(dir), "PLAN.md"), markdown);
+    writeFile(path.join(cardDir(dir), "plan.json"), `${JSON.stringify(legacyPlan, null, 2)}\n`);
+    setCard(dir, { plan: { path: "PLAN.md", planJsonPath: "plan.json", hash: sha(markdown) } });
+
+    let implementations = 0;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") {
+        implementations += 1;
+        return ok(input, implementations === 1 ? blockText("plan") : "Implemented.");
+      }
+      if (input.step.id === "card-plan-card-1") {
+        const revised = JSON.parse(JSON.stringify(legacy)) as {
+          cards: Array<Record<string, unknown>>;
+        };
+        revised.cards[0].files = ["card-artifacts"];
+        revised.cards[0].what = "Revised the first card";
+        return ok(input, JSON.stringify(revised));
+      }
+      if (input.step.id === "card-plan-review-card-1") return ok(input, verdictText("pass"));
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(
+      options(dir, executor, {
+        task: { ...options(dir, executor).task, model: "test/model#high" },
+      }),
+    );
+
+    assert.strictEqual(result.status, "succeeded", result.error ?? "unexpected status");
+    assert.strictEqual(executor.calls.includes("card-plan-review-card-1"), true);
+  });
 
   void it("blocks immediately on a spec defect", async () => {
     const dir = project();
@@ -2000,5 +2201,716 @@ void describe("runCardStack reserve/complete usage", () => {
       "utf-8",
     );
     assert.ok(!source.includes("appendUsage("), "the append-only ledger API is gone");
+  });
+});
+
+void describe("runCardStack card scope (C2)", () => {
+  function gitProject(): string {
+    const dir = project();
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "scope-test@example.invalid"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "Scope Test"], { cwd: dir });
+    writeFile(path.join(dir, "README.md"), "# Example\n");
+    execFileSync("git", ["add", "."], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "baseline"], { cwd: dir });
+    return dir;
+  }
+
+  function workFile(dir: string, name: string, text: string): void {
+    writeFile(path.join(dir, name), text);
+  }
+
+  interface ScopeCardSpec {
+    id: string;
+    files?: string[];
+    kind?: "mechanical" | "exploratory";
+    what?: string;
+  }
+
+  function scopePlanObject(cards: ScopeCardSpec[]): Record<string, unknown> {
+    return {
+      goal: "Ship the example safely",
+      cards: cards.map((card, index) => ({
+        id: card.id,
+        title: `Do ${card.id}`,
+        why: "Part of the approved SPEC",
+        what: card.what ?? "Implement the smallest safe change",
+        how: ["Edit the target file"],
+        dependsOn: index === 0 ? [] : [cards[index - 1].id],
+        degradation: "Blocked without a safe change",
+        checks: ["node --test"],
+        rollback: "Revert the commit",
+        kind: card.kind ?? "exploratory",
+        ...(card.files !== undefined ? { files: card.files } : {}),
+      })),
+    };
+  }
+
+  function reviewScopeCard(dir: string, cards: ScopeCardSpec[]): void {
+    approvedAwaiting(dir);
+    const plan = validateStackPlan(scopePlanObject(cards));
+    const markdown = renderStackPlanMarkdown(plan);
+    writeFile(path.join(cardDir(dir), "PLAN.md"), markdown);
+    writeFile(path.join(cardDir(dir), "plan.json"), `${JSON.stringify(plan, null, 2)}\n`);
+    setCard(dir, {
+      phase: "plan_review",
+      status: "running",
+      plan: { path: "PLAN.md", planJsonPath: "plan.json", hash: sha(markdown) },
+    });
+  }
+
+  function implementCount(executor: FakeExecutor, id?: string): number {
+    return executor.calls.filter((call) =>
+      id !== undefined ? call === `implement-${id}` : call.startsWith("implement-"),
+    ).length;
+  }
+
+  void it("card scope writes inside declared files pass", async () => {
+    const dir = gitProject();
+    reviewScopeCard(dir, [{ id: "card-1", files: ["impl.txt"] }]);
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") workFile(dir, "impl.txt", "done\n");
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(options(dir, executor));
+
+    assert.strictEqual(result.status, "succeeded", result.error ?? "unexpected status");
+    assert.strictEqual(implementCount(executor, "card-1"), 1);
+    assert.strictEqual(executor.calls.includes("verify-card-1"), true);
+  });
+
+  void it("card exploratory without files keeps previous behaviour", async () => {
+    const dir = gitProject();
+    reviewScopeCard(dir, [{ id: "card-1" }]);
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") workFile(dir, "anything.txt", "done\n");
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(options(dir, executor));
+
+    assert.strictEqual(result.status, "succeeded", result.error ?? "unexpected status");
+    assert.strictEqual(executor.calls.includes("verify-card-1"), true);
+  });
+
+  void it("card scope keeps rogue file visible on retry", async () => {
+    const dir = gitProject();
+    reviewScopeCard(dir, [{ id: "card-1", files: ["impl.txt"] }]);
+    let calls = 0;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") {
+        calls += 1;
+        workFile(dir, "impl.txt", `v${calls}\n`);
+        if (calls === 1) workFile(dir, "rogue.txt", "rogue\n");
+        return ok(input, "Implemented.");
+      }
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(options(dir, executor));
+    const card = readSnapshot(dir);
+
+    assert.strictEqual(result.status, "blocked");
+    assert.match(result.error ?? "", /outside card scope/);
+    assert.strictEqual(calls, 2);
+    assert.strictEqual(executor.calls.includes("verify-card-1"), false);
+    assert.strictEqual(card.cardRework, 0);
+    assert.strictEqual(card.gateAttempt, 2);
+    assert.match(card.gateFeedback ?? "", /rogue\.txt/);
+    const secondPrompt = executor.inputs.filter((i) => i.step.id === "implement-card-1")[1].step.task;
+    assert.match(secondPrompt, /rogue\.txt/);
+  });
+
+  void it("escalated paid attempt sees local rogue file", async () => {
+    const dir = gitProject();
+    reviewScopeCard(dir, [{ id: "card-1", kind: "mechanical", files: ["paid.txt"] }]);
+    let paidCalls = 0;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") {
+        if (input.step.agent === "implementer-local") {
+          workFile(dir, "rogue.txt", "rogue\n");
+          return ok(input, blockText("needs-exploration"));
+        }
+        paidCalls += 1;
+        workFile(dir, "paid.txt", `v${paidCalls}\n`);
+        return ok(input, "Implemented.");
+      }
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(options(dir, executor));
+
+    assert.strictEqual(result.status, "blocked");
+    assert.match(result.error ?? "", /outside card scope/);
+    assert.strictEqual(paidCalls, 2);
+    assert.strictEqual(executor.calls.includes("verify-card-1"), false);
+    assert.strictEqual(readSnapshot(dir).cardRework, 0);
+  });
+
+  void it("card pending resume keeps baseline", async () => {
+    const dir = gitProject();
+    reviewScopeCard(dir, [{ id: "card-1", files: ["impl.txt"] }]);
+    let pending: CardCheckpoint | undefined;
+    const first = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") {
+        workFile(dir, "impl.txt", "v1\n");
+        workFile(dir, "rogue.txt", "rogue\n");
+        pending = readSnapshot(dir);
+        return { ...ok(input, ""), status: "failed" as const, error: "provider failed" };
+      }
+      return ok(input, defaultText(input));
+    });
+    const failed = await runCardStack(options(dir, first));
+    assert.strictEqual(failed.status, "failed");
+    assert.ok(pending);
+    assert.strictEqual(pending.gateAttempt, 1);
+    assert.deepStrictEqual(pending.preCardBaseline, []);
+
+    const second = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") {
+        workFile(dir, "impl.txt", "resumed\n");
+        return ok(input, "Implemented.");
+      }
+      return ok(input, defaultText(input));
+    });
+    const resumed = await runCardStack(options(dir, second));
+
+    assert.strictEqual(resumed.status, "blocked");
+    assert.match(resumed.error ?? "", /outside card scope/);
+    assert.strictEqual(implementCount(second, "card-1"), 1);
+    assert.strictEqual(second.calls.includes("verify-card-1"), false);
+    assert.deepStrictEqual(readSnapshot(dir).preCardBaseline, pending.preCardBaseline);
+  });
+
+  void it("legacy card without baseline skips scope check", async () => {
+    const dir = gitProject();
+    reviewScopeCard(dir, [{ id: "card-1", files: ["impl.txt"] }]);
+    const first = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") {
+        workFile(dir, "impl.txt", "v1\n");
+        workFile(dir, "rogue.txt", "rogue\n");
+        return { ...ok(input, ""), status: "failed" as const, error: "provider failed" };
+      }
+      return ok(input, defaultText(input));
+    });
+    const failed = await runCardStack(options(dir, first));
+    assert.strictEqual(failed.status, "failed");
+    const afterFirst = readSnapshot(dir);
+    assert.strictEqual(afterFirst.gateAttempt, 1);
+    assert.strictEqual(afterFirst.cardImplementation, undefined);
+
+    // The fixture removes only preCardBaseline; cardImplementation stays
+    // absent because the loop-persist in the first run cleared it.
+    const file = cardFile(dir, STACK_RUN, TASK_ID);
+    const legacy = JSON.parse(fs.readFileSync(file, "utf-8")) as Record<string, unknown>;
+    delete legacy["preCardBaseline"];
+    fs.writeFileSync(file, `${JSON.stringify(legacy, null, 2)}\n`, "utf-8");
+
+    let gateWarnings: string[] = [];
+    const second = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") {
+        workFile(dir, "impl.txt", "v2\n");
+        return ok(input, "Implemented.");
+      }
+      if (input.step.id === "verify-card-1") {
+        const evidence = readSnapshot(dir)["cardImplementation"] as
+          | { gate?: { warnings?: string[] } }
+          | undefined;
+        gateWarnings = evidence?.gate?.warnings ?? [];
+      }
+      return ok(input, defaultText(input));
+    });
+    const result = await runCardStack(options(dir, second));
+
+    assert.strictEqual(result.status, "succeeded", result.error ?? "unexpected status");
+    assert.strictEqual(second.calls.includes("verify-card-1"), true);
+    assert.match(gateWarnings.join("\n"), /scope check skipped: no baseline \(legacy\)/);
+  });
+
+  void it("legacy escalated card without baseline does not resnapshot", async () => {
+    const dir = gitProject();
+    reviewScopeCard(dir, [{ id: "card-1", kind: "mechanical", files: ["paid.txt"] }]);
+    const first = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") {
+        workFile(dir, "paid.txt", "v1\n");
+        return { ...ok(input, ""), status: "failed" as const, error: "provider failed" };
+      }
+      return ok(input, defaultText(input));
+    });
+    const failed = await runCardStack(options(dir, first));
+    assert.strictEqual(failed.status, "failed");
+    assert.strictEqual(readSnapshot(dir).gateAttempt, 1);
+
+    // Legacy checkpoint: remove only preCardBaseline (gateAttempt stays 1).
+    const file = cardFile(dir, STACK_RUN, TASK_ID);
+    const legacy = JSON.parse(fs.readFileSync(file, "utf-8")) as Record<string, unknown>;
+    delete legacy["preCardBaseline"];
+    fs.writeFileSync(file, `${JSON.stringify(legacy, null, 2)}\n`, "utf-8");
+
+    let baselineAtPaid: unknown = "not-captured";
+    let gateWarnings: string[] = [];
+    const second = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") {
+        if (input.step.agent === "implementer-local") {
+          workFile(dir, "rogue.txt", "rogue\n");
+          return ok(input, blockText("needs-exploration"));
+        }
+        baselineAtPaid = readSnapshot(dir).preCardBaseline;
+        workFile(dir, "paid.txt", "v2\n");
+        return ok(input, "Implemented.");
+      }
+      if (input.step.id === "verify-card-1") {
+        const evidence = readSnapshot(dir)["cardImplementation"] as
+          | { gate?: { warnings?: string[] } }
+          | undefined;
+        gateWarnings = evidence?.gate?.warnings ?? [];
+      }
+      return ok(input, defaultText(input));
+    });
+    const result = await runCardStack(options(dir, second));
+
+    // Escalation resets gateAttempt to 0: the paid entry must not resnapshot
+    // the worktree (which now contains the local session's rogue.txt).
+    assert.strictEqual(result.status, "succeeded", result.error ?? "unexpected status");
+    assert.strictEqual(baselineAtPaid, undefined);
+    assert.match(gateWarnings.join("\n"), /scope check skipped: no baseline \(legacy\)/);
+    assert.strictEqual(second.calls.includes("verify-card-1"), true);
+  });
+
+  void it("legacy verifier-rework card without baseline does not resnapshot", async () => {
+    const dir = gitProject();
+    reviewScopeCard(dir, [{ id: "card-1", files: ["impl.txt"] }]);
+    const first = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") {
+        workFile(dir, "impl.txt", "v1\n");
+        workFile(dir, "rogue.txt", "rogue\n");
+        return { ...ok(input, ""), status: "failed" as const, error: "provider failed" };
+      }
+      return ok(input, defaultText(input));
+    });
+    const failed = await runCardStack(options(dir, first));
+    assert.strictEqual(failed.status, "failed");
+    assert.strictEqual(readSnapshot(dir).gateAttempt, 1);
+
+    const file = cardFile(dir, STACK_RUN, TASK_ID);
+    const legacy = JSON.parse(fs.readFileSync(file, "utf-8")) as Record<string, unknown>;
+    delete legacy["preCardBaseline"];
+    fs.writeFileSync(file, `${JSON.stringify(legacy, null, 2)}\n`, "utf-8");
+
+    const changesRequested = JSON.stringify({
+      verdict: "changes_requested",
+      defect: "code",
+      findings: [
+        {
+          severity: "major",
+          file: "src/x.ts",
+          problem: "regression",
+          required_change: "fix it",
+        },
+      ],
+      evidence: ["diff"],
+    });
+    let implementCalls = 0;
+    let baselineAtRework: unknown = "not-captured";
+    let cardReworkAtRework: number | undefined;
+    let gateWarnings: string[] = [];
+    let verifications = 0;
+    const second = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") {
+        implementCalls += 1;
+        if (implementCalls === 2) {
+          baselineAtRework = readSnapshot(dir).preCardBaseline;
+          cardReworkAtRework = readSnapshot(dir).cardRework;
+        }
+        workFile(dir, "impl.txt", `v${implementCalls + 1}\n`);
+        return ok(input, "Implemented.");
+      }
+      if (input.step.id === "verify-card-1") {
+        verifications += 1;
+        if (verifications === 2) {
+          const evidence = readSnapshot(dir)["cardImplementation"] as
+            | { gate?: { warnings?: string[] } }
+            | undefined;
+          gateWarnings = evidence?.gate?.warnings ?? [];
+        }
+        return ok(input, verifications === 1 ? changesRequested : verdictText("pass"));
+      }
+      return ok(input, defaultText(input));
+    });
+    const result = await runCardStack(options(dir, second));
+
+    // Verifier rework resets gateAttempt to 0 with cardRework=1: the rework
+    // entry must not resnapshot the worktree (rogue.txt from before).
+    assert.strictEqual(result.status, "succeeded", result.error ?? "unexpected status");
+    assert.strictEqual(implementCalls, 2);
+    assert.strictEqual(verifications, 2);
+    assert.strictEqual(baselineAtRework, undefined);
+    assert.match(gateWarnings.join("\n"), /scope check skipped: no baseline \(legacy\)/);
+    assert.strictEqual(cardReworkAtRework, 1);
+  });
+
+  void it("pre-dirty card file touched is a violation", async () => {
+    // Untouched pre-dirty file: part of the baseline, no violation.
+    {
+      const dir = gitProject();
+      workFile(dir, "dirty.txt", "before\n");
+      reviewScopeCard(dir, [{ id: "card-1", files: ["impl.txt"] }]);
+      const executor = new FakeExecutor((input) => {
+        if (input.step.id === "implement-card-1") workFile(dir, "impl.txt", "done\n");
+        return ok(input, defaultText(input));
+      });
+      const result = await runCardStack(options(dir, executor));
+      assert.strictEqual(result.status, "succeeded", result.error ?? "unexpected status");
+    }
+    // Touched pre-dirty file: hash changed since the baseline.
+    {
+      const dir = gitProject();
+      workFile(dir, "dirty.txt", "before\n");
+      reviewScopeCard(dir, [{ id: "card-1", files: ["impl.txt"] }]);
+      let calls = 0;
+      const executor = new FakeExecutor((input) => {
+        if (input.step.id === "implement-card-1") {
+          calls += 1;
+          workFile(dir, "impl.txt", `v${calls}\n`);
+          workFile(dir, "dirty.txt", "after\n");
+          return ok(input, "Implemented.");
+        }
+        return ok(input, defaultText(input));
+      });
+      const result = await runCardStack(options(dir, executor));
+      assert.strictEqual(result.status, "blocked");
+      assert.match(result.error ?? "", /outside card scope/);
+      assert.match(readSnapshot(dir).gateFeedback ?? "", /dirty\.txt/);
+      assert.strictEqual(calls, 2);
+      assert.strictEqual(executor.calls.includes("verify-card-1"), false);
+    }
+  });
+
+  void it("card first baseline captured at plan pass", async () => {
+    const dir = gitProject();
+    workFile(dir, "dirty.txt", "before\n");
+    reviewScopeCard(dir, [{ id: "card-1", files: ["impl.txt"] }]);
+    let captured: string[] | undefined;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") {
+        captured = (readSnapshot(dir).preCardBaseline ?? []).map((entry) => entry.path);
+        workFile(dir, "impl.txt", "done\n");
+        return ok(input, "Implemented.");
+      }
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(options(dir, executor));
+
+    assert.strictEqual(result.status, "succeeded", result.error ?? "unexpected status");
+    assert.deepStrictEqual(captured, ["dirty.txt"]);
+  });
+
+  void it("card next card resnapshots baseline", async () => {
+    const dir = gitProject();
+    reviewScopeCard(dir, [
+      { id: "card-1", files: ["one.txt"] },
+      { id: "card-2", files: ["two.txt"] },
+    ]);
+    let capturedAtSecond: string[] | undefined;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") {
+        workFile(dir, "one.txt", "one\n");
+        return ok(input, "Implemented.");
+      }
+      if (input.step.id === "implement-card-2") {
+        capturedAtSecond = (readSnapshot(dir).preCardBaseline ?? []).map((entry) => entry.path);
+        workFile(dir, "two.txt", "two\n");
+        return ok(input, "Implemented.");
+      }
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(options(dir, executor));
+
+    assert.strictEqual(result.status, "succeeded", result.error ?? "unexpected status");
+    assert.deepStrictEqual(capturedAtSecond, ["one.txt"]);
+    assert.strictEqual(implementCount(executor, "card-1"), 1);
+    assert.strictEqual(implementCount(executor, "card-2"), 1);
+  });
+
+  void it("card replanning does not launder rogue", async () => {
+    const dir = gitProject();
+    reviewScopeCard(dir, [{ id: "card-1", files: ["impl.txt"] }]);
+    let implementCalls = 0;
+    let baselinePathsAtSecond: string[] | undefined;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") {
+        implementCalls += 1;
+        workFile(dir, "impl.txt", `v${implementCalls}\n`);
+        if (implementCalls === 1) {
+          workFile(dir, "rogue.txt", "rogue\n");
+          return ok(input, blockText("plan"));
+        }
+        if (implementCalls === 2) {
+          baselinePathsAtSecond = (readSnapshot(dir).preCardBaseline ?? []).map(
+            (entry) => entry.path,
+          );
+        }
+        return ok(input, "Implemented.");
+      }
+      if (input.step.id === "card-plan-card-1") {
+        return ok(
+          input,
+          JSON.stringify(
+            scopePlanObject([
+              { id: "card-1", files: ["impl.txt"], what: "Implement using only the standard library" },
+            ]),
+          ),
+        );
+      }
+      if (input.step.id === "card-plan-review-card-1") return ok(input, verdictText("pass"));
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(options(dir, executor));
+
+    assert.strictEqual(result.status, "blocked");
+    assert.match(result.error ?? "", /outside card scope/);
+    assert.strictEqual(implementCalls, 3);
+    assert.strictEqual(executor.calls.filter((id) => id === "card-plan-card-1").length, 1);
+    assert.strictEqual(executor.calls.includes("verify-card-1"), false);
+    assert.deepStrictEqual(baselinePathsAtSecond, []);
+    assert.strictEqual(readSnapshot(dir).cardRework, 0);
+  });
+});
+
+void describe("runCardStack card preflight (C3)", () => {
+  function writeTool(dir: string, body: string): string {
+    const file = path.join(dir, "bin", "tool");
+    writeFile(file, `#!/bin/sh\n${body}\n`);
+    fs.chmodSync(file, 0o755);
+    return file;
+  }
+
+  function paidOpts(
+    dir: string,
+    executor: Executor,
+    overrides: Partial<CardStackOptions> = {},
+  ): CardStackOptions {
+    return options(dir, executor, {
+      ...overrides,
+      task: { ...options(dir, executor).task, model: "test/model#high" },
+    });
+  }
+
+  void it("card preflight blocks paid session before loop persist", async () => {
+    const dir = project();
+    reviewCard(dir, 1);
+    let atReplan: CardCheckpoint | undefined;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "card-plan-card-1") {
+        atReplan = readSnapshot(dir);
+        return ok(input, revisedPlanText());
+      }
+      if (input.step.id === "card-plan-review-card-1") return ok(input, verdictText("pass"));
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(
+      paidOpts(dir, executor, {
+        checks: [{ name: "missing-check", command: "deus-no-such-binary-xyz --run" }],
+        baseline: false,
+      }),
+    );
+
+    assert.strictEqual(result.status, "blocked");
+    assert.match(result.error ?? "", /card plan rework limit reached/);
+    assert.match(result.error ?? "", /deus-no-such-binary-xyz/);
+    assert.match(result.error ?? "", /missing-check/);
+    assert.strictEqual(executor.calls.some((id) => id.startsWith("implement-")), false);
+    assert.ok(atReplan);
+    assert.strictEqual(atReplan.phase, "planning");
+    assert.strictEqual(atReplan.cardReplan, true);
+    assert.strictEqual(atReplan.cardPlanRework, 1);
+    assert.strictEqual(atReplan.gateAttempt, 0);
+    assert.strictEqual(atReplan.cardImplementation, undefined);
+    assert.match(atReplan.reworkFeedback ?? "", /deus-no-such-binary-xyz/);
+    assert.strictEqual(
+      atReplan.usage.filter((entry) => entry.phase === "implementing").length,
+      0,
+    );
+  });
+
+  void it("card preflight allows the paid session when every gate executable is present", async () => {
+    const dir = project();
+    reviewCard(dir, 1);
+    writeTool(dir, "exit 0");
+    const executor = new FakeExecutor();
+
+    const result = await runCardStack(
+      paidOpts(dir, executor, {
+        checks: [{ name: "tool-check", command: "./bin/tool" }],
+        baseline: false,
+      }),
+    );
+
+    assert.strictEqual(result.status, "succeeded", result.error ?? "unexpected status");
+    assert.strictEqual(executor.calls.includes("implement-card-1"), true);
+  });
+
+  void it("card preflight skips a command confirmed by a green gate in this run", async () => {
+    const dir = project();
+    reviewCard(dir, 2);
+    const tool = writeTool(dir, "exit 0");
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "verify-card-1") fs.rmSync(tool, { force: true });
+      return ok(input, defaultText(input));
+    });
+
+    await runCardStack(
+      paidOpts(dir, executor, {
+        checks: [{ name: "tool-check", command: "./bin/tool" }],
+        baseline: false,
+      }),
+    );
+
+    assert.ok(executor.calls.includes("implement-card-2"), "second card session must launch");
+    assert.strictEqual(executor.calls.includes("card-plan-card-2"), false);
+  });
+
+  void it("card preflight is skipped for a local mechanical session", async () => {
+    const dir = project();
+    reviewCard(dir, 1, "mechanical");
+    const seen: string[] = [];
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") seen.push(input.step.agent);
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(
+      options(dir, executor, {
+        checks: [{ name: "missing-check", command: "deus-no-such-binary-xyz --run" }],
+        baseline: false,
+      }),
+    );
+
+    assert.ok(seen.includes("implementer-local"), "local session must launch without preflight");
+    assert.strictEqual(executor.calls.some((id) => id.startsWith("card-plan-")), false);
+    assert.strictEqual(result.status, "blocked");
+  });
+
+  void it("card preflight applies to an escalated mechanical paid attempt (R7)", async () => {
+    const dir = project();
+    reviewCard(dir, 1, "mechanical");
+    const paidAgents: string[] = [];
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") {
+        if (input.step.agent === "implementer") paidAgents.push(input.step.agent);
+        return ok(input, blockText("needs-exploration"));
+      }
+      if (input.step.id === "card-plan-card-1") return ok(input, revisedPlanText());
+      if (input.step.id === "card-plan-review-card-1") return ok(input, verdictText("pass"));
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(
+      options(dir, executor, {
+        checks: [{ name: "missing-check", command: "deus-no-such-binary-xyz --run" }],
+        baseline: false,
+      }),
+    );
+
+    assert.deepStrictEqual(paidAgents, []);
+    assert.strictEqual(executor.calls.includes("card-plan-card-1"), true);
+    assert.strictEqual(result.status, "blocked");
+    assert.match(result.error ?? "", /deus-no-such-binary-xyz/);
+  });
+
+  void it("card preflight does not block the close session (R8)", async () => {
+    const dir = project();
+    reviewCard(dir, 1);
+    const tool = writeTool(dir, "exit 0");
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "verify-card-1") fs.rmSync(tool, { force: true });
+      return ok(input, defaultText(input));
+    });
+
+    await runCardStack(
+      paidOpts(dir, executor, {
+        checks: [{ name: "tool-check", command: "./bin/tool" }],
+        baseline: false,
+      }),
+    );
+
+    assert.ok(executor.calls.includes("close"), "close must launch despite the missing executable");
+    assert.strictEqual(executor.calls.some((id) => id.startsWith("card-plan-")), false);
+  });
+
+  void it("card preflight ignores card.checks text", async () => {
+    const dir = project();
+    approvedAwaiting(dir);
+    const planObject = JSON.parse(planText(1)) as { cards: Array<Record<string, unknown>> };
+    planObject.cards[0].checks = ["deus-no-such-binary-xyz --check"];
+    const plan = validateStackPlan(planObject);
+    const markdown = renderStackPlanMarkdown(plan);
+    writeFile(path.join(cardDir(dir), "PLAN.md"), markdown);
+    writeFile(path.join(cardDir(dir), "plan.json"), `${JSON.stringify(plan, null, 2)}\n`);
+    setCard(dir, {
+      phase: "plan_review",
+      status: "running",
+      plan: { path: "PLAN.md", planJsonPath: "plan.json", hash: sha(markdown) },
+    });
+    const executor = new FakeExecutor();
+
+    const result = await runCardStack(
+      paidOpts(dir, executor, {
+        checks: [{ name: "ok", command: "node -e \"process.exit(0)\"" }],
+        baseline: false,
+      }),
+    );
+
+    assert.strictEqual(result.status, "succeeded", result.error ?? "unexpected status");
+    assert.strictEqual(executor.calls.includes("implement-card-1"), true);
+  });
+
+  void it("card preflight repeats on gate retry", async () => {
+    const dir = project();
+    reviewCard(dir, 1);
+    const tool = writeTool(dir, "exit 1");
+    let atReplan: CardCheckpoint | undefined;
+    const executor = new FakeExecutor((input) => {
+      if (input.step.id === "implement-card-1") {
+        fs.rmSync(tool, { force: true });
+        return ok(input, "Implemented.");
+      }
+      if (input.step.id === "card-plan-card-1") {
+        atReplan = readSnapshot(dir);
+        return ok(input, revisedPlanText());
+      }
+      if (input.step.id === "card-plan-review-card-1") return ok(input, verdictText("pass"));
+      return ok(input, defaultText(input));
+    });
+
+    const result = await runCardStack(
+      paidOpts(dir, executor, {
+        checks: [{ name: "tool-check", command: "./bin/tool" }],
+        baseline: false,
+      }),
+    );
+
+    assert.strictEqual(
+      executor.calls.filter((id) => id === "implement-card-1").length,
+      1,
+    );
+    assert.strictEqual(result.status, "blocked");
+    assert.match(result.error ?? "", /card plan rework limit reached/);
+    assert.match(result.error ?? "", /\.\/bin\/tool/);
+    assert.ok(atReplan);
+    assert.strictEqual(atReplan.phase, "planning");
+    assert.strictEqual(atReplan.gateAttempt, 1);
+    assert.match(atReplan.reworkFeedback ?? "", /\.\/bin\/tool/);
+    assert.ok(
+      atReplan.usage
+        .filter((entry) => entry.phase === "implementing")
+        .every((entry) => entry.state === "complete"),
+      "no pending implementing usage at the preflight refusal checkpoint",
+    );
   });
 });

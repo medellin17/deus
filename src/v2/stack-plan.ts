@@ -21,6 +21,29 @@ export class PlanCardLimitError extends Error {
   }
 }
 
+/**
+ * A structurally valid fresh plan whose mechanical cards declare no `files`.
+ * The runner turns this into a plan rework instead of a failed run: the
+ * planner can fill in the scope. Legacy reads never throw this.
+ */
+export class PlanScopeError extends Error {
+  constructor(readonly cards: string[]) {
+    super(`mechanical cards must declare files: ${cards.join(", ")}`);
+  }
+}
+
+/**
+ * Fresh-plan scope check, called separately from parsing/validation so that
+ * legacy `plan.json` reads (via {@link validateStackPlan}) stay unaffected.
+ */
+export function assertMechanicalScope(plan: StackPlan): void {
+  const cards = plan.cards
+    .filter((card) => card.kind === "mechanical" && card.files === undefined)
+    .map((card) => card.id);
+  if (cards.length === 0) return;
+  throw new PlanScopeError(cards);
+}
+
 export type StackPlanKind = "mechanical" | "exploratory";
 
 export interface StackPlanCard {
@@ -77,7 +100,7 @@ function stringList(
 }
 
 /** `\` → `/`, drop leading `./`, collapse `//`, drop `.` segments. */
-function normalizeCardPath(value: string): string {
+export function normalizeRepoPath(value: string): string {
   return value
     .replace(/\\/g, "/")
     .replace(/^\.\/+/, "")
@@ -109,7 +132,7 @@ function parseCardFiles(value: unknown, where: string): string[] {
     if (/[\r\n]/.test(text)) {
       throw new Error(`${itemWhere} must be a single line`);
     }
-    const path = normalizeCardPath(text);
+    const path = normalizeRepoPath(text);
     if (path.length === 0) {
       throw new Error(`${itemWhere} must be a non-empty relative path`);
     }

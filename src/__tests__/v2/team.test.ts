@@ -4457,6 +4457,7 @@ function stackPlanText(count = 1): string {
     checks: ["node --test"],
     rollback: "Revert the commit",
     kind: "mechanical",
+    files: ["card-artifacts"],
   }));
   return JSON.stringify({ goal: "Ship the stack card safely", cards });
 }
@@ -5961,6 +5962,13 @@ void describe("team stack phase 2a — routing, guards, recovery", () => {
     const inner = stackFullExecutor();
     const conflicting: Executor = {
       async run(input: ExecutorInput): Promise<StepExecution> {
+        if (input.step.id === "plan") {
+          // This scenario writes readme.md in the worktree, so the plan's
+          // card scope must declare it (K4 scope check).
+          const plan = JSON.parse(stackPlanText()) as { cards: Array<Record<string, unknown>> };
+          plan.cards[0].files = ["card-artifacts", "readme.md"];
+          return ok(input, JSON.stringify(plan));
+        }
         if (input.step.id === "implement-card-1") {
           // The worktree changes readme.md; the project gains its own commit on
           // the same file, so the external merge must conflict.

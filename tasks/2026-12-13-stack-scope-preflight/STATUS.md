@@ -1,16 +1,17 @@
 # STATUS — stack scope + preflight проверок
 
-status: paused
+status: done
 created: 2026-12-13
+completed: 2026-12-14
 
-Причина паузы: карточка предложена, реализация не начата — сначала
-разбор оркестратором (пользователь разберёт отдельно), потом SPEC/PLAN
-по процессу репозитория.
+Причина завершения: цикл K1–K8 выполнен по [`SPEC.md`](SPEC.md)
+(active — confirmed) и [`PLAN.md`](PLAN.md); финальный verify — pass
+([`code-verification-report.md`](../../.context/code-verification-report.md):
+`npm test` 1496/1496, `typecheck` 0, V1 не затронут), доки закрыты
+карточкой K7 ([`doc-update-report.md`](../../.context/doc-update-report.md)).
 
-Следующий шаг: разбор оркестратором карточки `CARD.md` в этой папке
-(открытые вопросы — раздел «Открытые вопросы для оркестратора»),
-затем завести SPEC/PLAN задачи.
+Следующий шаг: Нет — задача завершена.
 
-Артефакты: [`CARD.md`](CARD.md).
+Артефакты: [`CARD.md`](CARD.md), [`SPEC.md`](SPEC.md), [`PLAN.md`](PLAN.md).
 Не делать: snapshot-изоляцию как у Sky, enforced-чтение вместо записи,
 контейнерный gate — см. non-goals в карточке.

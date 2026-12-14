@@ -52,7 +52,14 @@ checkpoint выполняется без него. Если исходный run
    implementer'а (`mechanical` — один связный дифф, обычно 1–3 файла). План из
    9+ карточек — plan-дефект: один rework с просьбой объединить карточки, второй
    такой план останавливает run как `blocked`. Этот rework не тратит бюджет
-   reviewer'а (`planLimitRework` отдельно от `planRework`). Runner атомарно пишет
+   reviewer'а (`planLimitRework` отдельно от `planRework`). Для `kind: mechanical`
+   поле `files` обязательно (литеральные относительные пути без glob); для
+   `exploratory` оно по-прежнему опционально. Свежий план с mechanical без `files` —
+   отдельный plan-дефект: один `planScopeRework` с просьбой заполнить scope, второй
+   такой план подряд — `blocked`. Три флага перепланирования независимы, каждый
+   считает только свой источник дефекта (D7): `planRework` (reviewer),
+   `planLimitRework` (потолок карточек), `planScopeRework` (scope) — комбинации
+   разных источников достижимы и каждый даёт свой rework. Runner атомарно пишет
    `PLAN.md` и `plan.json`, сохраняет plan hash и передаёт план `reviewer`. Prompt
    явно исключает runner-owned `SPEC.md`, `PLAN.md`, `plan.json` из diff карточек
    и критериев чистоты git.
@@ -67,6 +74,23 @@ checkpoint выполняется без него. Если исходный run
    run падает `failed` до reviewer и до сессии.
 9. Перед каждой paid-попыткой сохраняется fingerprint worktree. Runner-owned
    `SPEC.md`, `PLAN.md`, `plan.json` и `.deus/**` не считаются изменением карточки;
+   при объявленном `card.files` (независимо от `kind`) после implement-сессии и до
+   `runGate` раннер сверяет множество изменённых путей со scope: путь вне `files`
+   (запись `files[i]` покрывает точный путь и его поддерево `dir/**`) — провал gate
+   с именами чужих файлов в feedback, в рамках общего лимита `gate_fail=2`
+   (`gateAttempt`, две попытки всего), без verifier и без траты `cardRework`;
+   второй выход за scope — stop (`failed` в полном stack, `blocked` в card-stack —
+   расхождение терминального статуса унаследовано). Baseline карточки
+   (`preCardBaseline`: пути + хеши содержимого грязных файлов) снимается один раз при
+   входе в карточку и дальше только копируется — на retry, pending-resume,
+   эскалации, verifier-rework и replanning не переснимается, поэтому нарушение не
+   «отмывается» повтором; `undefined` (не захвачен) ≠ `[]` (захвачен на чистом
+   worktree), а пред-грязный файл вне scope с изменившимся хешем или удалённый —
+   нарушение. Нет `files` у карточки или нет git/HEAD — сверка пропускается,
+   поведение прежнее. Перед платной implement-сессией выполняется preflight
+   executable gate-команд из `options.checks` (подробно — [config.md](config.md)):
+   включая escalated mechanical и каждую gate-retry платную попытку; локальная
+   mechanical-сессия и close-сессия запускаются без preflight;
    пустой diff в git-worktree даёт `step produced no changes`. После plan-rework
    это требование для пересмотренной карточки снимается: дефект был в карточке,
    а gate и verifier остаются. После эскалации локала `requireChanges` тоже
@@ -80,6 +104,9 @@ checkpoint выполняется без него. Если исходный run
     - `plan` — фаза `replanning`: planner пересматривает ровно одну карточку,
       targeted reviewer проверяет только её, затем implementer получает новую
       карточку. Это отдельный `cardPlanRework` 0→1, `cardRework` не тратится;
+      промпт перепланирования требует непустой `files` для mechanical, и
+      `assertMechanicalScope` применяется только к пересмотренной карточке после
+      merge (легаси-соседние карточки без `files` перепланирование не блокируют);
     - `spec`/`environment` — run останавливается `blocked` без planner и кода;
     - `blocked` останавливает run; повторный plan-дефект по карточке — `blocked`.
 12. Implementer может вернуть машинный `BLOCKED` с `defect: impossible|plan|spec`;
@@ -94,7 +121,8 @@ checkpoint выполняется без него. Если исходный run
     Planner обязан сохранить goal, порядок, id и все нетронутые карточки; иначе
     run закрывается `blocked`, а не принимает переписанный план.
 14. После последней карточки implementer выполняет close: документация и
-    инварианты без обязательного diff. Runner сам пишет `close-report.md`, ещё раз
+    инварианты без обязательного diff и без preflight (close-сессия preflight не
+    получает). Runner сам пишет `close-report.md`, ещё раз
     проверяет hashes и gate, и только затем возвращает `succeeded` в CLI.
 15. Apply вызывается существующим CLI только после `succeeded` и повторной проверки
     SPEC/PLAN hashes. `waiting`, `blocked`, `failed` и `interrupted` не коммитят,
@@ -106,8 +134,9 @@ reviewer, карточки и close. Незавершённая paid-попыт�
 checkpoint. SPEC/PLAN hashes проверяются перед review, implement, verify, close и
 apply.
 
-StackPlan — отдельная схема карточек `id/title/why/what/how/dependsOn/degradation/checks/rollback`
-плюс optional `kind: mechanical|exploratory`. Она не использует legacy `PlanStep`;
+StackPlan — отдельная схема карточек `id/title/why/what/how/dependsOn/degradation/checks/rollback/files`
+плюс optional `kind: mechanical|exploratory`; `files` обязателен для mechanical в
+свежем плане planner (см. шаг 6 выше) и опционален для exploratory. Она не использует legacy `PlanStep`;
 runner выбирает исполнителя по `kind`, но `PLAN.md` с карточками остаётся
 runner-owned. Старые `build/fix/audit/auto` не меняют поведение.
 

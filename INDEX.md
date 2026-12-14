@@ -29,7 +29,7 @@
 | [src/v2/docs/operations.md](src/v2/docs/operations.md) | Чекпоинты/артефакты, модель и стоимость, границы доверия, ограничения, тесты | Разбираешь артефакты, стоимость или ограничения |
 | [src/v2/docs/files.md](src/v2/docs/files.md) | Карта исходников `src/v2/*.ts` | Ищешь модуль по функции |
 | [invariants/runtime.md](invariants/runtime.md) | Runtime-табу: R1–R3b, P1b | Меняешь runtime, gate, cost или wake |
-| [invariants/stack.md](invariants/stack.md) | Stack-orchestration табу C0–C6, C12–C14 | Меняешь stack, планировщик или карточки |
+| [invariants/stack.md](invariants/stack.md) | Stack-orchestration табу C0–C6, C12–C14, C22 | Меняешь stack, планировщик или карточки |
 | [invariants/team.md](invariants/team.md) | Team/board табу C7, C8, C15, C16, C18 (финальный гейт), C21 (crash-guard partial-набора) | Меняешь team или доску |
 | [invariants/swarm.md](invariants/swarm.md) | Swarm-табу C9 | Меняешь swarm |
 | [invariants/pipelines.md](invariants/pipelines.md) | Pipeline agents и verification gate C10–C11 | Меняешь `pipelineAgents` или gate-контракт |
