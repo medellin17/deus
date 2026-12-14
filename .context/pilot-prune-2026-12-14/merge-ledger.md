@@ -58,3 +58,17 @@ Merge-пилота в Day0 нет: код не писался, ветки не �
 | Pilot tip (`git rev-parse pilot/prune-2026-12-14`) | `615aeee7dfd25703ca4e2badf4547eb07c6b1fdd` |
 | Форма drill | merge-симуляция в disposable worktree: merge пилотной ветки в main-tip → `npm test` → `revert -m 1` → `npm test` → дерево == main-tip по `src/`; конфликт = провал drill, по ходу не чинить |
 | Кап CP3 | wave-коммитов ≤10 (кодовых 9: I1, I2, I2fix, I3, I4, I6, I7, I8, I8fix); forecast 2×`npm test` + merge/revert ≪30 мин |
+
+## G-FINAL — финальный merge (2026-12-15)
+
+| Поле | Значение |
+|---|---|
+| Предразрешение владельца | 2026-12-15: «вливай в ветку итоговую сам», «доки проверь, что обновлены», «в конце коммит и пуш»; human gate пройден предразрешением, CL2 CONFIRMED (ветка «Правим дизайн», кирпич mission-гейт) |
+| Pre-hash `master` (до merge) | `51f868760198ac3277476228a4f0f2f5d84cb98c` (`51f8687 docs(pilot): CP2 ADR confirmed, options O1/O2`) — совпал с pre-hash из секции RB1 выше; `git fetch origin` exit 0, `origin/master` = `29a36b8c23fcff599c6232677b031c10987e5940` является предком локального `master` (ahead 4 / behind 0) |
+| Pilot tip | `61daeccdeae4b2e47da2c1c4a028d21a64757804` (`docs(pilot): ledger CL2 row`) |
+| Merge-коммит | `9ec2ee7c97650d02bf0fd087c0c2a59e34168772` (`Merge pilot/prune-2026-12-14 into master`); `git merge --no-ff pilot/prune-2026-12-14` exit 0, без конфликта |
+| Docs-check (на пилотной ветке до switch) | `src/v2/README.md`: `rg -c -- '--prune'` = 10 (≥3), строки 33/35/41/44/51/65/83/93/95/108 (корневой `README.md` совпадений `--prune` не содержит — целевой файл пилота `src/v2/README.md`, как в I8/CL1); `INDEX.md:26` и `:60` — строки `--prune`, `INDEX.md:33` — C23; `invariants/team.md:185` — `## Orchestration C23 — prune`; `SYSTEM_INVARIANTS.md:11` — строка Team с C23; `src/v2/docs/team.md`: `rg -c -- '--prune'` = 3, строки 245/248/254 (буквального `docs/team.md` в репозитории нет — целевой файл пилота `src/v2/docs/team.md`, как в `INDEX.md:26`) |
+| Post-gate на `master` | `npm test` exit 0 — 1661 pass / 0 fail (231 suites); `npm run typecheck` exit 0 |
+| Откат | `git revert -m 1 9ec2ee7c97650d02bf0fd087c0c2a59e34168772` + `npm test` |
+| Push | push выполняется после этого коммита (`git push origin master`, без force) — статус на момент записи: ещё не выполнен |
+| Чужие dirty (не тронуты) | ` M BACKLOG.md`, ` M knowledge/patterns.md`, `?? RESEARCH-CONDUCTOR-OPENCODE.md` — в merge/ledger-коммит не входят |
