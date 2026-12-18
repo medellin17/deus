@@ -6,11 +6,11 @@
 
 ## Сейчас
 
-- — Активной задачи нет: long-horizon пилот `2026-12-14-pilot-prune` (`--prune`) закрыт и влит в `master` 2026-12-15 (`9ec2ee7`, ledger `e523d02`, post-gate 1661 pass); SPEC/PLAN архивированы в `tasks/2026-12-14-pilot-prune/`, evidence — `.context/pilot-prune-2026-12-14/`; решение §10 — «Правим дизайн» (CONFIRMED 2026-12-15). До него закрыты `2026-12-14-mission-contract-v1` (K1–K6), `2026-12-13-stack-scope-preflight` и др. (см. [INDEX.md](INDEX.md), раздел «Задачи»).
+- — Активной задачи нет: mission-гейт на реальных change-волнах (2026-12-18, `run-20261218T202811200Z`) закрыт — реальная auto-волна в копии satella2, все 4 пункта PASS, C6-фиксы V2 (`modelExplicit`, `model` у failed-шага), `npm test` 1662 pass; SPEC/PLAN/STATUS — в `tasks/2026-12-18-mission-gate-real-waves/`, evidence — `.context/mission-gate-real-waves-2026-12-18/`. До него закрыты long-horizon пилот `2026-12-14-pilot-prune` (`--prune`, влит в `master` 2026-12-15 `9ec2ee7`, ledger `e523d02`; SPEC/PLAN в `tasks/2026-12-14-pilot-prune/`, evidence — `.context/pilot-prune-2026-12-14/`, решение §10 — «Правим дизайн») и `2026-12-14-mission-contract-v1` (K1–K6) (см. [INDEX.md](INDEX.md), раздел «Задачи»).
 
 ## Следующее
 
-- — Mission-гейт на реальных change-волнах — CONFIRMED владельцем 2026-12-15 как первый кирпич после пилота (`retro.md` §10): минимум одна настоящая change-волна субъектом deus auto/team под runner mission v1 (неодобренная миссия → `waiting`/exit 2 без сессий; resume с `--approve-mission`; `load_bearing`+`unverified` блокирует первый change-шаг; пин `--model`/`--board-model` на каждой сессии). SPEC ещё не заведён, задача формально не выбрана.
+- — Подтверждённой следующей задачи нет: первый кирпич после пилота закрыт; следующий владельцем не назначен (кандидаты — в «Потом»).
 
 ## Потом
 

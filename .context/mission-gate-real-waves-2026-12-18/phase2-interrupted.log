@@ -1,0 +1,21 @@
+resuming run-20261218T202811200Z from 0 recorded step(s)
+[planner] attempt 1 ...
+cost is unknown for opencode-go/subq-savant-1.4-free#max: no usable reported cost or model price
+[planner] 4 step(s) (1m 22s, unknown)
+[1] analyze-config-and-tests (explore) ...
+SIGTERM: interrupting...
+cost is unknown for opencode-go/subq-savant-1.4-free#max: no usable reported cost or model price
+[1] analyze-config-and-tests — failed: run interrupted (18s, unknown)
+run interrupted: run-20261218T202811200Z
+
+run:      run-20261218T202811200Z
+status:   interrupted
+pipeline: auto
+model:    opencode-go/subq-savant-1.4-free#max
+workdir:  /mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.deus/worktrees/run-20261218T202811200Z
+cost:     unknown
+baseline: skipped
+mission:  mission-satella-external-workers-2026-12-18 v1 (a8e0e7fa5f3c)
+artifacts: /mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.deus/runs/run-20261218T202811200Z
+warning:  baseline is unavailable for this checkpoint; checks are strict
+error:    run interrupted

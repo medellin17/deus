@@ -1,0 +1,7 @@
+# 2026-12-18T20:28:30Z runId=run-20261218T202811200Z (phase 1 immediately after exit 2, before any resume)
+--- count for runId
+0
+--- rows for runId
+--- control: latest deus-v2 titles (pattern non-empty)
+ses_d7540a125ffdvS0uRPT157IZj3|[deus-v2] smoke · smoke|build|{"id":"subq-savant-1.4-free","providerID":"opencode-go","variant":"xhigh"}
+ses_d75607a3dffeba7J6hQ1SWnUSQ|[deus-v2] smoke · smoke|build|{"id":"iceman-free","providerID":"opencode"}

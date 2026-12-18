@@ -1,0 +1,305 @@
+diff --git a/config.example.yaml b/config.example.yaml
+index 9628711..9895b40 100644
+--- a/config.example.yaml
++++ b/config.example.yaml
+@@ -174,6 +174,23 @@ tasks:
+   max_global: 10
+   max_per_topic: 5
+ 
++# Внешние (non-Python) воркеры, запускаемые через бинарь (external_workers).
++# Имена не должны совпадать с subagents или встроенными агентами.
++# Секция читается при старте процесса — нужен рестарт.
++# external_workers:
++#   orchestrator:
++#     model: "opencode-go/muse-ember-1.1-free#xhigh"
++#     workdir: "/root"
++#     timeout_seconds: 3600
++#     binary: "opencode"
++#     description: "Внешний оркестратор через opencode CLI"
++#   postwriter:
++#     model: "opencode-go/muse-ember-1.1-free#xhigh"
++#     workdir: "/root"
++#     timeout_seconds: 1800
++#     binary: "opencode"
++#     description: "Внешний пост-писатель через opencode CLI"
++
+ # Пул прокси для внешних запросов и headless-браузера (CARD-01)
+ proxy:
+   enabled: true
+diff --git a/satella/config.py b/satella/config.py
+index 81a6a02..70d430e 100644
+--- a/satella/config.py
++++ b/satella/config.py
+@@ -988,6 +988,92 @@ class SubagentSpec(BaseModel):
+         return text or None
+ 
+ 
++class ExternalWorkerSpec(BaseModel):
++    """One external (non-Python) worker declared under `external_workers:`.
++
++    `extra="forbid"` on purpose: a typo inside an entry must fail the load instead of
++    being dropped silently. `frozen=True` because the registry hands these objects to
++    callers and an in-place mutation would rewrite the loaded `AppConfig`.
++    """
++
++    model_config = ConfigDict(extra="forbid", frozen=True)
++
++    #: Worker agent name override. `None` means the adapter takes the config key name.
++    agent: str | None = None
++    #: Model id passed to the external binary.
++    model: str = "opencode-go/muse-ember-1.1-free#xhigh"
++    #: Working directory for the external process; must be absolute.
++    workdir: str = "/root"
++    #: Per-run wall-clock ceiling.
++    timeout_seconds: float = Field(default=3600.0, gt=0, le=86400)
++    #: Binary to invoke.
++    binary: str = "opencode"
++    #: Short description shown to the model; mirrors `SubagentSpec.description`.
++    description: str | None = Field(default=None, max_length=200)
++
++    @field_validator("agent", mode="before")
++    @classmethod
++    def _normalise_agent(cls, value: Any) -> Any:
++        if value is None:
++            return None
++        if not isinstance(value, str):
++            return value
++        text = value.strip()
++        if not text:
++            raise ValueError(
++                "agent must not be empty (spaces/control characters forbidden)"
++            )
++        if any(ch.isspace() for ch in text):
++            raise ValueError("agent must not contain spaces or whitespace")
++        if any(
++            ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F
++            for ch in text
++        ):
++            raise ValueError("agent must not contain control characters")
++        return text
++
++    @field_validator("workdir", mode="before")
++    @classmethod
++    def _absolute_workdir(cls, value: Any) -> Any:
++        if value is None:
++            return value
++        if isinstance(value, Path):
++            text = str(value)
++        elif isinstance(value, str):
++            text = value.strip()
++        else:
++            return value
++        if not text:
++            raise ValueError("workdir must not be empty")
++        if not Path(text).is_absolute():
++            raise ValueError(
++                f"workdir must be an absolute path, got {value!r}"
++            )
++        return text
++
++    @field_validator("binary", mode="before")
++    @classmethod
++    def _nonempty_binary_without_spaces(cls, value: Any) -> Any:
++        if value is None:
++            return value
++        if not isinstance(value, str):
++            return value
++        text = value.strip()
++        if not text:
++            raise ValueError("binary must not be empty")
++        if any(ch.isspace() for ch in text):
++            raise ValueError("binary must not contain spaces or whitespace")
++        return text
++
++    @field_validator("description", mode="before")
++    @classmethod
++    def _blank_description_means_absent(cls, value: Any) -> Any:
++        if value is None:
++            return None
++        text = str(value).strip()
++        return text or None
++
++
+ class AppConfig(BaseModel):
+     model_config = ConfigDict(extra="ignore")
+ 
+@@ -1009,6 +1095,8 @@ class AppConfig(BaseModel):
+     #: Plan 25: agents declared as data. A name here is known to the runtime without a
+     #: Python change; `models.agents` stays a separate thing (which model to run on).
+     subagents: dict[str, SubagentSpec] = Field(default_factory=dict)
++    #: External (non-Python) workers declared as data.
++    external_workers: dict[str, ExternalWorkerSpec] = Field(default_factory=dict)
+     proxy: ProxyConfig = Field(default_factory=ProxyConfig)
+     web_search: WebSearchConfig = Field(default_factory=WebSearchConfig)
+     compactor_max_tokens: int | None = Field(
+@@ -1082,6 +1170,44 @@ class AppConfig(BaseModel):
+             normalised[name] = spec
+         return normalised
+ 
++    @field_validator("external_workers", mode="before")
++    @classmethod
++    def _normalise_external_worker_names(cls, value: Any) -> Any:
++        """Normalise declared external worker names by the same rules as subagents.
++
++        The same pattern, quoted-string requirement and duplicate detection apply, so
++        an owner cannot end up with a dead line that differs only by case.
++        """
++        if value is None:
++            return {}
++        if not isinstance(value, dict):
++            return value
++        normalised: dict[str, Any] = {}
++        originals: dict[str, str] = {}
++        for raw_name, spec in value.items():
++            if not isinstance(raw_name, str):
++                raise ValueError(
++                    f"invalid external worker name {raw_name!r} "
++                    f"({type(raw_name).__name__}): names must be quoted strings — "
++                    "YAML reads `123` as an int and `on` as a bool; "
++                    "invalid subagent name rules"
++                )
++            name = raw_name.strip().lower()
++            if not _SUBAGENT_NAME_PATTERN.match(name):
++                raise ValueError(
++                    f"invalid external worker name {raw_name!r}: expected "
++                    "^[a-z0-9][a-z0-9._-]{1,40}$ (lower-case, 2 to 41 characters, "
++                    "no spaces or colons); invalid subagent name rules"
++                )
++            if name in normalised:
++                raise ValueError(
++                    f"duplicate external worker names {originals[name]!r} and "
++                    f"{raw_name!r}: both normalise to {name!r}"
++                )
++            originals[name] = str(raw_name)
++            normalised[name] = spec
++        return normalised
++
+     @model_validator(mode="after")
+     def _validate_subagent_tree(self) -> "AppConfig":
+         """`reports_to` must be a tree: self-reference and cycles fail the load.
+@@ -1114,6 +1240,20 @@ class AppConfig(BaseModel):
+                 )
+         return self
+ 
++    @model_validator(mode="after")
++    def _validate_external_workers_disjoint(self) -> "AppConfig":
++        overlap = sorted(
++            set(self.external_workers)
++            & (set(self.subagents) | set(BUILTIN_AGENT_NAMES))
++        )
++        if overlap:
++            raise ValueError(
++                "external_workers name(s) " + ", ".join(repr(n) for n in overlap)
++                + " overlap/conflict/intersection with subagents or "
++                "BUILTIN_AGENT_NAMES (forbidden)"
++            )
++        return self
++
+     def orphaned_subagents(self) -> tuple[str, ...]:
+         """Declared agents pointing at a parent the runtime does not know (plan 26).
+ 
+diff --git a/tests/test_config.py b/tests/test_config.py
+index 123614d..29a230d 100644
+--- a/tests/test_config.py
++++ b/tests/test_config.py
+@@ -487,3 +487,100 @@ def test_telegram_api_base_url_env_override(tmp_path, monkeypatch):
+     assert cfg.telegram.is_local_api is True
+     assert cfg.telegram.max_inbound_file_bytes is None
+     assert cfg.telegram.max_outbound_file_bytes is None
++
++
++# ============================================================================
++# Plan: external workers — declared as data, validated at load
++# ============================================================================
++
++
++def _load_external_workers(tmp_path, external_workers, subagents=None):
++    """Load a config whose only non-default part is `external_workers:`."""
++    from satella.config import load_config
++
++    data = {"telegram": {"bot_token": _BOT_TOKEN}, "external_workers": external_workers}
++    if subagents is not None:
++        data["subagents"] = subagents
++    path = tmp_path / "config.yaml"
++    path.write_text(
++        yaml.dump(data, sort_keys=False),
++        encoding="utf-8",
++    )
++    return load_config(config_path=path)
++
++
++def test_external_worker_valid_file_values_and_defaults(tmp_path):
++    """A worker declared in a file keeps its values and fills the rest from defaults."""
++    config = _load_external_workers(
++        tmp_path,
++        {
++            "myworker": {
++                "agent": "custom-agent",
++                "model": "custom/model",
++                "workdir": "/tmp/scratchpad",
++                "timeout_seconds": 120,
++                "binary": "mybin",
++                "description": "hello",
++            },
++            "minimal": {},
++        },
++    )
++
++    worker = config.external_workers["myworker"]
++    assert worker.agent == "custom-agent"
++    assert worker.model == "custom/model"
++    assert worker.workdir == "/tmp/scratchpad"
++    assert worker.timeout_seconds == 120
++    assert worker.binary == "mybin"
++    assert worker.description == "hello"
++
++    minimal = config.external_workers["minimal"]
++    assert minimal.agent is None
++    assert minimal.model == "opencode-go/muse-ember-1.1-free#xhigh"
++    assert minimal.workdir == "/root"
++    assert minimal.timeout_seconds == 3600.0
++    assert minimal.binary == "opencode"
++    assert minimal.description is None
++
++
++def test_external_worker_unknown_key_fails_at_load(tmp_path):
++    """A typo inside a worker entry must fail the load, not be dropped silently."""
++    with pytest.raises(ConfigurationError):
++        _load_external_workers(tmp_path, {"worker": {"role": "leaf"}})
++    with pytest.raises(ConfigurationError):
++        _load_external_workers(tmp_path, {"worker": {"foo": "bar"}})
++
++
++def test_external_worker_name_overlaps_subagents_or_builtin_fails(tmp_path):
++    """A worker name must not collide with a subagent or a built-in agent."""
++    with pytest.raises(ConfigurationError):
++        _load_external_workers(
++            tmp_path, {"worker": {}}, subagents={"worker": {"role": "leaf"}}
++        )
++    with pytest.raises(ConfigurationError):
++        _load_external_workers(tmp_path, {"web-researcher": {}})
++
++
++def test_external_worker_relative_workdir_fails(tmp_path):
++    """workdir must be an absolute path."""
++    with pytest.raises(ConfigurationError) as excinfo:
++        _load_external_workers(tmp_path, {"worker": {"workdir": "relative/path"}})
++    assert "absolute" in str(excinfo.value).lower()
++
++
++def test_external_worker_name_with_space_fails(tmp_path):
++    """A name with a space cannot survive normalisation."""
++    with pytest.raises(ConfigurationError):
++        _load_external_workers(tmp_path, {"my worker": {}})
++
++
++def test_absent_external_workers_defaults_to_empty(tmp_path):
++    """Omitting the section keeps the default empty mapping."""
++    from satella.config import load_config
++
++    path = tmp_path / "config.yaml"
++    path.write_text(
++        yaml.dump({"telegram": {"bot_token": _BOT_TOKEN}}),
++        encoding="utf-8",
++    )
++    assert load_config(config_path=path).external_workers == {}

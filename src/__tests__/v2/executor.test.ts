@@ -82,6 +82,7 @@ describe("session cleanup on failure", () => {
     });
 
     assert.equal(result.status, "failed");
+    assert.equal(result.model, "test/model");
     assert.match(result.error ?? "", /boom/);
     assert.equal(calls.interrupt, 1);
     assert.equal(calls.remove, 1);

@@ -1,0 +1,736 @@
+{
+  "version": 1,
+  "runId": "run-20261218T202811200Z",
+  "projectDir": "/mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2",
+  "workDir": "/mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.deus/worktrees/run-20261218T202811200Z",
+  "worktree": true,
+  "baseCommit": "c371c0dc025fda9465b82b6173643ea23f89d1cc",
+  "baseBranch": "main",
+  "pipeline": "auto",
+  "task": "В репозитории satella2 (текущий worktree) реализуй карточку 2 «конфиг внешних воркеров». Сначала отдельным read-only (analyze) шагом изучи в satella/config.py, как устроены SubagentSpec, нормализация ключей subagents и валидаторы AppConfig/load_config, а также как tests/test_config.py грузит конфиг через load_config; зафиксируй факты с номерами строк. Затем change-шагами: (1) добавь рядом с SubagentSpec модель ExternalWorkerSpec (BaseModel, extra='forbid', frozen=True) с полями: agent: str | None = None (validator: strip, непустой, без пробелов/control-символов; None допустим — адаптер берёт имя ключа), model: str = 'opencode-go/muse-ember-1.1-free#xhigh', workdir: str = '/root' (validator: абсолютный путь), timeout_seconds: float = 3600 (gt=0, le=86400), binary: str = 'opencode' (непустой, без пробелов), description: str | None = None (≤200, пустая строка → None, как у SubagentSpec); (2) нормализуй ключи external_workers по тем же правилам, что subagents (паттерн имени, quoted strings, дубли после нормализации), не меняя поведение subagents; (3) добавь в AppConfig поле external_workers: dict[str, ExternalWorkerSpec] = Field(default_factory=dict) рядом с subagents и validator, запрещающий пересечение имён с subagents и BUILTIN_AGENT_NAMES (ValueError с понятным сообщением); (4) в config.example.yaml добавь закомментированный пример двух воркеров (orchestrator, postwriter) после секции subagents/tasks с комментарием «нужен рестарт»; (5) добавь тесты в tests/test_config.py по образцу _load_subagents: загрузка именно из файла через load_config (валидный файл → значения и дефолты в config.external_workers; неизвестный ключ внутри воркера → ошибка загрузки; имя совпало с subagents или built-in → ошибка; относительный workdir → ошибка; имя с пробелом → ошибка). Не меняй subagents и поведение без секции external_workers. После change-шагов раннер сам запустит checks (pytest tests/test_config.py tests/test_index_completeness.py).",
+  "model": "opencode-go/beam-contributor#max",
+  "status": "succeeded",
+  "createdAt": "2026-12-18T20:28:11.392Z",
+  "updatedAt": "2026-12-18T20:49:20.811Z",
+  "steps": [
+    {
+      "stepId": "analyze-config-and-tests",
+      "agent": "explore",
+      "model": "opencode-go/subq-savant-1.4-free#max",
+      "sessionID": "ses_d7521d55affe8eWhHTX172buzK",
+      "status": "succeeded",
+      "text": "Вопрос: разобрать без изменений `satella/config.py` (`SubagentSpec`, нормализацию ключей `subagents`, валидаторы `AppConfig`, `load_config`) и `tests/test_config.py` (`_load_subagents`, загрузка конфига через `load_config`); зафиксировать точки расширения для `external_workers` и риски.\n\nНайдено:\n\n**1. `SubagentSpec` — satella/config.py:844-988**\n- Каркас: `model_config = ConfigDict(extra=\"forbid\", frozen=True)` — config.py:858. Обоснование в докстринге 845-856: опечатка поля должна падать, а не отдавать ребёнку generic prompt; frozen — чтобы регистр не мог переписать загруженный конфиг.\n- Поля: `role: str` — обязательное, без дефолта (861-864); `prompt: str | None = Field(default=None, max_length=4000)` (868); `description: str | None = Field(default=None, max_length=200)` (876); `tools: SubagentTools | None` (879); `workspace: SubagentWorkspace | None` (881); `budget: SubagentBudget | None` (883); `reports_to: str | None` (886).\n- Валидаторы:\n  - `_known_role` (888-895) — `role` после парсинга должен входить в `SUBAGENT_ROLES` (689).\n  - `_normalise_parent` (897-909, mode=\"before\") — `reports_to`: `str(value).strip().lower()`, пустое → `None`.\n  - `_parent_name_is_a_name` (911-918) — тот же `_SUBAGENT_NAME_PATTERN` (734).\n  - `_allow_cannot_widen_the_role` (920-937) — `tools.allow` обязан быть подмножеством `SUBAGENT_ROLE_TOOLS[role]` (703-723).\n  - `_allow_cannot_grant_the_shell_under_narrowing` (939-961) — `run_command` в `allow` + непустой `workspace.writable_roots` = ошибка загрузки.\n  - `_blank_prompt_means_no_override` (963-973) — `prompt`: strip, пустое → `None`.\n  - `_blank_description_means_absent` (975-988, mode=\"before\") — `description`: `None` → `None`; `str(value).strip()`; пустое → `None`. `mode=\"before\"` важен: strip выполняется до лимита 200, поэтому «текст в пробелах» не проскочит через `max_length`.\n\n**2. Нормализация ключей `subagents` — `AppConfig._normalise_subagent_names`, config.py:1044-1083**\n- `None` → `{}` (1055-1056): голая строка `subagents:` после YAML — это «нет агентов».\n- Не dict → возвращается как есть, ошибку типа отдаёт pydantic (1057-1058).\n- Не-`str` ключ → `ValueError` «names must be quoted strings» (1062-1069): YAML читает `123` как int, `on`/`yes` как bool; переименование их в строки было бы тихим расхождением «в файле одно имя, в рантайме другое». Quoted `\"on\"` остаётся str и проходит.\n- `name = raw_name.strip().lower()` (1070), затем `_SUBAGENT_NAME_PATTERN` (734, `^[a-z0-9][a-z0-9._-]{1,40}$`) → иначе `ValueError` (1071-1075). Шаблон = 2..41 символ.\n- Дубли после нормализации: два разных написания, дающих один ключ, → `ValueError` с обоими оригиналами (1076-1080); `originals[name] = str(raw_name)` (1081), `normalised[name] = spec` (1082).\n- Ограничение: точные одинаковые YAML-ключи схлопывает сам PyYAML до pydantic (последний выигрывает) — ловится только расхождение написаний.\n\n**3. Валидаторы `AppConfig` — config.py:991-1131**\n- `extra=\"ignore\"` (992) — лишние ключи секции молча отбрасываются.\n- `subagents: dict[str, SubagentSpec] = Field(default_factory=dict)` (1011).\n- `_validate_subagent_tree` (1085-1115, mode=\"after\"): self-reference → ошибка (1100-1101); обход цепочки `reports_to` с поиском цикла (1102-1114). Неизвестный родитель — не ошибка (докстринг 1087-1094).\n- `orphaned_subagents()` (1117-1131): сирота = `reports_to` не в `subagents` и не в `BUILTIN_AGENT_NAMES` (695-697).\n\n**4. `load_config` — config.py:1145-1315**\n- `resolve_config_path` (1145-1165): явный путь; иначе `<app_home>/config.yaml`, `./config.yaml`, `./config.example.yaml`.\n- Чтение YAML: только dict принимается; остальное → пустой `raw_data` (1176, 1180-1190); ошибка чтения/парсинга → `ConfigurationError` (1186-1190).\n- Предупреждение о неизвестных top-level ключах по `AppConfig.model_fields` (1196-1203) — единственная защита от опечатки вроде `subagent:` (докстринг 1192-1195).\n- Env-оверрайды: telegram (1206-1223), providers (1225-1236), debug (1238-1239), proxy (1241-1252), web_search (1254-1280). Для `subagents` env-канала нет.\n- `AppConfig.model_validate(raw_data)` (1284); `ValidationError` → `ConfigurationError` со сводкой `[loc] msg` (1285-1309), отдельный hint для `tasks` (1294-1299).\n- `_deep_merge` (1134-1142) определён, но нигде не вызывается (кроме самовызова 1139) — слияния нескольких источников конфига нет.\n\n**5. tests/test_config.py**\n- `_load_subagents(tmp_path, subagents)` (258-270): пишет YAML `{\"telegram\": {\"bot_token\": _BOT_TOKEN}, \"subagents\": subagents}` через `yaml.dump(..., sort_keys=False)` в `tmp_path/config.yaml` и делает `load_config(config_path=path)`. Всё остальное — дефолты. Используется тестами plan 26 (273-474).\n- Прямые загрузки через `load_config(config_path=...)`: 10-62 (отсутствие токена → ошибка; маскирование секретов в repr 58-62), 65-76 (env-оверрайд через `monkeypatch.setenv`), 94-128 (persona), 159-208 (models/thinking), 216-236 (неизвестная роль субагента), 477-489 (env `TELEGRAM_API_BASE_URL`).\n- Зеркала констант: 239-248 (`SUBAGENT_ROLES` ↔ `RoleType`), 420-433 (`BUILTIN_AGENT_NAMES`, `SUBAGENT_ROLE_TOOLS`, `SUBAGENT_TOOL_NAMES` ↔ `roles.py`).\n- `test_config.py` не использует `mock_ctx` (tests/conftest.py:14-25, не autouse); изоляция — `tmp_path` + явный `config_path`, env правится точечно.\n- Тесты самой нормализации имён лежат не здесь, а в tests/test_agent_registry.py: нормализация ключа 101-114, голый `subagents:` 117-130, дурные имена 165-172, дубли 175-186, не-строковые ключи через `AppConfig.model_validate` 189-200 (там же `_config` собирает `AppConfig` конструктором, 23-24, минуя YAML).\n\nСвязи / точки расширения для `external_workers` (без изменения поведения `subagents`):\n1. **Поле в `AppConfig` рядом с 1011** (`external_workers: dict[...] = Field(default_factory=dict)`). `load_config` менять не нужно: `raw_data` обрабатывается обобщённо (1176-1284), а warning 1196 автоматически знает новый ключ через `model_fields`.\n2. **Свой `@field_validator(\"external_workers\", mode=\"before\")` рядом с 1044**, с телом, вынесенным из 1046-1083 в общий helper. Pydantic вызывает валидатор на поле, поэтому `subagents` не затрагивается. Нельзя регистрировать одну и ту же функцию на оба поля, пока её сообщения говорят «subagent name».\n3. **Шаблон имени** `_SUBAGENT_NAME_PATTERN` (734) можно переиспользовать как есть либо ввести нейтральную константу; для `subagents` это ничего не меняет.\n4. **Модель значения**: переиспользовать `SubagentSpec` (844) или отдельный класс; `SubagentTools` (737), `SubagentWorkspace` (780), `SubagentBudget` (819) самостоятельны и не завязаны на слово «subagent».\n5. **Tree/пересечения** — новый `@model_validator(mode=\"after\")`, не правя существующий 1085-1115; `orphaned_subagents()` (1117) оставить как есть, при нужде добавить аналог или параметризованный helper.\n6. **Тесты** — зеркальный `_load_external_workers` по образцу 258-270; drift-тесты нужны только если появятся новые зеркальные константы.\n\nРиски:\n- **Коллизии имён между секциями.** Дубли ловятся только внутри одной секции (1076-1080). Рантайм же смотрит `config.subagents` (satella/agent/agent_registry.py:66, 82, 101, 149), а `valid_agent_names` объединяет имена в set (133-135) — одноимённый external worker будет молча затенён. Нужен after-валидатор на непересечение или одно общее отображение.\n- **`reports_to` через границу секций.** Проверка дерева (1096-1114) и сироты (1123-1131) видят только `subagents` + built-ins: cross-section цикл не поймается, а валидный родитель из другой секции будет ложно помечен сиротой.\n- **Переиспользование `SubagentSpec` тянет права субагентов**: `SUBAGENT_ROLES` (689), `SUBAGENT_ROLE_TOOLS` (703-728), проверки 888-961 и `extra=\"forbid\"` (858), которое отвергнет поля, специфичные для external worker.\n- **`extra=\"ignore\"` (992)**: опечатка в имени секции не падает, только warning (1198-1203); тест на warning по образцу test_agent_registry.py:133-162 стоит завести сразу.\n- **Не-строковые ключи**: без before-валидатора теряется явное сообщение и поведение начинает зависеть от правил коэрции pydantic (последнее я не проверял — ГИПОТЕЗА).\n- **Точные дубли YAML-ключей** невидимы валидатору (PyYAML оставляет последнее значение) — новый раздел унаследует это молчаливое поведение.\n- **Конфиг ≠ рантайм**: добавление секции в `AppConfig` само по себе не делает external workers резолвимыми; потребители `agent_registry.py` читают только `config.subagents`.\n\nИсточники: только репозиторий (локальные файлы), внешние источники не привлекались. `external_workers` в репозитории не встречается (grep — 0 совпадений).\n\nНе найдено:\n- Тестов на принятие quoted-строк как имён (проверяется только отказ для int/bool: test_agent_registry.py:189-200).\n- Теста на точные дубли YAML-ключей (их и не может увидеть валидатор).\n- Тестов дубля/коллизии имён между секциями — самих секций пока нет.\n- Env-оверрайда для `subagents` в `load_config` (1206-1280) — при желании паритета для `external_workers` его тоже не будет.",
+      "transcript": "Вопрос: разобрать без изменений `satella/config.py` (`SubagentSpec`, нормализацию ключей `subagents`, валидаторы `AppConfig`, `load_config`) и `tests/test_config.py` (`_load_subagents`, загрузка конфига через `load_config`); зафиксировать точки расширения для `external_workers` и риски.\n\nНайдено:\n\n**1. `SubagentSpec` — satella/config.py:844-988**\n- Каркас: `model_config = ConfigDict(extra=\"forbid\", frozen=True)` — config.py:858. Обоснование в докстринге 845-856: опечатка поля должна падать, а не отдавать ребёнку generic prompt; frozen — чтобы регистр не мог переписать загруженный конфиг.\n- Поля: `role: str` — обязательное, без дефолта (861-864); `prompt: str | None = Field(default=None, max_length=4000)` (868); `description: str | None = Field(default=None, max_length=200)` (876); `tools: SubagentTools | None` (879); `workspace: SubagentWorkspace | None` (881); `budget: SubagentBudget | None` (883); `reports_to: str | None` (886).\n- Валидаторы:\n  - `_known_role` (888-895) — `role` после парсинга должен входить в `SUBAGENT_ROLES` (689).\n  - `_normalise_parent` (897-909, mode=\"before\") — `reports_to`: `str(value).strip().lower()`, пустое → `None`.\n  - `_parent_name_is_a_name` (911-918) — тот же `_SUBAGENT_NAME_PATTERN` (734).\n  - `_allow_cannot_widen_the_role` (920-937) — `tools.allow` обязан быть подмножеством `SUBAGENT_ROLE_TOOLS[role]` (703-723).\n  - `_allow_cannot_grant_the_shell_under_narrowing` (939-961) — `run_command` в `allow` + непустой `workspace.writable_roots` = ошибка загрузки.\n  - `_blank_prompt_means_no_override` (963-973) — `prompt`: strip, пустое → `None`.\n  - `_blank_description_means_absent` (975-988, mode=\"before\") — `description`: `None` → `None`; `str(value).strip()`; пустое → `None`. `mode=\"before\"` важен: strip выполняется до лимита 200, поэтому «текст в пробелах» не проскочит через `max_length`.\n\n**2. Нормализация ключей `subagents` — `AppConfig._normalise_subagent_names`, config.py:1044-1083**\n- `None` → `{}` (1055-1056): голая строка `subagents:` после YAML — это «нет агентов».\n- Не dict → возвращается как есть, ошибку типа отдаёт pydantic (1057-1058).\n- Не-`str` ключ → `ValueError` «names must be quoted strings» (1062-1069): YAML читает `123` как int, `on`/`yes` как bool; переименование их в строки было бы тихим расхождением «в файле одно имя, в рантайме другое». Quoted `\"on\"` остаётся str и проходит.\n- `name = raw_name.strip().lower()` (1070), затем `_SUBAGENT_NAME_PATTERN` (734, `^[a-z0-9][a-z0-9._-]{1,40}$`) → иначе `ValueError` (1071-1075). Шаблон = 2..41 символ.\n- Дубли после нормализации: два разных написания, дающих один ключ, → `ValueError` с обоими оригиналами (1076-1080); `originals[name] = str(raw_name)` (1081), `normalised[name] = spec` (1082).\n- Ограничение: точные одинаковые YAML-ключи схлопывает сам PyYAML до pydantic (последний выигрывает) — ловится только расхождение написаний.\n\n**3. Валидаторы `AppConfig` — config.py:991-1131**\n- `extra=\"ignore\"` (992) — лишние ключи секции молча отбрасываются.\n- `subagents: dict[str, SubagentSpec] = Field(default_factory=dict)` (1011).\n- `_validate_subagent_tree` (1085-1115, mode=\"after\"): self-reference → ошибка (1100-1101); обход цепочки `reports_to` с поиском цикла (1102-1114). Неизвестный родитель — не ошибка (докстринг 1087-1094).\n- `orphaned_subagents()` (1117-1131): сирота = `reports_to` не в `subagents` и не в `BUILTIN_AGENT_NAMES` (695-697).\n\n**4. `load_config` — config.py:1145-1315**\n- `resolve_config_path` (1145-1165): явный путь; иначе `<app_home>/config.yaml`, `./config.yaml`, `./config.example.yaml`.\n- Чтение YAML: только dict принимается; остальное → пустой `raw_data` (1176, 1180-1190); ошибка чтения/парсинга → `ConfigurationError` (1186-1190).\n- Предупреждение о неизвестных top-level ключах по `AppConfig.model_fields` (1196-1203) — единственная защита от опечатки вроде `subagent:` (докстринг 1192-1195).\n- Env-оверрайды: telegram (1206-1223), providers (1225-1236), debug (1238-1239), proxy (1241-1252), web_search (1254-1280). Для `subagents` env-канала нет.\n- `AppConfig.model_validate(raw_data)` (1284); `ValidationError` → `ConfigurationError` со сводкой `[loc] msg` (1285-1309), отдельный hint для `tasks` (1294-1299).\n- `_deep_merge` (1134-1142) определён, но нигде не вызывается (кроме самовызова 1139) — слияния нескольких источников конфига нет.\n\n**5. tests/test_config.py**\n- `_load_subagents(tmp_path, subagents)` (258-270): пишет YAML `{\"telegram\": {\"bot_token\": _BOT_TOKEN}, \"subagents\": subagents}` через `yaml.dump(..., sort_keys=False)` в `tmp_path/config.yaml` и делает `load_config(config_path=path)`. Всё остальное — дефолты. Используется тестами plan 26 (273-474).\n- Прямые загрузки через `load_config(config_path=...)`: 10-62 (отсутствие токена → ошибка; маскирование секретов в repr 58-62), 65-76 (env-оверрайд через `monkeypatch.setenv`), 94-128 (persona), 159-208 (models/thinking), 216-236 (неизвестная роль субагента), 477-489 (env `TELEGRAM_API_BASE_URL`).\n- Зеркала констант: 239-248 (`SUBAGENT_ROLES` ↔ `RoleType`), 420-433 (`BUILTIN_AGENT_NAMES`, `SUBAGENT_ROLE_TOOLS`, `SUBAGENT_TOOL_NAMES` ↔ `roles.py`).\n- `test_config.py` не использует `mock_ctx` (tests/conftest.py:14-25, не autouse); изоляция — `tmp_path` + явный `config_path`, env правится точечно.\n- Тесты самой нормализации имён лежат не здесь, а в tests/test_agent_registry.py: нормализация ключа 101-114, голый `subagents:` 117-130, дурные имена 165-172, дубли 175-186, не-строковые ключи через `AppConfig.model_validate` 189-200 (там же `_config` собирает `AppConfig` конструктором, 23-24, минуя YAML).\n\nСвязи / точки расширения для `external_workers` (без изменения поведения `subagents`):\n1. **Поле в `AppConfig` рядом с 1011** (`external_workers: dict[...] = Field(default_factory=dict)`). `load_config` менять не нужно: `raw_data` обрабатывается обобщённо (1176-1284), а warning 1196 автоматически знает новый ключ через `model_fields`.\n2. **Свой `@field_validator(\"external_workers\", mode=\"before\")` рядом с 1044**, с телом, вынесенным из 1046-1083 в общий helper. Pydantic вызывает валидатор на поле, поэтому `subagents` не затрагивается. Нельзя регистрировать одну и ту же функцию на оба поля, пока её сообщения говорят «subagent name».\n3. **Шаблон имени** `_SUBAGENT_NAME_PATTERN` (734) можно переиспользовать как есть либо ввести нейтральную константу; для `subagents` это ничего не меняет.\n4. **Модель значения**: переиспользовать `SubagentSpec` (844) или отдельный класс; `SubagentTools` (737), `SubagentWorkspace` (780), `SubagentBudget` (819) самостоятельны и не завязаны на слово «subagent».\n5. **Tree/пересечения** — новый `@model_validator(mode=\"after\")`, не правя существующий 1085-1115; `orphaned_subagents()` (1117) оставить как есть, при нужде добавить аналог или параметризованный helper.\n6. **Тесты** — зеркальный `_load_external_workers` по образцу 258-270; drift-тесты нужны только если появятся новые зеркальные константы.\n\nРиски:\n- **Коллизии имён между секциями.** Дубли ловятся только внутри одной секции (1076-1080). Рантайм же смотрит `config.subagents` (satella/agent/agent_registry.py:66, 82, 101, 149), а `valid_agent_names` объединяет имена в set (133-135) — одноимённый external worker будет молча затенён. Нужен after-валидатор на непересечение или одно общее отображение.\n- **`reports_to` через границу секций.** Проверка дерева (1096-1114) и сироты (1123-1131) видят только `subagents` + built-ins: cross-section цикл не поймается, а валидный родитель из другой секции будет ложно помечен сиротой.\n- **Переиспользование `SubagentSpec` тянет права субагентов**: `SUBAGENT_ROLES` (689), `SUBAGENT_ROLE_TOOLS` (703-728), проверки 888-961 и `extra=\"forbid\"` (858), которое отвергнет поля, специфичные для external worker.\n- **`extra=\"ignore\"` (992)**: опечатка в имени секции не падает, только warning (1198-1203); тест на warning по образцу test_agent_registry.py:133-162 стоит завести сразу.\n- **Не-строковые ключи**: без before-валидатора теряется явное сообщение и поведение начинает зависеть от правил коэрции pydantic (последнее я не проверял — ГИПОТЕЗА).\n- **Точные дубли YAML-ключей** невидимы валидатору (PyYAML оставляет последнее значение) — новый раздел унаследует это молчаливое поведение.\n- **Конфиг ≠ рантайм**: добавление секции в `AppConfig` само по себе не делает external workers резолвимыми; потребители `agent_registry.py` читают только `config.subagents`.\n\nИсточники: только репозиторий (локальные файлы), внешние источники не привлекались. `external_workers` в репозитории не встречается (grep — 0 совпадений).\n\nНе найдено:\n- Тестов на принятие quoted-строк как имён (проверяется только отказ для int/bool: test_agent_registry.py:189-200).\n- Теста на точные дубли YAML-ключей (их и не может увидеть валидатор).\n- Тестов дубля/коллизии имён между секциями — самих секций пока нет.\n- Env-оверрайда для `subagents` в `load_config` (1206-1280) — при желании паритета для `external_workers` его тоже не будет.",
+      "tokens": {
+        "input": 78285,
+        "output": 4598,
+        "reasoning": 8528,
+        "cache": {
+          "read": 525952,
+          "write": 0
+        }
+      },
+      "costEstimated": false,
+      "costKnown": false,
+      "startedAt": "2026-12-18T20:35:45.440Z",
+      "endedAt": "2026-12-18T20:38:20.731Z",
+      "durationMs": 155291,
+      "permissionDecisions": [],
+      "attempt": 1,
+      "priorCost": 0,
+      "priorCostKnown": false
+    },
+    {
+      "stepId": "implement-external-workers-config",
+      "agent": "implementer",
+      "model": "opencode-go/beam-contributor#max",
+      "sessionID": "ses_d751e25a3ffekzZOcUXsJWAWXy",
+      "status": "succeeded",
+      "text": "Реализовано в `satella/config.py`:\n\n- Добавлен `ExternalWorkerSpec(BaseModel, extra=\"forbid\", frozen=True)` рядом с `SubagentSpec` с полями и валидаторами по ТЗ.\n- Добавлено поле `AppConfig.external_workers` и нормализация ключей по тем же правилам, что `subagents`.\n- Добавлен model-validator, запрещающий пересечение имён с `subagents` и `BUILTIN_AGENT_NAMES`.\n\nПроверки:\n- `SATELLA_HOME=/tmp/satella-test pytest -q tests/test_config.py tests/test_agent_registry.py tests/test_config_tasks.py tests/test_index_completeness.py` → 85 passed, exit 0.\n\nСледующий шаг: `/verify`.",
+      "transcript": "Реализовано в `satella/config.py`:\n\n- Добавлен `ExternalWorkerSpec(BaseModel, extra=\"forbid\", frozen=True)` рядом с `SubagentSpec` с полями и валидаторами по ТЗ.\n- Добавлено поле `AppConfig.external_workers` и нормализация ключей по тем же правилам, что `subagents`.\n- Добавлен model-validator, запрещающий пересечение имён с `subagents` и `BUILTIN_AGENT_NAMES`.\n\nПроверки:\n- `SATELLA_HOME=/tmp/satella-test pytest -q tests/test_config.py tests/test_agent_registry.py tests/test_config_tasks.py tests/test_index_completeness.py` → 85 passed, exit 0.\n\nСледующий шаг: `/verify`.",
+      "tokens": {
+        "input": 134907,
+        "output": 7189,
+        "reasoning": 7463,
+        "cache": {
+          "read": 2244736,
+          "write": 0
+        }
+      },
+      "costEstimated": false,
+      "costKnown": false,
+      "startedAt": "2026-12-18T20:39:47.030Z",
+      "endedAt": "2026-12-18T20:45:08.620Z",
+      "durationMs": 321590,
+      "permissionDecisions": [
+        {
+          "requestID": "per_28ae328ef001sQDcvkizzS7Cye",
+          "action": "shell",
+          "resources": [
+            "python -c \"from pydantic import ValidationError; print(ValidationError.__mro__)\""
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae3312e001jEjZ6w8tLDzhN9",
+          "action": "shell",
+          "resources": [
+            "find / -name \"pydantic\" -type d 2>/dev/null",
+            "head",
+            "ls"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae50b98001I1pG89Va3ByMTC",
+          "action": "shell",
+          "resources": [
+            "which python python3 pytest",
+            "find / -path '*bin/python*' -type f 2>/dev/null",
+            "head -20"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae58ffd001VB4sblX0VS70uV",
+          "action": "shell",
+          "resources": [
+            "/mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/python -c \"import pydantic; print(pydantic.VERSION); from pydantic import ValidationError; print(ValidationError.__mro__)\""
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae595d1001hHbKr8SgzI6x2o",
+          "action": "shell",
+          "resources": [
+            "SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/python -m pytest -q tests/test_config.py 2>&1",
+            "tail -20"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae5fed2001T4fAdJN8sUfcss",
+          "action": "shell",
+          "resources": [
+            "sed -n '1148,1176p' satella/config.py"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae60fa00010gqxjkk6rfkb9U",
+          "action": "shell",
+          "resources": [
+            "python3 - <<'PY'\nimport re\np='satella/config.py'\ns=open(p).read()\nanchor='''        return normalised\n\n    @model_validator(mode=\"after\")\n    def _validate_subagent_tree(self) -> \"AppConfig\":'''\naddition='''        return normalised\n\n    @field_validator(\"external_workers\", mode=\"before\")\n    @classmethod\n    def _normalise_external_worker_names(cls, value: Any) -> Any:\n        \"\"\"Normalise declared external worker names by the same rules as subagents.\n\n        The same pattern, quoted-string requirement and duplicate detection apply, so\n        an owner cannot end up with a dead line that differs only by case.\n        \"\"\"\n        if value is None:\n            return {}\n        if not isinstance(value, dict):\n            return value\n        normalised: dict[str, Any] = {}\n        originals: dict[str, str] = {}\n        for raw_name, spec in value.items():\n            if not isinstance(raw_name, str):\n                raise ValueError(\n                    f\"invalid external worker name {raw_name!r} \"\n                    f\"({type(raw_name).__name__}): names must be quoted strings — \"\n                    \"YAML reads `123` as an int and `on` as a bool; \"\n                    \"invalid subagent name rules\"\n                )\n            name = raw_name.strip().lower()\n            if not _SUBAGENT_NAME_PATTERN.match(name):\n                raise ValueError(\n                    f\"invalid external worker name {raw_name!r}: expected \"\n                    \"^[a-z0-9][a-z0-9._-]{1,40}$ (lower-case, 2 to 41 characters, \"\n                    \"no spaces or colons); invalid subagent name rules\"\n                )\n            if name in normalised:\n                raise ValueError(\n                    f\"duplicate external worker names {originals[name]!r} and \"\n                    f\"{raw_name!r}: both normalise to {name!r}\"\n                )\n            originals[name] = str(raw_name)\n            normalised[name] = spec\n        return normalised\n\n    @model_validator(mode=\"after\")\n    def _validate_subagent_tree(self) -> \"AppConfig\":'''\nassert anchor in s\ns=s.replace(anchor, addition, 1)\nopen(p,'w').write(s)\nprint(\"done\")\nPY"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae619a1001RRXabmCIvf5XR4",
+          "action": "shell",
+          "resources": [
+            "sed -n '1230,1245p' satella/config.py"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae6240c001ZUaQoJE0fBCscr",
+          "action": "shell",
+          "resources": [
+            "python3 - <<'PY'\np='satella/config.py'\ns=open(p).read()\nanchor='''        return self\n\n    def orphaned_subagents(self) -> tuple[str, ...]:'''\naddition='''        return self\n\n    @model_validator(mode=\"after\")\n    def _validate_external_workers_disjoint(self) -> \"AppConfig\":\n        overlap = sorted(\n            set(self.external_workers)\n            & (set(self.subagents) | set(BUILTIN_AGENT_NAMES))\n        )\n        if overlap:\n            raise ValueError(\n                \"external_workers name(s) \" + \", \".join(repr(n) for n in overlap)\n                + \" overlap/conflict/intersection with subagents or \"\n                \"BUILTIN_AGENT_NAMES (forbidden)\"\n            )\n        return self\n\n    def orphaned_subagents(self) -> tuple[str, ...]:'''\nassert anchor in s\ns=s.replace(anchor, addition, 1)\nopen(p,'w').write(s)\nprint(\"done\")\nPY"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae62a110014d5MRXLyUx99jE",
+          "action": "shell",
+          "resources": [
+            "SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/python -m pytest -q tests/test_config.py tests/test_agent_registry.py 2>&1",
+            "tail -25"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae63465001RijvCSy23mbC5H",
+          "action": "shell",
+          "resources": [
+            "sed -n '988,998p' satella/config.py"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae63fad001a5qKpspEqSQlkj",
+          "action": "shell",
+          "resources": [
+            "python3 - <<'PY'\np='satella/config.py'\ns=open(p).read()\ns=s.replace('\\\\\"\\\\\"\\\\\"', '\"\"\"')\nopen(p,'w').write(s)\nprint(\"done\")\nPY",
+            "sed -n '990,996p' satella/config.py"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae64535001M6cF7JrM57GCLf",
+          "action": "shell",
+          "resources": [
+            "SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/python -m pytest -q tests/test_config.py tests/test_agent_registry.py 2>&1",
+            "tail -20"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae6591e001L4u2liVIRY9nrq",
+          "action": "shell",
+          "resources": [
+            "SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/python - <<'PY'\nfrom pydantic import ValidationError, SecretStr\nfrom satella.config import AppConfig, ExternalWorkerSpec, TelegramConfig\nTOKEN=\"<dummy-bot-token-from-tests-test_config-py>\"\ndef cfg(**kw): return AppConfig(telegram=TelegramConfig(bot_token=SecretStr(TOKEN)), **kw)\n\n# basic\ns=ExternalWorkerSpec()\nprint(\"default\", s)\n# agent None\nprint(cfg(external_workers={\"w\": {\"agent\": None}}).external_workers)\n\n# validators\nfor kwargs,err in [\n  ({\"agent\":\"  \"}, \"empty\"),\n  ({\"agent\":\"a b\"}, \"space\"),\n  ({\"agent\":\"a\\x01b\"}, \"ctrl\"),\n]:\n    try:\n        ExternalWorkerSpec(**kwargs)\n        print(\"NO ERROR\", kwargs)\n    except ValidationError as e:\n        print(kwargs, \"->\", e.errors()[0][\"msg\"])\n\n# workdir\nfor w in [\"/abs\", \"rel\", \" /abs \"]:\n    try:\n        print(w, \"->\", ExternalWorkerSpec(workdir=w).workdir)\n    except ValidationError as e:\n        print(w, \"-> ERR\", e.errors()[0][\"msg\"])\n\n# binary\nfor b in [\"\", \"a b\", \"x\"]:\n    try:\n        print(repr(b), \"->\", ExternalWorkerSpec(binary=b).binary)\n    except ValidationError as e:\n        print(repr(b), \"-> ERR\", e.errors()[0][\"msg\"])\n\n# description\nprint(repr(ExternalWorkerSpec(description=\"  \").description))\ntry:\n    ExternalWorkerSpec(description=\"x\"*201)\nexcept ValidationError as e:\n    print(\"desc long err\")\n\n# normalise keys\nc=cfg(external_workers={\"  Foo-Bar  \": {\"binary\":\"opencode\"}})\nprint(\"keys\", list(c.external_workers))\n\n# duplicate\ntry:\n    cfg(external_workers={\"A\":{\"binary\":\"opencode\"},\"a\":{\"binary\":\"opencode\"}})\nexcept ValidationError as e:\n    print(\"dup\", e)\n\n# non-string\ntry:\n    AppConfig(telegram=TelegramConfig(bot_token=SecretStr(TOKEN)), external_workers={123:{\"binary\":\"opencode\"}})\nexcept ValidationError as e:\n    print(\"nonstr\", e.errors()[0][\"msg\"])\n\n# intersection\nfor bad in [\"web-researcher\", \"foo\"] :\n    # subagents overlap\n    pass\ntry:\n    cfg(subagents={\"dup\":{\"role\":\"leaf\"}}, external_workers={\"dup\":{\"binary\":\"opencode\"}})\n    print(\"overlap subagent NO ERROR\")\nexcept ValidationError as e:\n    print(\"overlap subagent ->\", e)\ntry:\n    cfg(external_workers={\"web-researcher\":{\"binary\":\"opencode\"}})\n    print(\"overlap builtin NO ERROR\")\nexcept ValidationError as e:\n    print(\"overlap builtin ->\", e)\nPY"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae66972001r5V5RXTYQzlRwg",
+          "action": "shell",
+          "resources": [
+            "SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/python - <<'PY'\nfrom pydantic import ValidationError, SecretStr\nfrom satella.config import AppConfig, ExternalWorkerSpec, TelegramConfig\nTOKEN=\"<dummy-bot-token-from-tests-test_config-py>\"\ndef cfg(**kw): return AppConfig(telegram=TelegramConfig(bot_token=SecretStr(TOKEN)), **kw)\n\nprint(cfg(external_workers={\"worker\": {\"agent\": None}}).external_workers)\n\nfor kwargs in [{\"agent\":\"  \"},{\"agent\":\"a b\"},{\"agent\":\"a\\x01b\"}]:\n    try:\n        ExternalWorkerSpec(**kwargs); print(\"NO ERROR\", kwargs)\n    except ValidationError as e:\n        print(kwargs, \"->\", e.errors()[0][\"msg\"])\n\nfor w in [\"/abs\", \"rel\", \" /abs \"]:\n    try: print(repr(w), \"->\", ExternalWorkerSpec(workdir=w).workdir)\n    except ValidationError as e: print(repr(w), \"-> ERR\", e.errors()[0][\"msg\"])\n\nfor b in [\"\", \"a b\", \"x\"]:\n    try: print(repr(b), \"->\", ExternalWorkerSpec(binary=b).binary)\n    except ValidationError as e: print(repr(b), \"-> ERR\", e.errors()[0][\"msg\"])\n\nprint(repr(ExternalWorkerSpec(description=\"  \").description))\ntry:\n    ExternalWorkerSpec(description=\"x\"*201)\nexcept ValidationError as e:\n    print(\"desc long err\", e.errors()[0][\"msg\"])\n\nc=cfg(external_workers={\"  Foo-Bar  \": {\"binary\":\"opencode\"}})\nprint(\"keys\", list(c.external_workers))\n\nfor dup in [({\"A\":{\"binary\":\"opencode\"},\"a\":{\"binary\":\"opencode\"}},)]:\n    try:\n        cfg(external_workers={\"A\":{\"binary\":\"opencode\"},\"a\":{\"binary\":\"opencode\"}})\n        print(\"dup NO ERROR\")\n    except ValidationError as e:\n        print(\"dup ->\", e.errors()[0][\"msg\"])\n\ntry:\n    AppConfig(telegram=TelegramConfig(bot_token=SecretStr(TOKEN)), external_workers={123:{\"binary\":\"opencode\"}})\n    print(\"nonstr NO ERROR\")\nexcept ValidationError as e:\n    print(\"nonstr ->\", e.errors()[0][\"msg\"])\n\ntry:\n    cfg(subagents={\"dup\":{\"role\":\"leaf\"}}, external_workers={\"dup\":{\"binary\":\"opencode\"}})\n    print(\"overlap subagent NO ERROR\")\nexcept ValidationError as e:\n    print(\"overlap subagent ->\", e.errors()[0][\"msg\"])\ntry:\n    cfg(external_workers={\"web-researcher\":{\"binary\":\"opencode\"}})\n    print(\"overlap builtin NO ERROR\")\nexcept ValidationError as e:\n    print(\"overlap builtin ->\", e.errors()[0][\"msg\"])\nPY"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae673d1001YixpqoBpxQ7wMJ",
+          "action": "shell",
+          "resources": [
+            "SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/python - <<'PY'\nfrom pydantic import ValidationError, SecretStr\nfrom satella.config import AppConfig, TelegramConfig\nTOKEN=\"<dummy-bot-token-from-tests-test_config-py>\"\ndef cfg(**kw): return AppConfig(telegram=TelegramConfig(bot_token=SecretStr(TOKEN)), **kw)\ntry:\n    cfg(external_workers={\"Foo\":{\"binary\":\"opencode\"},\"foo\":{\"binary\":\"opencode\"}})\n    print(\"dup NO ERROR\")\nexcept ValidationError as e:\n    print(\"dup ->\", e.errors()[0][\"msg\"])\nPY"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae68814001xgcsP3lDHGk0hn",
+          "action": "shell",
+          "resources": [
+            "SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/python -m pytest -q tests/test_index_completeness.py 2>&1",
+            "tail -15"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae696bd0010bJUPrzQg9ADJo",
+          "action": "shell",
+          "resources": [
+            "git diff --stat"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae69cbd001fRdPiw0GpEdfG9",
+          "action": "shell",
+          "resources": [
+            "git diff satella/config.py",
+            "head -200"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae6b6ff001ocm7MyU4RhAi0p",
+          "action": "shell",
+          "resources": [
+            "SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/python -m pytest -q tests/test_config.py tests/test_config_tasks.py 2>&1",
+            "tail -10"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        }
+      ],
+      "attempt": 1,
+      "priorCost": 0,
+      "priorCostKnown": true,
+      "gate": {
+        "status": "passed",
+        "checks": [
+          {
+            "name": "pytest-config",
+            "command": "SATELLA_HOME=/tmp/mission-gate-satella-home /mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.venv/bin/python -m pytest -q tests/test_config.py tests/test_index_completeness.py",
+            "status": "passed",
+            "exitCode": 0,
+            "durationMs": 480,
+            "output": "............................                                             [100%]\n28 passed in 0.14s\n/mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.venv/lib/python3.14/site-packages/pytest_asyncio/plugin.py:306: PytestDeprecationWarning: The configuration option \"asyncio_default_fixture_loop_scope\" is unset.\nThe event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to \"function\" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: \"function\", \"class\", \"module\", \"package\", \"session\". Set it to \"fixture-scope\" to keep the current behavior.\n\n  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))"
+          }
+        ],
+        "durationMs": 480,
+        "baselineStatus": "skipped"
+      }
+    },
+    {
+      "stepId": "example-and-config-tests",
+      "agent": "implementer",
+      "model": "opencode-go/beam-contributor#max",
+      "sessionID": "ses_d75193b74ffeWCYJMpVMo8g40n",
+      "status": "succeeded",
+      "text": "Что изменено:\n- `config.example.yaml`: после секции `tasks` добавлен закомментированный пример `external_workers` с двумя воркерами `orchestrator` и `postwriter` и комментарием «нужен рестарт».\n- `tests/test_config.py`: добавлен helper `_load_external_workers` и 6 тестов — валидный файл с проверкой значений/дефолтов, неизвестный ключ внутри воркера, совпадение имени с subagent/built-in, относительный `workdir`, имя с пробелом, отсутствие секции.\n\nПроверки:\n- `SATELLA_HOME=/tmp/satella-test pytest tests/test_config.py -q` → 31 passed\n- `SATELLA_HOME=/tmp/satella-test pytest tests/test_index_completeness.py -q` → 3 passed\n\n`subagents` и поведение без `external_workers` не менялись. Следующий шаг: `/verify`.",
+      "transcript": "Что изменено:\n- `config.example.yaml`: после секции `tasks` добавлен закомментированный пример `external_workers` с двумя воркерами `orchestrator` и `postwriter` и комментарием «нужен рестарт».\n- `tests/test_config.py`: добавлен helper `_load_external_workers` и 6 тестов — валидный файл с проверкой значений/дефолтов, неизвестный ключ внутри воркера, совпадение имени с subagent/built-in, относительный `workdir`, имя с пробелом, отсутствие секции.\n\nПроверки:\n- `SATELLA_HOME=/tmp/satella-test pytest tests/test_config.py -q` → 31 passed\n- `SATELLA_HOME=/tmp/satella-test pytest tests/test_index_completeness.py -q` → 3 passed\n\n`subagents` и поведение без `external_workers` не менялись. Следующий шаг: `/verify`.",
+      "tokens": {
+        "input": 52723,
+        "output": 5012,
+        "reasoning": 6090,
+        "cache": {
+          "read": 1222208,
+          "write": 0
+        }
+      },
+      "costEstimated": false,
+      "costKnown": false,
+      "startedAt": "2026-12-18T20:45:09.129Z",
+      "endedAt": "2026-12-18T20:46:56.756Z",
+      "durationMs": 107627,
+      "permissionDecisions": [
+        {
+          "requestID": "per_28ae6cc2b001rj9gQykyHOPR0e",
+          "action": "shell",
+          "resources": [
+            "find . -name \"config.example.yaml\" 2>/dev/null",
+            "echo \"---\"",
+            "find . -name \"test_config.py\" 2>/dev/null"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae6d30d0017t48EaikmS6tvp",
+          "action": "external_directory",
+          "resources": [
+            "/mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.deus/worktrees/run-20261218T202611200Z/*"
+          ],
+          "decision": "deny",
+          "reason": "paths outside the project are off-limits"
+        },
+        {
+          "requestID": "per_28ae6df3e001lOV6jU02n50EeU",
+          "action": "shell",
+          "resources": [
+            "grep -rn \"external_workers\" --include=*.py -l",
+            "head",
+            "echo \"---config---\"",
+            "grep -rn \"external_workers\" --include=*.py --include=*.yaml -l"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae6e375001Se6SZcFP7m3qZM",
+          "action": "shell",
+          "resources": [
+            "grep -n \"external_workers\" satella/config.py"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae6eab40018ZB7EH5MF38Od2",
+          "action": "shell",
+          "resources": [
+            "sed -n '960,1280p' satella/config.py"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae6f0540012F47Z3MvSW6bmc",
+          "action": "shell",
+          "resources": [
+            "grep -n \"_load_subagents\\|load_config\\|external_workers\" tests/test_config.py"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae6f56e001YOCQ8M5NsA2YRi",
+          "action": "shell",
+          "resources": [
+            "sed -n '1,120p' tests/test_config.py"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae6fbe4001jwqjkP475j897d",
+          "action": "shell",
+          "resources": [
+            "sed -n '250,490p' tests/test_config.py"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae71067001t3HcjG7ZKh4JEy",
+          "action": "shell",
+          "resources": [
+            "ls -la",
+            "echo \"---\"",
+            "find . -name \"PLAN.md\" -o -name \"SPEC.md\" 2>/dev/null",
+            "head"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae71662001tD50lzPaj1iE9j",
+          "action": "shell",
+          "resources": [
+            "sed -n '1,200p' PLAN.md"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae71f0b001hY4n1t5qddN9Vj",
+          "action": "shell",
+          "resources": [
+            "grep -n \"^\\- \\[\\s\\]\\|^\\- \\[x\\]\\|Card:\\|C[0-9]\\|## Architecture\" PLAN.md",
+            "head -60"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae723c6001dT6clerWsxbAlc",
+          "action": "shell",
+          "resources": [
+            "grep -n \"\\- \\[\" PLAN.md",
+            "head -60"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae73fb3001CH2PyDhKP9EACH",
+          "action": "shell",
+          "resources": [
+            "git log --oneline -15"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae74653001USDZfavQfTCHga",
+          "action": "shell",
+          "resources": [
+            "grep -n \"BUILTIN_AGENT_NAMES\\|_SUBAGENT_NAME_PATTERN\\|def load_config\" satella/config.py",
+            "head"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae74b96001ppDgJTF7Poy26A",
+          "action": "shell",
+          "resources": [
+            "sed -n '690,740p' satella/config.py"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae761d8001sZsrpuYMVIqXan",
+          "action": "shell",
+          "resources": [
+            "grep -rn \"external_workers\" . --include=*.py --include=*.yaml --include=*.md",
+            "grep -v \".git/\"",
+            "head -40"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae76782001AXQ4ypW460vuyy",
+          "action": "shell",
+          "resources": [
+            "grep -rn \"external_workers\\|ExternalWorkerSpec\" satella/",
+            "head -40"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae77138001gulTg0F253yvwK",
+          "action": "shell",
+          "resources": [
+            "SATELLA_HOME=/tmp/satella-test pytest tests/test_config.py -q --tb=short 2>&1",
+            "tail -20"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae7770a001Saze71Oy7ftkdg",
+          "action": "shell",
+          "resources": [
+            "which python python3",
+            "ls .venv/bin 2>/dev/null",
+            "head",
+            "find / -name pytest -type f 2>/dev/null",
+            "head"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae7a408001SYlm6c7Occ3b3v",
+          "action": "shell",
+          "resources": [
+            "SATELLA_HOME=/tmp/satella-test .venv/bin/pytest tests/test_config.py -q --tb=short 2>&1",
+            "tail -20"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae7a911001YR2RdPHuBB4yjA",
+          "action": "shell",
+          "resources": [
+            "SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/pytest tests/test_config.py -q --tb=short 2>&1",
+            "tail -20"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae7d93b001tnqzi4u8h9lQ9p",
+          "action": "shell",
+          "resources": [
+            "sed -n '1308,1380p' satella/config.py"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae7dddb001RIuGXywQY8NoWm",
+          "action": "shell",
+          "resources": [
+            "sed -n '1380,1420p' satella/config.py"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae7e27d0010o3YyX27pm4wEp",
+          "action": "shell",
+          "resources": [
+            "sed -n '1420,1450p' satella/config.py"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae82f19001KUzl8tp82X45ux",
+          "action": "shell",
+          "resources": [
+            "SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/pytest tests/test_config.py -q --tb=short 2>&1",
+            "tail -20"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae83bf50010eqHvHYrq7z42E",
+          "action": "shell",
+          "resources": [
+            "grep -n \"AGENT_NAMES\" satella/agent/roles.py",
+            "head"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae84222001oiUHR9cacbXpOc",
+          "action": "shell",
+          "resources": [
+            "sed -n '1,60p' satella/agent/roles.py"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae849d200104qO4JOFkmB4Uh",
+          "action": "shell",
+          "resources": [
+            "python -c \"import yaml; yaml.safe_load(open('config.example.yaml')); print('yaml ok')\""
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae8520e001OLrbmkxwOaQNjN",
+          "action": "external_directory",
+          "resources": [
+            "/mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.deus/worktrees/run-2026-12-18/satella2/.deus/worktrees/run-20261218T202811200Z/*"
+          ],
+          "decision": "deny",
+          "reason": "paths outside the project are off-limits"
+        },
+        {
+          "requestID": "per_28ae85611001QHniQ0J5skx5J5",
+          "action": "shell",
+          "resources": [
+            "grep -rn \"config.example\" tests/ scripts/ 2>/dev/null"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        },
+        {
+          "requestID": "per_28ae85dd9001etpZooM02L3PQf",
+          "action": "shell",
+          "resources": [
+            "SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/pytest tests/test_index_completeness.py -q --tb=short 2>&1",
+            "tail -15"
+          ],
+          "decision": "allow",
+          "reason": "default policy: allow"
+        }
+      ],
+      "attempt": 1,
+      "priorCost": 0,
+      "priorCostKnown": true,
+      "gate": {
+        "status": "passed",
+        "checks": [
+          {
+            "name": "pytest-config",
+            "command": "SATELLA_HOME=/tmp/mission-gate-satella-home /mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.venv/bin/python -m pytest -q tests/test_config.py tests/test_index_completeness.py",
+            "status": "passed",
+            "exitCode": 0,
+            "durationMs": 501,
+            "output": "..................................                                       [100%]\n34 passed in 0.15s\n/mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.venv/lib/python3.14/site-packages/pytest_asyncio/plugin.py:306: PytestDeprecationWarning: The configuration option \"asyncio_default_fixture_loop_scope\" is unset.\nThe event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to \"function\" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: \"function\", \"class\", \"module\", \"package\", \"session\". Set it to \"fixture-scope\" to keep the current behavior.\n\n  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))"
+          }
+        ],
+        "durationMs": 501,
+        "baselineStatus": "skipped"
+      }
+    },
+    {
+      "stepId": "review-changes",
+      "agent": "reviewer",
+      "model": "opencode-go/beam-contributor#max",
+      "sessionID": "ses_d751794f9ffePBCgnk62kltlAn",
+      "status": "succeeded",
+      "text": "VERDICT: pass  \nARCHITECTURE: ready\n\nTop-3 находки:\n1. `_validate_external_workers_disjoint` не запрещает имя `\"main\"` — потенциальный конфликт с системным агентом.\n2. Сообщения об ошибках в `_normalise_external_worker_names` ссылаются на «invalid subagent name rules» — косметическая несогласованность.\n3. Пример в `config.example.yaml` использует имя воркера `orchestrator`, совпадающее с названием роли — может ввести в заблуждение.\n\nЧто исправить до кода: добавить `\"main\"` в набор запрещённых имён (если карточка не ограничивает пересечения только `subagents`/`BUILTIN_AGENT_NAMES`); уточнить текст ошибок; при необходимости переименовать пример `orchestrator` в нейтральное имя.\n\nПолный отчёт (запись в `.context/plan-review-report.md` недоступна в окружении, поэтому приведён здесь):\n\n```markdown\nVERDICT: pass\nARCHITECTURE: ready\n\n# Ревью карточки 2: ExternalWorkerSpec и валидаторы\n\nПроверены файлы: `satella/config.py` (ExternalWorkerSpec, нормализация и валидаторы), `config.example.yaml` (пример секции), `tests/test_config.py` (тесты через `load_config`).\n\n## Соответствие карточке\n- `ExternalWorkerSpec` с `extra=\"forbid\"`, `frozen=True`, поля `agent`, `model`, `workdir`, `timeout_seconds`, `binary`, `description` и дефолты — реализованы.\n- Валидаторы: нормализация имени (strip/lower, паттерн, дубликаты, quoted strings), абсолютный `workdir`, непустой `binary` без пробелов, пустое `description` -> None, пустой `agent` запрещён.\n- Нормализация `external_workers` по тем же правилам, что и `subagents`.\n- Проверка пересечений с `subagents` и `BUILTIN_AGENT_NAMES` через `_validate_external_workers_disjoint`.\n- Пример в `config.example.yaml` присутствует, секция закомментирована.\n- Тесты в `tests/test_config.py` покрывают валидные значения/дефолты, unknown keys, пересечения, относительный workdir, пробел в имени, отсутствие секции.\n\n## Поведение subagents и отсутствие секции\n- `_normalise_subagent_names` и `_validate_subagent_tree` не изменены; логика subagents сохранена.\n- При отсутствии `external_workers` (None) нормализатор возвращает `{}`; `load_config` без секции даёт `external_workers == {}`.\n- `AppConfig.extra=\"ignore\"` и предупреждение о неизвестных top-level ключах не затронуты.\n\n## Scope / изменения файлов\n- Поиск по репозиторию показывает упоминания `external_workers`/`ExternalWorkerSpec` только в `satella/config.py`, `config.example.yaml`, `tests/test_config.py`.\n- Прямой `git diff` недоступен в данном окружении (нет shell), поэтому проверка «только эти файлы» выполнена косвенно через поиск символов; полное подтверждение изменённых файлов требует git status на машине разработчика.\n\n## Находки\n- [Minor] | `_validate_external_workers_disjoint` | Набор запрещённых имён не включает `\"main\"` (используется как агент в board/registry), поэтому внешний воркер с именем `main` может быть объявлен и потенциально конфликтовать. Рекомендуется добавить `\"main\"` в пересечение, если это не противоречит карточке.\n- [Minor] | `_normalise_external_worker_names` | Сообщения об ошибках ссылаются на «invalid subagent name rules», что несогласованно для external workers; косметика, на поведение не влияет.\n- [Minor] | `config.example.yaml` | Пример использует имя воркера `orchestrator`, совпадающее с названием роли; может ввести в заблуждение, хотя запрета на такое имя нет (оно не в `BUILTIN_AGENT_NAMES`).\n\n## Архитектурные допущения\n- Изменение локализовано в конфигурационном слое (ARCH-0): новых зависимостей, циклов, состояния и границ нет.\n- `ARCHITECTURE: ready` — изменение не требует обновления `ARCHITECTURE.md`/ADR.\n\n## Условия нарушения допущений\n- Если в будущем внешние воркеры будут использоваться как агенты в board/делегировании, нужно расширить набор запрещённых имён (`main`, иные системные) и, возможно, добавить валидацию `agent` override по паттерну имён.\n- Если карточка требовала проверки пересечений только с `subagents` и `BUILTIN_AGENT_NAMES`, текущая реализация соответствует; расширение на `main` — отдельное решение.\n```",
+      "transcript": "VERDICT: pass  \nARCHITECTURE: ready\n\nTop-3 находки:\n1. `_validate_external_workers_disjoint` не запрещает имя `\"main\"` — потенциальный конфликт с системным агентом.\n2. Сообщения об ошибках в `_normalise_external_worker_names` ссылаются на «invalid subagent name rules» — косметическая несогласованность.\n3. Пример в `config.example.yaml` использует имя воркера `orchestrator`, совпадающее с названием роли — может ввести в заблуждение.\n\nЧто исправить до кода: добавить `\"main\"` в набор запрещённых имён (если карточка не ограничивает пересечения только `subagents`/`BUILTIN_AGENT_NAMES`); уточнить текст ошибок; при необходимости переименовать пример `orchestrator` в нейтральное имя.\n\nПолный отчёт (запись в `.context/plan-review-report.md` недоступна в окружении, поэтому приведён здесь):\n\n```markdown\nVERDICT: pass\nARCHITECTURE: ready\n\n# Ревью карточки 2: ExternalWorkerSpec и валидаторы\n\nПроверены файлы: `satella/config.py` (ExternalWorkerSpec, нормализация и валидаторы), `config.example.yaml` (пример секции), `tests/test_config.py` (тесты через `load_config`).\n\n## Соответствие карточке\n- `ExternalWorkerSpec` с `extra=\"forbid\"`, `frozen=True`, поля `agent`, `model`, `workdir`, `timeout_seconds`, `binary`, `description` и дефолты — реализованы.\n- Валидаторы: нормализация имени (strip/lower, паттерн, дубликаты, quoted strings), абсолютный `workdir`, непустой `binary` без пробелов, пустое `description` -> None, пустой `agent` запрещён.\n- Нормализация `external_workers` по тем же правилам, что и `subagents`.\n- Проверка пересечений с `subagents` и `BUILTIN_AGENT_NAMES` через `_validate_external_workers_disjoint`.\n- Пример в `config.example.yaml` присутствует, секция закомментирована.\n- Тесты в `tests/test_config.py` покрывают валидные значения/дефолты, unknown keys, пересечения, относительный workdir, пробел в имени, отсутствие секции.\n\n## Поведение subagents и отсутствие секции\n- `_normalise_subagent_names` и `_validate_subagent_tree` не изменены; логика subagents сохранена.\n- При отсутствии `external_workers` (None) нормализатор возвращает `{}`; `load_config` без секции даёт `external_workers == {}`.\n- `AppConfig.extra=\"ignore\"` и предупреждение о неизвестных top-level ключах не затронуты.\n\n## Scope / изменения файлов\n- Поиск по репозиторию показывает упоминания `external_workers`/`ExternalWorkerSpec` только в `satella/config.py`, `config.example.yaml`, `tests/test_config.py`.\n- Прямой `git diff` недоступен в данном окружении (нет shell), поэтому проверка «только эти файлы» выполнена косвенно через поиск символов; полное подтверждение изменённых файлов требует git status на машине разработчика.\n\n## Находки\n- [Minor] | `_validate_external_workers_disjoint` | Набор запрещённых имён не включает `\"main\"` (используется как агент в board/registry), поэтому внешний воркер с именем `main` может быть объявлен и потенциально конфликтовать. Рекомендуется добавить `\"main\"` в пересечение, если это не противоречит карточке.\n- [Minor] | `_normalise_external_worker_names` | Сообщения об ошибках ссылаются на «invalid subagent name rules», что несогласованно для external workers; косметика, на поведение не влияет.\n- [Minor] | `config.example.yaml` | Пример использует имя воркера `orchestrator`, совпадающее с названием роли; может ввести в заблуждение, хотя запрета на такое имя нет (оно не в `BUILTIN_AGENT_NAMES`).\n\n## Архитектурные допущения\n- Изменение локализовано в конфигурационном слое (ARCH-0): новых зависимостей, циклов, состояния и границ нет.\n- `ARCHITECTURE: ready` — изменение не требует обновления `ARCHITECTURE.md`/ADR.\n\n## Условия нарушения допущений\n- Если в будущем внешние воркеры будут использоваться как агенты в board/делегировании, нужно расширить набор запрещённых имён (`main`, иные системные) и, возможно, добавить валидацию `agent` override по паттерну имён.\n- Если карточка требовала проверки пересечений только с `subagents` и `BUILTIN_AGENT_NAMES`, текущая реализация соответствует; расширение на `main` — отдельное решение.\n```",
+      "tokens": {
+        "input": 116402,
+        "output": 6051,
+        "reasoning": 9034,
+        "cache": {
+          "read": 1386752,
+          "write": 0
+        }
+      },
+      "costEstimated": false,
+      "costKnown": false,
+      "startedAt": "2026-12-18T20:46:57.285Z",
+      "endedAt": "2026-12-18T20:49:20.723Z",
+      "durationMs": 143438,
+      "permissionDecisions": [
+        {
+          "requestID": "per_28ae981b30017bTYQ748UjJVzj",
+          "action": "external_directory",
+          "resources": [
+            "/tmp/opencode/*"
+          ],
+          "decision": "deny",
+          "reason": "paths outside the project are off-limits"
+        }
+      ],
+      "attempt": 1,
+      "priorCost": 0,
+      "priorCostKnown": true
+    }
+  ],
+  "mission": {
+    "id": "mission-satella-external-workers-2026-12-18",
+    "schemaVersion": 1,
+    "contractVersion": 2,
+    "hash": "d1db515533c16a53678348dd1baf6e7e512589a5107a3c16594ac634e7ac6aa7"
+  },
+  "cost": 0,
+  "costKnown": false,
+  "planner": {
+    "stepId": "planner",
+    "agent": "plan",
+    "model": "opencode-go/subq-savant-1.4-free#max",
+    "sessionID": "ses_d7527d346ffefNg6MNx7oIBL9x",
+    "status": "succeeded",
+    "text": "{\"goal\":\"Добавить в satella2 поддержку конфигурации внешних воркеров external_workers: строгий ExternalWorkerSpec (agent, model, workdir, timeout_seconds, binary, description), нормализация имён и проверка пересечений с subagents и BUILTIN_AGENT_NAMES, пример в config.example.yaml и тесты загрузки через load_config.\",\"steps\":[{\"id\":\"analyze-config-and-tests\",\"agent\":\"explore\",\"mode\":\"analyze\",\"task\":\"Read-only разведка: в satella/config.py разобрать и зафиксировать с номерами строк SubagentSpec (поля, валидаторы, обработка description), нормализацию ключей subagents (field_validator mode='before': паттерн имени, quoted strings, дубли после нормализации), валидаторы AppConfig и load_config; в tests/test_config.py разобрать _load_subagents и то, как тесты грузят конфиг через load_config. Ничего не менять, только чтение. Отчёт: факты с file:line, какие точки расширения позволяют добавить external_workers тем же паттерном без изменения поведения subagents, риски.\"},{\"id\":\"implement-external-workers-config\",\"agent\":\"implementer\",\"mode\":\"change\",\"task\":\"В satella/config.py рядом с SubagentSpec добавить ExternalWorkerSpec(BaseModel, extra='forbid', frozen=True): agent: str | None = None (validator: strip, непустой, без пробелов и control-символов; None допустим — адаптер берёт имя ключа), model: str = 'opencode-go/muse-ember-1.1-free#xhigh', workdir: str = '/root' (validator: абсолютный путь), timeout_seconds: float = 3600 (gt=0, le=86400), binary: str = 'opencode' (непустой, без пробелов), description: str | None = None (≤200, пустая строка → None, как у SubagentSpec). Нормализовать ключи external_workers по тем же правилам, что subagents (паттерн имени, quoted strings, дубли после нормализации), не меняя поведение subagents. Добавить в AppConfig external_workers: dict[str, ExternalWorkerSpec] = Field(default_factory=dict) рядом с subagents и validator, запрещающий пересечение имён с subagents и BUILTIN_AGENT_NAMES (ValueError с понятным сообщением).\"},{\"id\":\"example-and-config-tests\",\"agent\":\"implementer\",\"mode\":\"change\",\"task\":\"В config.example.yaml после секции subagents/tasks добавить закомментированный пример двух воркеров (orchestrator, postwriter) с комментарием «нужен рестарт». В tests/test_config.py по образцу _load_subagents добавить тесты, грузящие конфиг именно из файла через load_config: валидный файл → значения и дефолты в config.external_workers; неизвестный ключ внутри воркера → ошибка загрузки; имя совпало с subagents или built-in → ошибка; относительный workdir → ошибка; имя с пробелом → ошибка. Не менять subagents и поведение без секции external_workers.\"},{\"id\":\"review-changes\",\"agent\":\"reviewer\",\"mode\":\"analyze\",\"task\":\"Ревью без правок: сверить изменения с карточкой 2 (ExternalWorkerSpec и его валидаторы, нормализация external_workers, пересечения с subagents/BUILTIN_AGENT_NAMES, пример в config.example.yaml, тесты через load_config), проверить что поведение subagents и загрузка конфига без секции external_workers не изменились, что нет scope creep и правок вне satella/config.py, config.example.yaml, tests/test_config.py. Дать вердикт: находки [Critical]/[Major]/[Minor] или подтверждение готовности.\"}]}",
+    "transcript": "{\"goal\":\"Добавить в satella2 поддержку конфигурации внешних воркеров external_workers: строгий ExternalWorkerSpec (agent, model, workdir, timeout_seconds, binary, description), нормализация имён и проверка пересечений с subagents и BUILTIN_AGENT_NAMES, пример в config.example.yaml и тесты загрузки через load_config.\",\"steps\":[{\"id\":\"analyze-config-and-tests\",\"agent\":\"explore\",\"mode\":\"analyze\",\"task\":\"Read-only разведка: в satella/config.py разобрать и зафиксировать с номерами строк SubagentSpec (поля, валидаторы, обработка description), нормализацию ключей subagents (field_validator mode='before': паттерн имени, quoted strings, дубли после нормализации), валидаторы AppConfig и load_config; в tests/test_config.py разобрать _load_subagents и то, как тесты грузят конфиг через load_config. Ничего не менять, только чтение. Отчёт: факты с file:line, какие точки расширения позволяют добавить external_workers тем же паттерном без изменения поведения subagents, риски.\"},{\"id\":\"implement-external-workers-config\",\"agent\":\"implementer\",\"mode\":\"change\",\"task\":\"В satella/config.py рядом с SubagentSpec добавить ExternalWorkerSpec(BaseModel, extra='forbid', frozen=True): agent: str | None = None (validator: strip, непустой, без пробелов и control-символов; None допустим — адаптер берёт имя ключа), model: str = 'opencode-go/muse-ember-1.1-free#xhigh', workdir: str = '/root' (validator: абсолютный путь), timeout_seconds: float = 3600 (gt=0, le=86400), binary: str = 'opencode' (непустой, без пробелов), description: str | None = None (≤200, пустая строка → None, как у SubagentSpec). Нормализовать ключи external_workers по тем же правилам, что subagents (паттерн имени, quoted strings, дубли после нормализации), не меняя поведение subagents. Добавить в AppConfig external_workers: dict[str, ExternalWorkerSpec] = Field(default_factory=dict) рядом с subagents и validator, запрещающий пересечение имён с subagents и BUILTIN_AGENT_NAMES (ValueError с понятным сообщением).\"},{\"id\":\"example-and-config-tests\",\"agent\":\"implementer\",\"mode\":\"change\",\"task\":\"В config.example.yaml после секции subagents/tasks добавить закомментированный пример двух воркеров (orchestrator, postwriter) с комментарием «нужен рестарт». В tests/test_config.py по образцу _load_subagents добавить тесты, грузящие конфиг именно из файла через load_config: валидный файл → значения и дефолты в config.external_workers; неизвестный ключ внутри воркера → ошибка загрузки; имя совпало с subagents или built-in → ошибка; относительный workdir → ошибка; имя с пробелом → ошибка. Не менять subagents и поведение без секции external_workers.\"},{\"id\":\"review-changes\",\"agent\":\"reviewer\",\"mode\":\"analyze\",\"task\":\"Ревью без правок: сверить изменения с карточкой 2 (ExternalWorkerSpec и его валидаторы, нормализация external_workers, пересечения с subagents/BUILTIN_AGENT_NAMES, пример в config.example.yaml, тесты через load_config), проверить что поведение subagents и загрузка конфига без секции external_workers не изменились, что нет scope creep и правок вне satella/config.py, config.example.yaml, tests/test_config.py. Дать вердикт: находки [Critical]/[Major]/[Minor] или подтверждение готовности.\"}]}",
+    "tokens": {
+      "input": 46781,
+      "output": 1210,
+      "reasoning": 5055,
+      "cache": {
+        "read": 24704,
+        "write": 0
+      }
+    },
+    "costEstimated": false,
+    "costKnown": false,
+    "startedAt": "2026-12-18T20:29:12.757Z",
+    "endedAt": "2026-12-18T20:30:34.576Z",
+    "durationMs": 81819,
+    "permissionDecisions": [],
+    "attempt": 1,
+    "priorCost": 0,
+    "priorCostKnown": true
+  },
+  "plan": [
+    {
+      "id": "analyze-config-and-tests",
+      "agent": "explore",
+      "mode": "analyze",
+      "task": "Read-only разведка: в satella/config.py разобрать и зафиксировать с номерами строк SubagentSpec (поля, валидаторы, обработка description), нормализацию ключей subagents (field_validator mode='before': паттерн имени, quoted strings, дубли после нормализации), валидаторы AppConfig и load_config; в tests/test_config.py разобрать _load_subagents и то, как тесты грузят конфиг через load_config. Ничего не менять, только чтение. Отчёт: факты с file:line, какие точки расширения позволяют добавить external_workers тем же паттерном без изменения поведения subagents, риски."
+    },
+    {
+      "id": "implement-external-workers-config",
+      "agent": "implementer",
+      "mode": "change",
+      "task": "В satella/config.py рядом с SubagentSpec добавить ExternalWorkerSpec(BaseModel, extra='forbid', frozen=True): agent: str | None = None (validator: strip, непустой, без пробелов и control-символов; None допустим — адаптер берёт имя ключа), model: str = 'opencode-go/muse-ember-1.1-free#xhigh', workdir: str = '/root' (validator: абсолютный путь), timeout_seconds: float = 3600 (gt=0, le=86400), binary: str = 'opencode' (непустой, без пробелов), description: str | None = None (≤200, пустая строка → None, как у SubagentSpec). Нормализовать ключи external_workers по тем же правилам, что subagents (паттерн имени, quoted strings, дубли после нормализации), не меняя поведение subagents. Добавить в AppConfig external_workers: dict[str, ExternalWorkerSpec] = Field(default_factory=dict) рядом с subagents и validator, запрещающий пересечение имён с subagents и BUILTIN_AGENT_NAMES (ValueError с понятным сообщением)."
+    },
+    {
+      "id": "example-and-config-tests",
+      "agent": "implementer",
+      "mode": "change",
+      "task": "В config.example.yaml после секции subagents/tasks добавить закомментированный пример двух воркеров (orchestrator, postwriter) с комментарием «нужен рестарт». В tests/test_config.py по образцу _load_subagents добавить тесты, грузящие конфиг именно из файла через load_config: валидный файл → значения и дефолты в config.external_workers; неизвестный ключ внутри воркера → ошибка загрузки; имя совпало с subagents или built-in → ошибка; относительный workdir → ошибка; имя с пробелом → ошибка. Не менять subagents и поведение без секции external_workers."
+    },
+    {
+      "id": "review-changes",
+      "agent": "reviewer",
+      "mode": "analyze",
+      "task": "Ревью без правок: сверить изменения с карточкой 2 (ExternalWorkerSpec и его валидаторы, нормализация external_workers, пересечения с subagents/BUILTIN_AGENT_NAMES, пример в config.example.yaml, тесты через load_config), проверить что поведение subagents и загрузка конфига без секции external_workers не изменились, что нет scope creep и правок вне satella/config.py, config.example.yaml, tests/test_config.py. Дать вердикт: находки [Critical]/[Major]/[Minor] или подтверждение готовности."
+    }
+  ],
+  "baseline": {
+    "status": "skipped",
+    "checks": [],
+    "durationMs": 0,
+    "warnings": [
+      "baseline is unavailable for this checkpoint; checks are strict"
+    ]
+  },
+  "apply": {
+    "status": "merged",
+    "branch": "deus/run-20261218T202811200Z",
+    "commit": "3a58f67",
+    "mergeCommand": "git -C \"/mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2\" merge --no-ff deus/run-20261218T202811200Z"
+  }
+}

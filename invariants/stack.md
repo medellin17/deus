@@ -11,9 +11,12 @@
 - **Rule:** `stepModels` and model profiles are not applied to dynamic `auto`/`--from-plan` steps in this stage; frontmatter and run fallback remain.
   **Why:** Dynamic step ids are not known before the first session, and the SPEC defers per-step models for these modes.
   **Check:** `model.test.ts` and `cli-model.test.ts`.
-- **Rule:** Every real `StepExecution` records the actual model used, and artifacts/summary render it.
+- **Rule:** Every real `StepExecution` records the actual model used, including failed/interrupted attempts, and artifacts/summary render it.
   **Why:** Cost and session evidence must identify the model that actually ran, not only the run fallback.
-  **Check:** `executor.test.ts` and `pipeline.test.ts` artifact assertions.
+  **Check:** `executor.test.ts` ("interrupts and removes the session when the step throws" asserts `result.model`) and `pipeline.test.ts` artifact assertions.
+- **Rule:** An explicit `--model` on a pipeline run is persisted as `modelExplicit: true` in `run.json`; a resume without the flag takes the run model from the checkpoint (`state.model`) and keeps `modelExplicit: true`, so the stored pin still resolves as the explicit step model over agent frontmatter; a new explicit `--model` on resume replaces the pin and keeps the flag, and a legacy checkpoint without the field adopts it when the flag is passed. `missionResumeCommand` includes `--model <pin>` for such a run.
+  **Why:** A printed mission `waiting` resume command must not silently drop the operator's model pin to the agent frontmatter or run fallback.
+  **Check:** `pipeline.test.ts` ("persists an explicit model pin and renders it in the mission resume command"), `model.test.ts` (explicit model wins over agent frontmatter) and `cli-mission.test.ts` ("builds a waiting resume command with approval and quoted mission path").
 
 ## Orchestration C1 — stack roles
 

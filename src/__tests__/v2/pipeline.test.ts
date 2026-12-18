@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 
+import { missionResumeCommand } from "../../v2/cli.ts";
 import {
   loadMissionContract,
   readApprovalFile,
@@ -208,6 +209,51 @@ void describe("runPipeline", () => {
     assert.deepEqual(secondExecutor.calls, ["two"]);
     assert.equal(second.state.steps[0].text, "out-one");
     assert.equal(second.state.steps[1].text, "retry-two");
+  });
+
+  void it("persists an explicit model pin and renders it in the mission resume command", async () => {
+    const steps: PipelineStepDef[] = [{ id: "one", agent: "a", task: "First" }];
+    const pin = "opencode-go/subq-savant-1.4-free#max";
+    const options = baseOptions(steps, new FakeExecutor((input) => ok(input, "out")), {
+      model: pin,
+      modelExplicit: true,
+    });
+
+    const first = await runPipeline(options);
+
+    assert.equal(first.state.status, "succeeded");
+    assert.equal(first.state.modelExplicit, true);
+    const persisted = loadRunState(options.projectDir, options.runId);
+    assert.equal(persisted.modelExplicit, true);
+    const command = missionResumeCommand({ ...persisted, status: "waiting" });
+    assert.ok(command.includes(`--model '${pin}'`), command);
+
+    // Resume without the flag keeps the stored pin.
+    const { modelExplicit: _explicit, ...withoutFlag } = options;
+    const kept = await runPipeline({
+      ...withoutFlag,
+      executor: new FakeExecutor((input) => ok(input, "again")),
+      resume: { ...persisted, status: "waiting", steps: [] },
+    });
+    assert.equal(kept.state.model, pin);
+    assert.equal(kept.state.modelExplicit, true);
+    assert.ok(
+      missionResumeCommand({ ...kept.state, status: "waiting" }).includes(
+        `--model '${pin}'`,
+      ),
+    );
+
+    // A legacy checkpoint without the field adopts it when the flag is passed.
+    const legacy = { ...persisted };
+    delete legacy.modelExplicit;
+    const adopted = await runPipeline({
+      ...options,
+      model: "opencode-go/beam-contributor#max",
+      executor: new FakeExecutor((input) => ok(input, "adopted")),
+      resume: { ...legacy, status: "waiting", steps: [] },
+    });
+    assert.equal(adopted.state.model, "opencode-go/beam-contributor#max");
+    assert.equal(adopted.state.modelExplicit, true);
   });
 
   void it("stops when the cost limit is exceeded", async () => {

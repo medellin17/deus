@@ -130,6 +130,15 @@ void describe("resolveStepModel", () => {
       "provider/cli#max",
     );
     assert.equal(
+      resolveStepModel({
+        step: step(),
+        registry,
+        fallback: "provider/run#low",
+        explicitModel: "provider/cli#max",
+      }),
+      "provider/cli#max",
+    );
+    assert.equal(
       resolveStepModel({ ...base, stepModels: { implement: "provider/config#high" } }),
       "provider/config#high",
     );

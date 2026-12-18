@@ -3296,6 +3296,7 @@ async function main(): Promise<void> {
           baseCommit,
           baseBranch,
           model,
+          modelExplicit,
           timeoutMs: timeoutSeconds * 1000,
           maxCost,
           checks,

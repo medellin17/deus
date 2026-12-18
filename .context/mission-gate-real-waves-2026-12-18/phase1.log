@@ -1,0 +1,13 @@
+worktree: /mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.deus/worktrees/run-20261218T202811200Z (base c371c0d)
+run waiting: run-20261218T202811200Z
+
+run:      run-20261218T202811200Z
+status:   waiting
+pipeline: auto
+model:    opencode-go/subq-savant-1.4-free#max
+workdir:  /mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.deus/worktrees/run-20261218T202811200Z
+cost:     ~$0.0000
+mission:  mission-satella-external-workers-2026-12-18 v0 (a8e0e7fa5f3c)
+resume:   '/home/medellin17/.local/share/mise/installs/node/26.13.1/bin/node' --import tsx '/mnt/disk-e/vibecoding/Project-Systems/deus/src/v2/cli.ts' --cwd '/mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2' --pipeline auto --resume 'run-20261218T202811200Z' --mission '/mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.deus/missions/mission-satella-external-workers-2026-12-18/mission.json' --approve-mission
+artifacts: /mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.deus/runs/run-20261218T202811200Z
+error:    mission gate: unapproved mission "mission-satella-external-workers-2026-12-18" (current hash a8e0e7fa); resume with --approve-mission

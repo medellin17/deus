@@ -509,6 +509,7 @@ export class SessionExecutor implements Executor {
       return {
         stepId: input.step.id,
         agent: input.step.agent,
+        model,
         sessionID,
         status: "failed",
         text: "",

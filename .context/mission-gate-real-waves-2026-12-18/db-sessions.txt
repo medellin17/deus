@@ -1,0 +1,36 @@
+# db-sessions: read-only SQL snapshots of OpenCode session_v2 for run-20261218T202811200Z
+# DB: $HOME/.local/share/opencode/opencode.db (sqlite3 URI mode=ro); schema: db-schema.txt
+
+## phase 1 (unapproved, exit 2) — 0 sessions for runId
+# 2026-12-18T20:28:30Z runId=run-20261218T202811200Z (phase 1 immediately after exit 2, before any resume)
+--- count for runId
+0
+--- rows for runId
+--- control: latest deus-v2 titles (pattern non-empty)
+ses_d7540a125ffdvS0uRPT157IZj3|[deus-v2] smoke · smoke|build|{"id":"subq-savant-1.4-free","providerID":"opencode-go","variant":"xhigh"}
+ses_d75607a3dffeba7J6hQ1SWnUSQ|[deus-v2] smoke · smoke|build|{"id":"iceman-free","providerID":"opencode"}
+
+## phase 2 (approve v1, blocker) — 3 sessions (planner + analyze x2)
+# 2026-12-18T20:38:37Z runId=run-20261218T202811200Z after phase 2 (approve v1, blocker at first change)
+--- count for runId
+3
+--- rows for runId
+ses_d7527d346ffefNg6MNx7oIBL9x|[deus-v2] run-20261218T202811200Z · planner|plan|{"id":"subq-savant-1.4-free","providerID":"opencode-go","variant":"max"}|1797625752763
+ses_d75269380ffeWpH9MLHFvaLoef|[deus-v2] run-20261218T202811200Z · analyze-config-and-tests|explore|{"id":"subq-savant-1.4-free","providerID":"opencode-go","variant":"max"}|1797625834625
+ses_d7521d55affe8eWhHTX172buzK|[deus-v2] run-20261218T202811200Z · analyze-config-and-tests|explore|{"id":"subq-savant-1.4-free","providerID":"opencode-go","variant":"max"}|1797626145447
+
+## phase 3 (approve v2, succeeded) — 6 sessions total (3 subq + 3 beam)
+# 2026-12-18T20:49:40Z runId=run-20261218T202811200Z after phase 3 (v2 approved, change ran, succeeded+merged)
+--- count for runId
+6
+--- rows for runId
+ses_d7527d346ffefNg6MNx7oIBL9x|[deus-v2] run-20261218T202811200Z · planner|plan|{"id":"subq-savant-1.4-free","providerID":"opencode-go","variant":"max"}|1797625752763
+ses_d75269380ffeWpH9MLHFvaLoef|[deus-v2] run-20261218T202811200Z · analyze-config-and-tests|explore|{"id":"subq-savant-1.4-free","providerID":"opencode-go","variant":"max"}|1797625834625
+ses_d7521d55affe8eWhHTX172buzK|[deus-v2] run-20261218T202811200Z · analyze-config-and-tests|explore|{"id":"subq-savant-1.4-free","providerID":"opencode-go","variant":"max"}|1797626145447
+ses_d751e25a3ffekzZOcUXsJWAWXy|[deus-v2] run-20261218T202811200Z · implement-external-workers-config|implementer|{"id":"beam-contributor","providerID":"opencode-go","variant":"max"}|1797626387038
+ses_d75193b74ffeWCYJMpVMo8g40n|[deus-v2] run-20261218T202811200Z · example-and-config-tests|implementer|{"id":"beam-contributor","providerID":"opencode-go","variant":"max"}|1797626709133
+ses_d751794f9ffePBCgnk62kltlAn|[deus-v2] run-20261218T202811200Z · review-changes|reviewer|{"id":"beam-contributor","providerID":"opencode-go","variant":"max"}|1797626817288
+
+## C6 live-after fresh run (bugfix-live-after) — 0 sessions for run-20261218T205130389Z
+$ sqlite3 "file:/home/medellin17/.local/share/opencode/opencode.db?mode=ro" "SELECT COUNT(*) FROM session_v2 WHERE title LIKE '[deus-v2] run-20261218T205130389Z%';"
+0

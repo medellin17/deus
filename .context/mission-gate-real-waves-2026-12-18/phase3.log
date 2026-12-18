@@ -1,0 +1,311 @@
+resuming run-20261218T202811200Z from 1 recorded step(s)
+agent "explore" has no entry in .opencode/agents; workspace and budget are not applied
+agent "implementer" has no entry in .opencode/agents; workspace and budget are not applied
+agent "reviewer" has no entry in .opencode/agents; workspace and budget are not applied
+[1] analyze-config-and-tests — already completed
+[2] implement-external-workers-config (implementer) ...
+permission allow: shell python -c "from pydantic import ValidationError; print(ValidationError.__mro__)" (default policy: allow)
+permission allow: shell find / -name "pydantic" -type d 2>/dev/null head ls (default policy: allow)
+permission allow: shell which python python3 pytest find / -path '*bin/python*' -type f 2>/dev/null head -20 (default policy: allow)
+permission allow: shell /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/python -c "import pydantic; print(pydantic.VERSION); from pydantic import ValidationError; print(ValidationError.__mro__)" (default policy: allow)
+permission allow: shell SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/python -m pytest -q tests/test_config.py 2>&1 tail -20 (default policy: allow)
+permission allow: shell sed -n '1148,1176p' satella/config.py (default policy: allow)
+permission allow: shell python3 - <<'PY'
+import re
+p='satella/config.py'
+s=open(p).read()
+anchor='''        return normalised
+
+    @model_validator(mode="after")
+    def _validate_subagent_tree(self) -> "AppConfig":'''
+addition='''        return normalised
+
+    @field_validator("external_workers", mode="before")
+    @classmethod
+    def _normalise_external_worker_names(cls, value: Any) -> Any:
+        """Normalise declared external worker names by the same rules as subagents.
+
+        The same pattern, quoted-string requirement and duplicate detection apply, so
+        an owner cannot end up with a dead line that differs only by case.
+        """
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            return value
+        normalised: dict[str, Any] = {}
+        originals: dict[str, str] = {}
+        for raw_name, spec in value.items():
+            if not isinstance(raw_name, str):
+                raise ValueError(
+                    f"invalid external worker name {raw_name!r} "
+                    f"({type(raw_name).__name__}): names must be quoted strings — "
+                    "YAML reads `123` as an int and `on` as a bool; "
+                    "invalid subagent name rules"
+                )
+            name = raw_name.strip().lower()
+            if not _SUBAGENT_NAME_PATTERN.match(name):
+                raise ValueError(
+                    f"invalid external worker name {raw_name!r}: expected "
+                    "^[a-z0-9][a-z0-9._-]{1,40}$ (lower-case, 2 to 41 characters, "
+                    "no spaces or colons); invalid subagent name rules"
+                )
+            if name in normalised:
+                raise ValueError(
+                    f"duplicate external worker names {originals[name]!r} and "
+                    f"{raw_name!r}: both normalise to {name!r}"
+                )
+            originals[name] = str(raw_name)
+            normalised[name] = spec
+        return normalised
+
+    @model_validator(mode="after")
+    def _validate_subagent_tree(self) -> "AppConfig":'''
+assert anchor in s
+s=s.replace(anchor, addition, 1)
+open(p,'w').write(s)
+print("done")
+PY (default policy: allow)
+permission allow: shell sed -n '1230,1245p' satella/config.py (default policy: allow)
+permission allow: shell python3 - <<'PY'
+p='satella/config.py'
+s=open(p).read()
+anchor='''        return self
+
+    def orphaned_subagents(self) -> tuple[str, ...]:'''
+addition='''        return self
+
+    @model_validator(mode="after")
+    def _validate_external_workers_disjoint(self) -> "AppConfig":
+        overlap = sorted(
+            set(self.external_workers)
+            & (set(self.subagents) | set(BUILTIN_AGENT_NAMES))
+        )
+        if overlap:
+            raise ValueError(
+                "external_workers name(s) " + ", ".join(repr(n) for n in overlap)
+                + " overlap/conflict/intersection with subagents or "
+                "BUILTIN_AGENT_NAMES (forbidden)"
+            )
+        return self
+
+    def orphaned_subagents(self) -> tuple[str, ...]:'''
+assert anchor in s
+s=s.replace(anchor, addition, 1)
+open(p,'w').write(s)
+print("done")
+PY (default policy: allow)
+permission allow: shell SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/python -m pytest -q tests/test_config.py tests/test_agent_registry.py 2>&1 tail -25 (default policy: allow)
+permission allow: shell sed -n '988,998p' satella/config.py (default policy: allow)
+permission allow: shell python3 - <<'PY'
+p='satella/config.py'
+s=open(p).read()
+s=s.replace('\\"\\"\\"', '"""')
+open(p,'w').write(s)
+print("done")
+PY sed -n '990,996p' satella/config.py (default policy: allow)
+permission allow: shell SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/python -m pytest -q tests/test_config.py tests/test_agent_registry.py 2>&1 tail -20 (default policy: allow)
+permission allow: shell SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/python - <<'PY'
+from pydantic import ValidationError, SecretStr
+from satella.config import AppConfig, ExternalWorkerSpec, TelegramConfig
+TOKEN="<dummy-bot-token-from-tests-test_config-py>"
+def cfg(**kw): return AppConfig(telegram=TelegramConfig(bot_token=SecretStr(TOKEN)), **kw)
+
+# basic
+s=ExternalWorkerSpec()
+print("default", s)
+# agent None
+print(cfg(external_workers={"w": {"agent": None}}).external_workers)
+
+# validators
+for kwargs,err in [
+  ({"agent":"  "}, "empty"),
+  ({"agent":"a b"}, "space"),
+  ({"agent":"a\x01b"}, "ctrl"),
+]:
+    try:
+        ExternalWorkerSpec(**kwargs)
+        print("NO ERROR", kwargs)
+    except ValidationError as e:
+        print(kwargs, "->", e.errors()[0]["msg"])
+
+# workdir
+for w in ["/abs", "rel", " /abs "]:
+    try:
+        print(w, "->", ExternalWorkerSpec(workdir=w).workdir)
+    except ValidationError as e:
+        print(w, "-> ERR", e.errors()[0]["msg"])
+
+# binary
+for b in ["", "a b", "x"]:
+    try:
+        print(repr(b), "->", ExternalWorkerSpec(binary=b).binary)
+    except ValidationError as e:
+        print(repr(b), "-> ERR", e.errors()[0]["msg"])
+
+# description
+print(repr(ExternalWorkerSpec(description="  ").description))
+try:
+    ExternalWorkerSpec(description="x"*201)
+except ValidationError as e:
+    print("desc long err")
+
+# normalise keys
+c=cfg(external_workers={"  Foo-Bar  ": {"binary":"opencode"}})
+print("keys", list(c.external_workers))
+
+# duplicate
+try:
+    cfg(external_workers={"A":{"binary":"opencode"},"a":{"binary":"opencode"}})
+except ValidationError as e:
+    print("dup", e)
+
+# non-string
+try:
+    AppConfig(telegram=TelegramConfig(bot_token=SecretStr(TOKEN)), external_workers={123:{"binary":"opencode"}})
+except ValidationError as e:
+    print("nonstr", e.errors()[0]["msg"])
+
+# intersection
+for bad in ["web-researcher", "foo"] :
+    # subagents overlap
+    pass
+try:
+    cfg(subagents={"dup":{"role":"leaf"}}, external_workers={"dup":{"binary":"opencode"}})
+    print("overlap subagent NO ERROR")
+except ValidationError as e:
+    print("overlap subagent ->", e)
+try:
+    cfg(external_workers={"web-researcher":{"binary":"opencode"}})
+    print("overlap builtin NO ERROR")
+except ValidationError as e:
+    print("overlap builtin ->", e)
+PY (default policy: allow)
+permission allow: shell SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/python - <<'PY'
+from pydantic import ValidationError, SecretStr
+from satella.config import AppConfig, ExternalWorkerSpec, TelegramConfig
+TOKEN="<dummy-bot-token-from-tests-test_config-py>"
+def cfg(**kw): return AppConfig(telegram=TelegramConfig(bot_token=SecretStr(TOKEN)), **kw)
+
+print(cfg(external_workers={"worker": {"agent": None}}).external_workers)
+
+for kwargs in [{"agent":"  "},{"agent":"a b"},{"agent":"a\x01b"}]:
+    try:
+        ExternalWorkerSpec(**kwargs); print("NO ERROR", kwargs)
+    except ValidationError as e:
+        print(kwargs, "->", e.errors()[0]["msg"])
+
+for w in ["/abs", "rel", " /abs "]:
+    try: print(repr(w), "->", ExternalWorkerSpec(workdir=w).workdir)
+    except ValidationError as e: print(repr(w), "-> ERR", e.errors()[0]["msg"])
+
+for b in ["", "a b", "x"]:
+    try: print(repr(b), "->", ExternalWorkerSpec(binary=b).binary)
+    except ValidationError as e: print(repr(b), "-> ERR", e.errors()[0]["msg"])
+
+print(repr(ExternalWorkerSpec(description="  ").description))
+try:
+    ExternalWorkerSpec(description="x"*201)
+except ValidationError as e:
+    print("desc long err", e.errors()[0]["msg"])
+
+c=cfg(external_workers={"  Foo-Bar  ": {"binary":"opencode"}})
+print("keys", list(c.external_workers))
+
+for dup in [({"A":{"binary":"opencode"},"a":{"binary":"opencode"}},)]:
+    try:
+        cfg(external_workers={"A":{"binary":"opencode"},"a":{"binary":"opencode"}})
+        print("dup NO ERROR")
+    except ValidationError as e:
+        print("dup ->", e.errors()[0]["msg"])
+
+try:
+    AppConfig(telegram=TelegramConfig(bot_token=SecretStr(TOKEN)), external_workers={123:{"binary":"opencode"}})
+    print("nonstr NO ERROR")
+except ValidationError as e:
+    print("nonstr ->", e.errors()[0]["msg"])
+
+try:
+    cfg(subagents={"dup":{"role":"leaf"}}, external_workers={"dup":{"binary":"opencode"}})
+    print("overlap subagent NO ERROR")
+except ValidationError as e:
+    print("overlap subagent ->", e.errors()[0]["msg"])
+try:
+    cfg(external_workers={"web-researcher":{"binary":"opencode"}})
+    print("overlap builtin NO ERROR")
+except ValidationError as e:
+    print("overlap builtin ->", e.errors()[0]["msg"])
+PY (default policy: allow)
+permission allow: shell SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/python - <<'PY'
+from pydantic import ValidationError, SecretStr
+from satella.config import AppConfig, TelegramConfig
+TOKEN="<dummy-bot-token-from-tests-test_config-py>"
+def cfg(**kw): return AppConfig(telegram=TelegramConfig(bot_token=SecretStr(TOKEN)), **kw)
+try:
+    cfg(external_workers={"Foo":{"binary":"opencode"},"foo":{"binary":"opencode"}})
+    print("dup NO ERROR")
+except ValidationError as e:
+    print("dup ->", e.errors()[0]["msg"])
+PY (default policy: allow)
+permission allow: shell SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/python -m pytest -q tests/test_index_completeness.py 2>&1 tail -15 (default policy: allow)
+permission allow: shell git diff --stat (default policy: allow)
+permission allow: shell git diff satella/config.py head -200 (default policy: allow)
+permission allow: shell SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/python -m pytest -q tests/test_config.py tests/test_config_tasks.py 2>&1 tail -10 (default policy: allow)
+cost is unknown for opencode-go/beam-contributor#max: no usable reported cost or model price
+[2] implement-external-workers-config — checks (attempt 1) ...
+[2] implement-external-workers-config — checks passed (0s)
+[2] implement-external-workers-config — ok (5m 22s, unknown)
+[3] example-and-config-tests (implementer) ...
+permission allow: shell find . -name "config.example.yaml" 2>/dev/null echo "---" find . -name "test_config.py" 2>/dev/null (default policy: allow)
+permission deny: external_directory /mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.deus/worktrees/run-20261218T202611200Z/* (paths outside the project are off-limits)
+permission allow: shell grep -rn "external_workers" --include=*.py -l head echo "---config---" grep -rn "external_workers" --include=*.py --include=*.yaml -l (default policy: allow)
+permission allow: shell grep -n "external_workers" satella/config.py (default policy: allow)
+permission allow: shell sed -n '960,1280p' satella/config.py (default policy: allow)
+permission allow: shell grep -n "_load_subagents\|load_config\|external_workers" tests/test_config.py (default policy: allow)
+permission allow: shell sed -n '1,120p' tests/test_config.py (default policy: allow)
+permission allow: shell sed -n '250,490p' tests/test_config.py (default policy: allow)
+permission allow: shell ls -la echo "---" find . -name "PLAN.md" -o -name "SPEC.md" 2>/dev/null head (default policy: allow)
+permission allow: shell sed -n '1,200p' PLAN.md (default policy: allow)
+permission allow: shell grep -n "^\- \[\s\]\|^\- \[x\]\|Card:\|C[0-9]\|## Architecture" PLAN.md head -60 (default policy: allow)
+permission allow: shell grep -n "\- \[" PLAN.md head -60 (default policy: allow)
+permission allow: shell git log --oneline -15 (default policy: allow)
+permission allow: shell grep -n "BUILTIN_AGENT_NAMES\|_SUBAGENT_NAME_PATTERN\|def load_config" satella/config.py head (default policy: allow)
+permission allow: shell sed -n '690,740p' satella/config.py (default policy: allow)
+permission allow: shell grep -rn "external_workers" . --include=*.py --include=*.yaml --include=*.md grep -v ".git/" head -40 (default policy: allow)
+permission allow: shell grep -rn "external_workers\|ExternalWorkerSpec" satella/ head -40 (default policy: allow)
+permission allow: shell SATELLA_HOME=/tmp/satella-test pytest tests/test_config.py -q --tb=short 2>&1 tail -20 (default policy: allow)
+permission allow: shell which python python3 ls .venv/bin 2>/dev/null head find / -name pytest -type f 2>/dev/null head (default policy: allow)
+permission allow: shell SATELLA_HOME=/tmp/satella-test .venv/bin/pytest tests/test_config.py -q --tb=short 2>&1 tail -20 (default policy: allow)
+permission allow: shell SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/pytest tests/test_config.py -q --tb=short 2>&1 tail -20 (default policy: allow)
+permission allow: shell sed -n '1308,1380p' satella/config.py (default policy: allow)
+permission allow: shell sed -n '1380,1420p' satella/config.py (default policy: allow)
+permission allow: shell sed -n '1420,1450p' satella/config.py (default policy: allow)
+permission allow: shell SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/pytest tests/test_config.py -q --tb=short 2>&1 tail -20 (default policy: allow)
+permission allow: shell grep -n "AGENT_NAMES" satella/agent/roles.py head (default policy: allow)
+permission allow: shell sed -n '1,60p' satella/agent/roles.py (default policy: allow)
+permission allow: shell python -c "import yaml; yaml.safe_load(open('config.example.yaml')); print('yaml ok')" (default policy: allow)
+permission deny: external_directory /mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.deus/worktrees/run-2026-12-18/satella2/.deus/worktrees/run-20261218T202811200Z/* (paths outside the project are off-limits)
+permission allow: shell grep -rn "config.example" tests/ scripts/ 2>/dev/null (default policy: allow)
+permission allow: shell SATELLA_HOME=/tmp/satella-test /mnt/disk-e/vibecoding/Project-Systems/satella2/.venv/bin/pytest tests/test_index_completeness.py -q --tb=short 2>&1 tail -15 (default policy: allow)
+cost is unknown for opencode-go/beam-contributor#max: no usable reported cost or model price
+[3] example-and-config-tests — checks (attempt 1) ...
+[3] example-and-config-tests — checks passed (1s)
+[3] example-and-config-tests — ok (1m 48s, unknown)
+[4] review-changes (reviewer) ...
+permission deny: external_directory /tmp/opencode/* (paths outside the project are off-limits)
+cost is unknown for opencode-go/beam-contributor#max: no usable reported cost or model price
+[4] review-changes — ok (2m 23s, unknown)
+run succeeded: run-20261218T202811200Z
+
+applying changes...
+
+run:      run-20261218T202811200Z
+status:   succeeded
+pipeline: auto
+model:    opencode-go/beam-contributor#max
+workdir:  /mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.deus/worktrees/run-20261218T202811200Z
+cost:     unknown
+baseline: skipped
+mission:  mission-satella-external-workers-2026-12-18 v2 (d1db515533c1)
+artifacts: /mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.deus/runs/run-20261218T202811200Z
+apply:    merged deus/run-20261218T202811200Z -> 3a58f67
+warning:  baseline is unavailable for this checkpoint; checks are strict

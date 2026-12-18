@@ -1,0 +1,9 @@
+# worktree probe 2026-12-18T20:27:49Z cwd=/mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/probe-wt
+$ SATELLA_HOME=/tmp/mission-gate-satella-home /mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.venv/bin/python -m pytest -q tests/test_config.py tests/test_index_completeness.py
+/mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.venv/lib/python3.14/site-packages/pytest_asyncio/plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+............................                                             [100%]
+28 passed in 0.21s
+exit=0

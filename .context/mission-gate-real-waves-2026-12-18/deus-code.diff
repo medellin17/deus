@@ -1,0 +1,241 @@
+diff --git i/invariants/stack.md w/invariants/stack.md
+index bb35a17..43ad650 100644
+--- i/invariants/stack.md
++++ w/invariants/stack.md
+@@ -11,9 +11,12 @@
+ - **Rule:** `stepModels` and model profiles are not applied to dynamic `auto`/`--from-plan` steps in this stage; frontmatter and run fallback remain.
+   **Why:** Dynamic step ids are not known before the first session, and the SPEC defers per-step models for these modes.
+   **Check:** `model.test.ts` and `cli-model.test.ts`.
+-- **Rule:** Every real `StepExecution` records the actual model used, and artifacts/summary render it.
++- **Rule:** Every real `StepExecution` records the actual model used, including failed/interrupted attempts, and artifacts/summary render it.
+   **Why:** Cost and session evidence must identify the model that actually ran, not only the run fallback.
+-  **Check:** `executor.test.ts` and `pipeline.test.ts` artifact assertions.
++  **Check:** `executor.test.ts` ("interrupts and removes the session when the step throws" asserts `result.model`) and `pipeline.test.ts` artifact assertions.
++- **Rule:** An explicit `--model` on a pipeline run is persisted as `modelExplicit: true` in `run.json`; a resume without the flag takes the run model from the checkpoint (`state.model`) and keeps `modelExplicit: true`, so the stored pin still resolves as the explicit step model over agent frontmatter; a new explicit `--model` on resume replaces the pin and keeps the flag, and a legacy checkpoint without the field adopts it when the flag is passed. `missionResumeCommand` includes `--model <pin>` for such a run.
++  **Why:** A printed mission `waiting` resume command must not silently drop the operator's model pin to the agent frontmatter or run fallback.
++  **Check:** `pipeline.test.ts` ("persists an explicit model pin and renders it in the mission resume command"), `model.test.ts` (explicit model wins over agent frontmatter) and `cli-mission.test.ts` ("builds a waiting resume command with approval and quoted mission path").
+ 
+ ## Orchestration C1 — stack roles
+ 
+diff --git i/knowledge/bugs.md w/knowledge/bugs.md
+index 3455ef0..e1bc211 100644
+--- i/knowledge/bugs.md
++++ w/knowledge/bugs.md
+@@ -1,3 +1,39 @@
+ # Баги: симптом → причина → фикс
+ 
+ > Append-only. Старая запись помечается `status: superseded` с датой, а не удаляется.
++
++## 2026-12-18 — Печатная resume-команда миссионного `waiting` теряет явный `--model`
++
++- **Проект-источник:** deus
++- **Оригинал:** `tasks/2026-12-18-mission-gate-real-waves/` (C6; живой лог фаз 1–2)
++- **Статус:** исправлено
++- **Уверенность:** высокая — живой лог (`phase1.log`, `phase2b.log`) + unit-тест
++- **Симптом:** auto-запуск с `--model opencode-go/subq-savant-1.4-free#max` уходит в
++  mission-`waiting`, но напечатанная `resume:`-команда не содержит `--model`, а в
++  `run.json` нет `modelExplicit`.
++- **Причина:** `runPipeline` не получал/не писал `modelExplicit`, поэтому
++  `missionResumeCommand` (печатает `--model` только при `state.modelExplicit`) терял пин;
++  resume без флага держался на fallback `state.model` и мог проиграть frontmatter агента.
++- **Фикс:** `RunPipelineOptions.modelExplicit` пробрасывается из `cli.ts`; fresh-состояние
++  пишет `modelExplicit: true`, resume с явным флагом выставляет его (legacy-чекпоинт
++  усыновляет), resume без флага сохраняет; печатная resume-команда снова содержит
++  `--model <pin>`. Тест: `pipeline.test.ts` «persists an explicit model pin and renders
++  it in the mission resume command».
++- **См. также:** инвариант [`invariants/stack.md`](../invariants/stack.md) C0.
++
++## 2026-12-18 — Прерванный/упавший шаг не записывал модель в `run.json`
++
++- **Проект-источник:** deus
++- **Оригинал:** `tasks/2026-12-18-mission-gate-real-waves/` (C6; шаг
++  `analyze-config-and-tests` после SIGTERM в фазе 2)
++- **Статус:** исправлено
++- **Уверенность:** высокая — запись `run.json` прерванного шага + unit-тест
++- **Симптом:** после остановки процесса на analyze-шаге запись `steps[0]` в `run.json`
++  имела `status: "failed"`, `sessionID`, но без `model`, хотя сессия шла на
++  `opencode-go/subq-savant-1.4-free#max` (подтверждалось только БД OpenCode).
++- **Причина:** ветка `catch` в `SessionExecutor.run` (`src/v2/executor.ts`) возвращала
++  `StepExecution` без поля `model`, в отличие от успешной ветки.
++- **Фикс:** в catch-результат добавлен `model` (вычисленный выше для шага); тест
++  `executor.test.ts` «interrupts and removes the session when the step throws» проверяет
++  `result.model`.
++- **См. также:** инвариант [`invariants/stack.md`](../invariants/stack.md) C0.
+diff --git i/src/__tests__/v2/executor.test.ts w/src/__tests__/v2/executor.test.ts
+index 6d4cf40..25ce937 100644
+--- i/src/__tests__/v2/executor.test.ts
++++ w/src/__tests__/v2/executor.test.ts
+@@ -82,6 +82,7 @@ describe("session cleanup on failure", () => {
+     });
+ 
+     assert.equal(result.status, "failed");
++    assert.equal(result.model, "test/model");
+     assert.match(result.error ?? "", /boom/);
+     assert.equal(calls.interrupt, 1);
+     assert.equal(calls.remove, 1);
+diff --git i/src/__tests__/v2/model.test.ts w/src/__tests__/v2/model.test.ts
+index b0b77c5..1346963 100644
+--- i/src/__tests__/v2/model.test.ts
++++ w/src/__tests__/v2/model.test.ts
+@@ -129,6 +129,15 @@ void describe("resolveStepModel", () => {
+       }),
+       "provider/cli#max",
+     );
++    assert.equal(
++      resolveStepModel({
++        step: step(),
++        registry,
++        fallback: "provider/run#low",
++        explicitModel: "provider/cli#max",
++      }),
++      "provider/cli#max",
++    );
+     assert.equal(
+       resolveStepModel({ ...base, stepModels: { implement: "provider/config#high" } }),
+       "provider/config#high",
+diff --git i/src/__tests__/v2/pipeline.test.ts w/src/__tests__/v2/pipeline.test.ts
+index f36d1c6..041d4ce 100644
+--- i/src/__tests__/v2/pipeline.test.ts
++++ w/src/__tests__/v2/pipeline.test.ts
+@@ -5,6 +5,7 @@ import os from "node:os";
+ import path from "node:path";
+ import { after, describe, it } from "node:test";
+ 
++import { missionResumeCommand } from "../../v2/cli.ts";
+ import {
+   loadMissionContract,
+   readApprovalFile,
+@@ -210,6 +211,51 @@ void describe("runPipeline", () => {
+     assert.equal(second.state.steps[1].text, "retry-two");
+   });
+ 
++  void it("persists an explicit model pin and renders it in the mission resume command", async () => {
++    const steps: PipelineStepDef[] = [{ id: "one", agent: "a", task: "First" }];
++    const pin = "opencode-go/subq-savant-1.4-free#max";
++    const options = baseOptions(steps, new FakeExecutor((input) => ok(input, "out")), {
++      model: pin,
++      modelExplicit: true,
++    });
++
++    const first = await runPipeline(options);
++
++    assert.equal(first.state.status, "succeeded");
++    assert.equal(first.state.modelExplicit, true);
++    const persisted = loadRunState(options.projectDir, options.runId);
++    assert.equal(persisted.modelExplicit, true);
++    const command = missionResumeCommand({ ...persisted, status: "waiting" });
++    assert.ok(command.includes(`--model '${pin}'`), command);
++
++    // Resume without the flag keeps the stored pin.
++    const { modelExplicit: _explicit, ...withoutFlag } = options;
++    const kept = await runPipeline({
++      ...withoutFlag,
++      executor: new FakeExecutor((input) => ok(input, "again")),
++      resume: { ...persisted, status: "waiting", steps: [] },
++    });
++    assert.equal(kept.state.model, pin);
++    assert.equal(kept.state.modelExplicit, true);
++    assert.ok(
++      missionResumeCommand({ ...kept.state, status: "waiting" }).includes(
++        `--model '${pin}'`,
++      ),
++    );
++
++    // A legacy checkpoint without the field adopts it when the flag is passed.
++    const legacy = { ...persisted };
++    delete legacy.modelExplicit;
++    const adopted = await runPipeline({
++      ...options,
++      model: "opencode-go/beam-contributor#max",
++      executor: new FakeExecutor((input) => ok(input, "adopted")),
++      resume: { ...legacy, status: "waiting", steps: [] },
++    });
++    assert.equal(adopted.state.model, "opencode-go/beam-contributor#max");
++    assert.equal(adopted.state.modelExplicit, true);
++  });
++
+   void it("stops when the cost limit is exceeded", async () => {
+     const steps: PipelineStepDef[] = [
+       { id: "one", agent: "a", task: "First" },
+diff --git i/src/v2/cli.ts w/src/v2/cli.ts
+index 1d19b4d..308e008 100644
+--- i/src/v2/cli.ts
++++ w/src/v2/cli.ts
+@@ -3296,6 +3296,7 @@ async function main(): Promise<void> {
+           baseCommit,
+           baseBranch,
+           model,
++          modelExplicit,
+           timeoutMs: timeoutSeconds * 1000,
+           maxCost,
+           checks,
+diff --git i/src/v2/docs/pipelines.md w/src/v2/docs/pipelines.md
+index e27ac73..809fed8 100644
+--- i/src/v2/docs/pipelines.md
++++ w/src/v2/docs/pipelines.md
+@@ -211,7 +211,8 @@ npm run v2 -- --cwd /path/to/project --pipeline auto \
+   `run.json.mission` пишется привязка `{id, schemaVersion, contractVersion, hash}`:
+   первый запуск без одобрения сохраняет привязку с `contractVersion: 0` и хешем
+   текущих байтов и уходит в `waiting` до планировщика (exit `2`, ни одной
+-  сессии), печатая resume-команду с `--approve-mission`. Resume с флагом
++  сессии), печатая resume-команду с `--approve-mission` (и с явным `--model`,
++  если он был передан при запуске). Resume с флагом
+   (`--resume <runId> --approve-mission`, только с `--resume`) пишет approval,
+   поднимает версию (первое одобрение — `1`, каждое одобрение изменённого тела —
+   ровно `+1`; approval-файл пишет только раннер и только по этому флагу) и
+@@ -402,9 +403,11 @@ npm run v2 -- --cwd /path/to/project --resume run-20261121T114203
+ Успешные шаги не повторяются. Повторяется только шаг, который был прерван или упал.
+ Если шаг упал на проверках, при возобновлении в промпт попадает вывод проверок.
+ Worktree и план берутся из чекпоинта. Модель прогона — фолбэк: `model` из шапки агента
+-применяется и на возобновлении, явный `--model` перекрывает всё. Для stack явно
+-выбранный `--model` сохраняется в checkpoint и продолжает перекрывать profile на
+-последующих resume.
++применяется и на возобновлении, явный `--model` перекрывает всё. Явный `--model` в
++checkpoint прогона (`modelExplicit: true`) сохраняется и на resume без флага, поэтому
++напечатанная resume-команда (в т.ч. для миссионного `waiting`) несёт тот же пин; новый
++явный `--model` на resume заменяет его. Для stack явно выбранный `--model` сохраняется
++в checkpoint и продолжает перекрывать profile на последующих resume.
+ 
+ Для auto-прогона с миссией в `waiting` используйте напечатанную resume-команду
+ с `--approve-mission` (см. «Миссия auto-прогона» выше).
+diff --git i/src/v2/executor.ts w/src/v2/executor.ts
+index d06d704..58c2f78 100644
+--- i/src/v2/executor.ts
++++ w/src/v2/executor.ts
+@@ -509,6 +509,7 @@ export class SessionExecutor implements Executor {
+       return {
+         stepId: input.step.id,
+         agent: input.step.agent,
++        model,
+         sessionID,
+         status: "failed",
+         text: "",
+diff --git i/src/v2/pipeline.ts w/src/v2/pipeline.ts
+index 5d254e0..22cadb6 100644
+--- i/src/v2/pipeline.ts
++++ w/src/v2/pipeline.ts
+@@ -41,6 +41,8 @@ export interface RunPipelineOptions {
+   baseCommit?: string;
+   baseBranch?: string;
+   model: string;
++  /** The run model was chosen explicitly and must survive resume. */
++  modelExplicit?: boolean;
+   timeoutMs: number;
+   maxCost?: number;
+   /** Total attempts for a gated step, including the first one. */
+@@ -535,6 +537,7 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
+         pipeline: options.pipeline,
+         task: options.task,
+         model: options.model,
++        ...(options.modelExplicit === true ? { modelExplicit: true } : {}),
+         status: "running",
+         plan: options.plan,
+         createdAt: now,
+@@ -544,6 +547,7 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
+ 
+   if (options.resume) {
+     state.model = options.model;
++    if (options.modelExplicit === true) state.modelExplicit = true;
+   }
+ 
+   const finish = (status: RunState["status"], error?: string): PipelineResult => {    state.status = status;

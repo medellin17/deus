@@ -41,6 +41,8 @@ export interface RunPipelineOptions {
   baseCommit?: string;
   baseBranch?: string;
   model: string;
+  /** The run model was chosen explicitly and must survive resume. */
+  modelExplicit?: boolean;
   timeoutMs: number;
   maxCost?: number;
   /** Total attempts for a gated step, including the first one. */
@@ -535,6 +537,7 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
         pipeline: options.pipeline,
         task: options.task,
         model: options.model,
+        ...(options.modelExplicit === true ? { modelExplicit: true } : {}),
         status: "running",
         plan: options.plan,
         createdAt: now,
@@ -544,6 +547,7 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
 
   if (options.resume) {
     state.model = options.model;
+    if (options.modelExplicit === true) state.modelExplicit = true;
   }
 
   const finish = (status: RunState["status"], error?: string): PipelineResult => {    state.status = status;

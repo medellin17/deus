@@ -1,0 +1,7 @@
+# 2026-12-18T20:38:37Z runId=run-20261218T202811200Z after phase 2 (approve v1, blocker at first change)
+--- count for runId
+3
+--- rows for runId
+ses_d7527d346ffefNg6MNx7oIBL9x|[deus-v2] run-20261218T202811200Z · planner|plan|{"id":"subq-savant-1.4-free","providerID":"opencode-go","variant":"max"}|1797625752763
+ses_d75269380ffeWpH9MLHFvaLoef|[deus-v2] run-20261218T202811200Z · analyze-config-and-tests|explore|{"id":"subq-savant-1.4-free","providerID":"opencode-go","variant":"max"}|1797625834625
+ses_d7521d55affe8eWhHTX172buzK|[deus-v2] run-20261218T202811200Z · analyze-config-and-tests|explore|{"id":"subq-savant-1.4-free","providerID":"opencode-go","variant":"max"}|1797626145447

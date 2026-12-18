@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "mission-satella-external-workers-2026-12-18",
+  "title": "Satella config: внешние воркеры external_workers",
+  "goal": "Добавить в satella2 поддержку конфигурации внешних воркеров external_workers: строгий ExternalWorkerSpec (agent, model, workdir, timeout_seconds, binary, description), нормализация имён и проверка пересечений с subagents и BUILTIN_AGENT_NAMES, пример в config.example.yaml и тесты загрузки через load_config.",
+  "non_goals": [
+    "не реализовывать остальные карточки плана 32 (адаптер процесса OpenCode, маршрутизация, деплой, документация плана 32)",
+    "не менять поведение subagents и других секций конфига",
+    "не менять работу сервиса satella без секции external_workers",
+    "не трогать config.yaml и секреты"
+  ],
+  "invariants": [
+    "существующее поведение subagents и загрузки конфига не меняется",
+    "неизвестный ключ внутри external_workers или пересечение имён с subagents/built-in — ошибка загрузки",
+    "при отсутствии секции external_workers сервис работает как раньше"
+  ],
+  "acceptance": [
+    { "id": "A1", "check": "pytest -q tests/test_config.py tests/test_index_completeness.py", "evidence": "exit 0; тесты external_workers зелёные" },
+    { "id": "A2", "check": "загрузка валидного external_workers через load_config", "evidence": "значения и дефолты ExternalWorkerSpec доехали до config.external_workers" },
+    { "id": "A3", "check": "невалидные конфиги", "evidence": "неизвестный ключ, пересечение имени с subagents/built-in, относительный workdir, имя с пробелом — ошибка загрузки" },
+    { "id": "A4", "check": "config.example.yaml", "evidence": "закомментированный пример двух воркеров после секции subagents/tasks с комментарием о рестарте" }
+  ],
+  "assumptions": [
+    { "id": "S1", "text": "В satella/config.py SubagentSpec, нормализация ключей subagents и валидаторы AppConfig/load_config позволяют добавить external_workers тем же паттерном, не меняя поведение subagents", "status": "unverified", "load_bearing": true, "evidence": null }
+  ],
+  "budgets": { "max_cost_usd": 1.0, "max_hours": 2, "max_attempts_per_task": 2, "max_tasks": 4, "max_waves": 1 },
+  "decision_rights": {
+    "human": ["goal", "non_goals", "acceptance", "budgets", "D3", "D4"],
+    "agent": ["architecture", "task_order", "implementation", "D1", "D2"]
+  },
+  "deviation_policy": {
+    "D1": "continue_and_log",
+    "D2": "continue_and_log_and_recheck",
+    "D3": "checkpoint",
+    "D4": "stop"
+  },
+  "checkpoints": ["before_first_change"],
+  "protected_surfaces": [".git", ".deus/board.db", ".env*", "*.pem", "*.key"],
+  "workspace": { "allow": ["satella/config.py", "config.example.yaml", "tests/test_config.py"], "deny": ["config.yaml", ".git/**"] }
+}

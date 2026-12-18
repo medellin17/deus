@@ -65,7 +65,7 @@
 
 | Документ | Назначение / Содержание | Когда читать агенту (Триггер) |
 |---|---|---|
-| `SPEC.md`, `PLAN.md` в корне | Активной задачи нет (файлов в корне нет): все закрытые задачи архивированы в `tasks/` — доска (phase 1 → 2a → 2b → 2c), follow-ups, fan-out A/B/C1, доска шаг 4, stack scope + preflight, mission contract v1, long-horizon пилот `--prune`; следующий шаг по решению пилота (`retro.md` §10, CONFIRMED 2026-12-15) — mission-гейт на реальных change-волнах, SPEC ещё не заведён | Перед новой задачей |
+| `SPEC.md`, `PLAN.md` в корне | Активной задачи нет (файлов в корне нет): все закрытые задачи архивированы в `tasks/` — доска (phase 1 → 2a → 2b → 2c), follow-ups, fan-out A/B/C1, доска шаг 4, stack scope + preflight, mission contract v1, long-horizon пилот `--prune`, mission-гейт на реальных change-волнах (2026-12-18, `run-20261218T202811200Z`); следующий кирпич владельцем не назначен | Перед новой задачей |
 | [BACKLOG.md](BACKLOG.md) | Текущее состояние и планы (проекция из tasks/) | «Что сейчас в работе», старт задачи |
 | [knowledge/INDEX.md](knowledge/INDEX.md) | Разобранные уроки и грабли | Странное поведение, «почему так» |
 | [tasks/2026-12-07-board-phase1/](tasks/2026-12-07-board-phase1/) | Закрытая phase 1 board core: граф, заметки, awaiting_spec, schema v6, C9 evidence | История решений по доске |
@@ -80,6 +80,7 @@
 | [tasks/2026-12-13-stack-scope-preflight/](tasks/2026-12-13-stack-scope-preflight/) | Закрытая задача stack scope + preflight проверок: enforced write scope карточек, checks preflight, C22; CARD/SPEC/PLAN | История решений по scope и preflight |
 | [tasks/2026-12-14-mission-contract-v1/](tasks/2026-12-14-mission-contract-v1/) | Закрытая задача mission contract v1 (кирпич 1 long-horizon): `mission.json`, auto-run mission gate, `waiting`/exit 2, load-bearing блокер; K1–K6 | История решений по mission-контракту |
 | [tasks/2026-12-14-pilot-prune/](tasks/2026-12-14-pilot-prune/) | Закрытый long-horizon пилот `deus --prune` (кирпич 5): SPEC/PLAN и статус; evidence — `.context/pilot-prune-2026-12-14/` (`retro.md` §10) | История решений по пилоту и `--prune` |
+| [tasks/2026-12-18-mission-gate-real-waves/](tasks/2026-12-18-mission-gate-real-waves/) | Закрытая задача mission-гейт на реальных change-волнах (кирпич 1 после пилота): реальная auto-волна в копии satella2, 4 пункта PASS, C6-фиксы `modelExplicit`/`model` у failed-шага; evidence — `.context/mission-gate-real-waves-2026-12-18/` | История решений по mission-гейту |
 | [tasks/2026-12-03-reliability/](tasks/2026-12-03-reliability/) | Закрытая задача reliability: team cost on resume + SPEC approval; SPEC/PLAN, review, verification, live matrix | История решений по надёжности |
 | [tasks/2026-12-06-doc-cleanup/](tasks/2026-12-06-doc-cleanup/) | Чистка доков: V1 frozen, drift, архивная гигиена; отчёт верификации | История doc-cleanup |
 | [tasks/](tasks/) | Архив задач: `STATUS.md`, SPEC/PLAN и отчёты | Ищешь причину прошлого решения или «не делать» |

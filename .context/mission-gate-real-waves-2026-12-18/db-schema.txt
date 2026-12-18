@@ -1,0 +1,57 @@
+# 2026-12-18T20:28:30Z read-only schema discovery: sqlite3 "file:/home/medellin17/.local/share/opencode/opencode.db?mode=ro"
+account             codemode_repl_blob_ref  instruction_state  session_inbox
+account_state       codemode_repl_session   job                session_message
+artifact            control_account         kv                 session_part
+automation          credential              machine            session_v2
+blob                env_secret              migration          space
+blob_ref            event                   permission         workspace
+blob_ref_v2         event_sequence          project            worktree
+blob_v2             instruction_blob        project_directory
+codemode_repl_blob  instruction_entry       session_asset
+--- .schema session_v2
+CREATE TABLE `session_v2` (
+          `id` text PRIMARY KEY,
+          `project_id` text NOT NULL,
+          `workspace_id` text,
+          `parent_id` text,
+          `fork_session_id` text,
+          `fork_boundary` text,
+          `slug` text NOT NULL,
+          `directory` text NOT NULL,
+          `path` text,
+          `title` text,
+          `version` text NOT NULL,
+          `share_url` text,
+          `summary_additions` integer,
+          `summary_deletions` integer,
+          `summary_files` integer,
+          `summary_diffs` text,
+          `metadata` text,
+          `cost` real DEFAULT 0 NOT NULL,
+          `tokens_input` integer DEFAULT 0 NOT NULL,
+          `tokens_output` integer DEFAULT 0 NOT NULL,
+          `tokens_reasoning` integer DEFAULT 0 NOT NULL,
+          `tokens_cache_read` integer DEFAULT 0 NOT NULL,
+          `tokens_cache_write` integer DEFAULT 0 NOT NULL,
+          `revert` text,
+          `permission` text,
+          `agent` text,
+          `model` text,
+          `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL,
+          `time_busy` integer,
+          `time_idle` integer,
+          `time_viewed` integer,
+          `idle_outcome` text,
+          `time_compacting` integer,
+          `time_archived` integer,
+          `time_suspended` integer,
+          `resume_attempts` integer DEFAULT 0 NOT NULL,
+          CONSTRAINT `fk_session_v2_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE
+        );
+CREATE INDEX `session_v2_project_idx` ON `session_v2` (`project_id`);
+CREATE INDEX `session_v2_workspace_idx` ON `session_v2` (`workspace_id`);
+CREATE INDEX `session_v2_time_suspended_idx` ON `session_v2` (`time_suspended`) WHERE "session_v2"."time_suspended" is not null;
+CREATE INDEX `session_v2_parent_time_updated_idx` ON `session_v2` (`parent_id`,`time_updated`);
+--- control: total deus-v2 sessions in table
+234

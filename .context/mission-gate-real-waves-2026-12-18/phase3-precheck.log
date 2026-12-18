@@ -1,0 +1,18 @@
+resuming run-20261218T202811200Z from 1 recorded step(s)
+agent "explore" has no entry in .opencode/agents; workspace and budget are not applied
+agent "implementer" has no entry in .opencode/agents; workspace and budget are not applied
+agent "reviewer" has no entry in .opencode/agents; workspace and budget are not applied
+run waiting: run-20261218T202811200Z
+
+run:      run-20261218T202811200Z
+status:   waiting
+pipeline: auto
+model:    opencode-go/subq-savant-1.4-free#max
+workdir:  /mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.deus/worktrees/run-20261218T202811200Z
+cost:     unknown
+baseline: skipped
+mission:  mission-satella-external-workers-2026-12-18 v1 (a8e0e7fa5f3c)
+resume:   '/home/medellin17/.local/share/mise/installs/node/26.13.1/bin/node' --import tsx '/mnt/disk-e/vibecoding/Project-Systems/deus/src/v2/cli.ts' --cwd '/mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2' --pipeline auto --resume 'run-20261218T202811200Z' --mission '/mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.deus/missions/mission-satella-external-workers-2026-12-18/mission.json' --approve-mission
+artifacts: /mnt/disk-e/vibecoding/work/mission-gate-real-waves-2026-12-18/satella2/.deus/runs/run-20261218T202811200Z
+warning:  baseline is unavailable for this checkpoint; checks are strict
+error:    mission gate: mismatch for mission "mission-satella-external-workers-2026-12-18" (binding hash a8e0e7fa, approval hash a8e0e7fa, current hash d1db5155); resume with --approve-mission
