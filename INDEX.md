@@ -53,11 +53,11 @@
 |---|---|---|
 | [DESIGN-DECISIONS.md](DESIGN-DECISIONS.md) | Решения по длинным задачам, approval и границам доверия | Проектируешь длинный прогон или approval |
 | [DESIGN-LONG-HORIZON.md](DESIGN-LONG-HORIZON.md) | Дизайн задач на часы и сотни часов | Планируешь long-horizon режим |
-| [DESIGN-BOARD-IDEAS.md](DESIGN-BOARD-IDEAS.md) | Идеи на доску → спека → параллельная реализация; зазор board↔stack, место DAG, порядок шагов | Планируешь поток задач или вид графа доски |
+| [DESIGN-BOARD-IDEAS.md](DESIGN-BOARD-IDEAS.md) | Идеи на доску → спека → параллельная реализация; зазор board↔stack, место DAG, порядок шагов (шаги 1–4 реализованы; DAG-кирпичи 2–3 не начаты) | Планируешь поток задач или вид графа доски |
 | [DESIGN-CONDUCTOR-MODE.md](DESIGN-CONDUCTOR-MODE.md) | Conductor-режим внутри V2: LLM-дирижёр с живыми сессиями, надзор человека, control endpoint/изоляция; варианты A/B/C, сравнение и развилки (дизайн, без реализации) | Обсуждаешь conductor, надзор или владение процессом |
 | [DESIGN-FANOUT.md](DESIGN-FANOUT.md) | Параллельный fan-out: A — read-only review/verify ×N в stack — реализовано (C17, [src/v2/docs/fanout.md](src/v2/docs/fanout.md)), B — реализовано (C19), C — параллельная реализация через доску — дизайн; code fan-in, C12, миксование как handoff | Проектируешь параллельный прогон, best-of-N план или ускорение реализации |
 | [DESIGN-ORCHESTRATOR-PARITY.md](DESIGN-ORCHESTRATOR-PARITY.md) | Что slim-оркестратор `gemini-skills` перенимает у deus (fan-out read-only, gate, вывод состояния) и что сознательно не берёт | Синхронизируешь правила `gemini-skills` с поведением deus |
-| [PILOT-LONG-HORIZON.md](PILOT-LONG-HORIZON.md) | Пилот `--prune` (draft), гипотезы и контракт | Проверяешь гипотезы long-horizon |
+| [PILOT-LONG-HORIZON.md](PILOT-LONG-HORIZON.md) | Пилот `--prune` (выполнен 2026-12-14–15; решение §10 CONFIRMED), гипотезы и контракт | Проверяешь гипотезы long-horizon |
 | [REPAIR-PLAN.md](REPAIR-PLAN.md) | Исторический план ремонта V1 | Только как история, не руководство |
 | [SCALING-PLAN.md](SCALING-PLAN.md) | Исторический план масштабирования | Только как история, не руководство |
 
@@ -65,7 +65,7 @@
 
 | Документ | Назначение / Содержание | Когда читать агенту (Триггер) |
 |---|---|---|
-| `SPEC.md`, `PLAN.md` в корне | Активной задачи нет: доска (phase 1 → 2a → 2b → 2c), follow-ups, fan-out режим A, fan-out режим B, fan-out режим C1 и доска шаг 4 (финальный гейт) закрыты и архивированы; следующий кандидат не выбран | Перед новой задачей |
+| `SPEC.md`, `PLAN.md` в корне | Активной задачи нет (файлов в корне нет): все закрытые задачи архивированы в `tasks/` — доска (phase 1 → 2a → 2b → 2c), follow-ups, fan-out A/B/C1, доска шаг 4, stack scope + preflight, mission contract v1, long-horizon пилот `--prune`; следующий шаг по решению пилота (`retro.md` §10, CONFIRMED 2026-12-15) — mission-гейт на реальных change-волнах, SPEC ещё не заведён | Перед новой задачей |
 | [BACKLOG.md](BACKLOG.md) | Текущее состояние и планы (проекция из tasks/) | «Что сейчас в работе», старт задачи |
 | [knowledge/INDEX.md](knowledge/INDEX.md) | Разобранные уроки и грабли | Странное поведение, «почему так» |
 | [tasks/2026-12-07-board-phase1/](tasks/2026-12-07-board-phase1/) | Закрытая phase 1 board core: граф, заметки, awaiting_spec, schema v6, C9 evidence | История решений по доске |
@@ -77,6 +77,9 @@
 | [tasks/2026-12-10-board-step4-final-gate/](tasks/2026-12-10-board-step4-final-gate/) | Закрытая задача доски шаг 4 (финальный гейт): гейт на выходе team-прогона, отчёт и заметки на карточках; SPEC/PLAN, ревью, верификации C1–C6, live-smoke | История решений по финальному гейту |
 | [tasks/2026-12-11-fanout-modeB/](tasks/2026-12-11-fanout-modeB/) | Закрытая задача fan-out режим B: best-of-N план (`planning` ×N, rubric); SPEC/PLAN, ревью плана, верификации C1–C8, C19, docsfix | История решений по fan-out B |
 | [tasks/2026-12-12-fanout-modeC1/](tasks/2026-12-12-fanout-modeC1/) | Закрытая задача fan-out режим C1: adapter «план → доска» (слои, serial-рёбра, crash-guard `--team-run`); SPEC/PLAN, ревью плана, верификации C1–C9/C5a, final gate | История решений по fan-out C1 |
+| [tasks/2026-12-13-stack-scope-preflight/](tasks/2026-12-13-stack-scope-preflight/) | Закрытая задача stack scope + preflight проверок: enforced write scope карточек, checks preflight, C22; CARD/SPEC/PLAN | История решений по scope и preflight |
+| [tasks/2026-12-14-mission-contract-v1/](tasks/2026-12-14-mission-contract-v1/) | Закрытая задача mission contract v1 (кирпич 1 long-horizon): `mission.json`, auto-run mission gate, `waiting`/exit 2, load-bearing блокер; K1–K6 | История решений по mission-контракту |
+| [tasks/2026-12-14-pilot-prune/](tasks/2026-12-14-pilot-prune/) | Закрытый long-horizon пилот `deus --prune` (кирпич 5): SPEC/PLAN и статус; evidence — `.context/pilot-prune-2026-12-14/` (`retro.md` §10) | История решений по пилоту и `--prune` |
 | [tasks/2026-12-03-reliability/](tasks/2026-12-03-reliability/) | Закрытая задача reliability: team cost on resume + SPEC approval; SPEC/PLAN, review, verification, live matrix | История решений по надёжности |
 | [tasks/2026-12-06-doc-cleanup/](tasks/2026-12-06-doc-cleanup/) | Чистка доков: V1 frozen, drift, архивная гигиена; отчёт верификации | История doc-cleanup |
 | [tasks/](tasks/) | Архив задач: `STATUS.md`, SPEC/PLAN и отчёты | Ищешь причину прошлого решения или «не делать» |

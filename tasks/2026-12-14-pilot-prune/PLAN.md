@@ -3,12 +3,12 @@
 > Task: 2026-12-14-pilot-prune
 > Status: draft — создан в S2, ждёт `/review-plan`; реализация только после ревью без `[Critical]`/`[Major]` и коммита плана оркестратором
 > Источники: [`SPEC.md`](SPEC.md) (confirmed, checkpoint 2026-12-14, §9 resolutions);
-> [`PILOT-LONG-HORIZON.md`](PILOT-LONG-HORIZON.md) целиком (H1–H5 §1, контракт §2, Day0 §3,
+> [`PILOT-LONG-HORIZON.md`](../../PILOT-LONG-HORIZON.md) целиком (H1–H5 §1, контракт §2, Day0 §3,
 > роли §4, runbook §5 CP0–CP4, метрики §6, stop rules §7, evidence §8, workaround-ы §9,
-> решение §10, приложения B/C); [`DESIGN-LONG-HORIZON.md`](DESIGN-LONG-HORIZON.md) §5/§10/§12;
-> [`tasks/2026-12-14-mission-contract-v1/SPEC.md`](tasks/2026-12-14-mission-contract-v1/SPEC.md)
+> решение §10, приложения B/C); [`DESIGN-LONG-HORIZON.md`](../../DESIGN-LONG-HORIZON.md) §5/§10/§12;
+> [`tasks/2026-12-14-mission-contract-v1/SPEC.md`](../../tasks/2026-12-14-mission-contract-v1/SPEC.md)
 > (mission v1: только auto, `waiting`/exit 2, load-bearing блокер);
-> [`src/v2/mission.ts`](src/v2/mission.ts) — канон схемы `mission.json`;
+> [`src/v2/mission.ts`](../../src/v2/mission.ts) — канон схемы `mission.json`;
 > `.context/pilot-prune-2026-12-14/mission.json` — DRAFT (governance-одобрен на checkpoint,
 > runner-approval `--approve-mission` — только при resume auto-прогона, позже и не в S2).
 >

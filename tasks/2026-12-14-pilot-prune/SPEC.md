@@ -3,17 +3,17 @@
 > Task: 2026-12-14-pilot-prune
 > Status: active — confirmed (checkpoint пользователя 2026-12-14: «согласен со всем. и коммит всего в репо делай.»; resolutions — §9)
 
-Источники: [`PILOT-LONG-HORIZON.md`](PILOT-LONG-HORIZON.md) — регламент пилота
+Источники: [`PILOT-LONG-HORIZON.md`](../../PILOT-LONG-HORIZON.md) — регламент пилота
 (гипотезы H1–H5 §1, задача и draft-контракт §2, baseline §3, роли §4, runbook §5,
 метрики §6, stop rules §7, evidence §8, workaround-ы §9, критерии решения §10);
-[`DESIGN-LONG-HORIZON.md`](DESIGN-LONG-HORIZON.md) §5 (контракт, канон D1–D4 в §5.3),
+[`DESIGN-LONG-HORIZON.md`](../../DESIGN-LONG-HORIZON.md) §5 (контракт, канон D1–D4 в §5.3),
 §10 (дорожная карта, кирпич 5 «Long-horizon ops» — `--prune`), §12 (открытые вопросы);
-[`tasks/2026-12-14-mission-contract-v1/SPEC.md`](tasks/2026-12-14-mission-contract-v1/SPEC.md)
+[`tasks/2026-12-14-mission-contract-v1/SPEC.md`](../../tasks/2026-12-14-mission-contract-v1/SPEC.md)
 (реализованная в HEAD механика mission contract v1);
-[`src/v2/mission.ts`](src/v2/mission.ts) — фактическая схема валидатора (для формы
+[`src/v2/mission.ts`](../../src/v2/mission.ts) — фактическая схема валидатора (для формы
 `mission.json` приоритет у него, для процесса пилота — у PILOT);
-[`BACKLOG.md`](BACKLOG.md) (mission contract v1 закрыт, пилот — следующая тема, SPEC
-ещё не заведён до этого S0), [`knowledge/INDEX.md`](knowledge/INDEX.md).
+[`BACKLOG.md`](../../BACKLOG.md) (mission contract v1 закрыт, пилот — следующая тема, SPEC
+ещё не заведён до этого S0), [`knowledge/INDEX.md`](../../knowledge/INDEX.md).
 
 Регламент пилота: `PILOT-LONG-HORIZON.md` целиком. Этот SPEC его не заменяет и не
 переписывает: он фиксирует задачу пилота, границы, инварианты и приёмку по §2 PILOT
