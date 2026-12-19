@@ -2,7 +2,7 @@
 description: "Независимый reviewer: проверяет SPEC/PLAN или diff, не исправляет их."
 mode: all
 role: reviewer
-model: opencode-go/deepseek-v4.1-flash#max
+model: opencode-go/deepseek-v4.1-flash#high
 steps: 15
 color: "#EF4444"
 permissions:

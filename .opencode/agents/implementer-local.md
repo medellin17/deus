@@ -1,7 +1,7 @@
 ---
 description: "Локальный исполнитель механики: одна mechanical-карточка PLAN, без разведки и проектирования."
 mode: all
-model: bonsai/bonsai#xhigh
+model: opencode-go/subq-savant-1.4-free#high
 steps: 40
 color: "#059669"
 permissions:

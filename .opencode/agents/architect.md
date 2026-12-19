@@ -2,7 +2,7 @@
 description: "Архитектор: discovery, SPEC и design brief. Не пишет реализацию."
 mode: all
 role: architect
-model: opencode-go/deepseek-v4.1-flash#max
+model: opencode-go/deepseek-v4.1-flash#high
 steps: 20
 color: "#8B5CF6"
 permissions:
