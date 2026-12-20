@@ -1,3 +1,4 @@
+import type { ConductorState } from "./conduct.ts";
 import type { MissionBinding } from "./mission.ts";
 import type { AgentWorkspace } from "./registry.ts";
 import type { StackRole } from "./roles.ts";
@@ -154,6 +155,8 @@ export interface RunState {
   status: "running" | "waiting" | "blocked" | "succeeded" | "failed" | "interrupted";
   /** Present only for the role-based stack pipeline. */
   stack?: StackState;
+  /** Present only for the conductor mode. */
+  conductor?: ConductorState;
   /** Mission contract binding (version + body hash) attached to this run. */
   mission?: MissionBinding;
   error?: string;

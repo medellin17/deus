@@ -87,6 +87,36 @@
   **Why:** Existing boards must remain readable and batch rows must not accumulate without events.
   **Check:** `wake.test.ts` migration/read-only/prune tests.
 
+## Runtime R4 — conductor tool surface
+
+- **Rule:** Every handler of the conductor tool surface refuses a caller whose `ctx.sessionID` is not the conductor session: `isError`, one `refused` event, no state change and no operation body.
+  **Why:** The MCP surface is visible to every session in the directory (spike 2026-12-20), so the handler is the only border between the model and the runner.
+  **Check:** `handleConductTool` (`src/v2/conduct-tools.ts:974-992`); `src/__tests__/v2/conduct-tools.test.ts` "refuses a call from another session and records only that", "refuses a call without a session id".
+
+- **Rule:** The surface is exactly eight tools (`spawn`, `send`, `wait`, `observe`, `result`, `cancel`, `needs_person`, `plan_update`); `accept` and `steer` do not exist.
+  **Why:** Acceptance belongs to the runner's gate, and live mid-turn intervention belongs to the human (SPEC §7).
+  **Check:** `CONDUCT_TOOL_NAMES` (`src/v2/conduct-tools.ts:37-46`); `conduct-tools.test.ts` "exposes exactly the eight spec tools and no accept/steer".
+
+- **Rule:** Mutating handlers run check-then-act under one conductor mutex (validation is repeated under it); long operations do not hold the mutex, and their result is committed only when `child.generation` did not move.
+  **Why:** The MCP server does not promise sequential handler calls; without serialization two checks pass on the same stale state, and a cancel during a gate would otherwise land stale evidence.
+  **Check:** `createConductLock` (`src/v2/conduct.ts:308`), `handleConductTool` (`conduct-tools.ts:1012`); `conduct.test.ts` "serializes overlapping sections in arrival order", "lets exactly one of two parallel change spawns through"; `conduct-tools.test.ts` "runs an authorized mutating call under the lock", "does not take the lock for a read-only call".
+
+- **Rule:** At most one non-terminal `change` child: `spawn`, `send` and `result` refuse while another change child is in `starting`, `running`, `idle` or `gating`.
+  **Why:** Two change children write one worktree and the gate would judge a moving tree (SPEC §6, one writer per tree).
+  **Check:** `assertNoOtherChangeChild` (`conduct-tools.ts:641-657`); `conduct-tools.test.ts` "refuses a second non-terminal change child on spawn", "refuses send to an idle change child while another change child is starting", "refuses result of a change child while another change child is starting"; `conduct.test.ts` "lets exactly one of two parallel change spawns through".
+
+- **Rule:** Unknown cost is never zero: with `--max-cost` an unknown price or unknown spend refuses before paid work, and a turn that ends over the cap fails the run.
+  **Why:** A zero-coerced unknown lets the cap be bypassed (SPEC §6, fail-closed cost).
+  **Check:** `checkConductCap`/`checkConductCapAfterTurn` (`conduct.ts:340-369`), `assertBudget` (`conduct-tools.ts:697-719`); `conduct.test.ts` "keeps an unreported conductor cost unknown instead of zero", "fails closed when the conductor cost is unknown under a cap", "keeps a child turn without reported cost unknown, not zero"; `conduct-tools.test.ts` "refuses a spawn when the model price is unknown at cap", "refuses a spawn when the spent cost is unknown".
+
+- **Rule:** A `needs_person` mapped to wait writes a `waiting` snapshot, ends the turn and exits 2; class 1 always waits; while waiting every tool except `observe` is refused; an answer is delivered at most once per waiting id and only with the same sha256 text; a runner-origin waiting is answered by re-basing the contract hashes, never by delivering the text.
+  **Why:** The human owns the decision, and an idempotent retry must not deliver a second, different answer under the same stable prompt id.
+  **Check:** `NEEDS_PERSON_TABLE`/`decideNeedsPerson` (`conduct.ts:777-796`), answer path (`conduct.ts:2015-2058`); `conduct.test.ts` "maps all nine cells of the waiting × autonomy table", "keeps class 1 for the human even at auto", "delivers the answer to the same session after a restart", "does not deliver the same answer twice", "refuses a different answer for the same waiting id", "refuses every other tool once waiting", "re-bases the contract on a runner waiting without sending the text".
+
+- **Rule:** `SPEC.md` and `PLAN.md` hashes are recorded at start; `plan_update` is the only legal write (fixed `<workDir>/PLAN.md`, no path argument, size-capped) and moves the PLAN hash; a mismatch suspends the run into a runner waiting, and result, closing → done and apply refuse on it.
+  **Why:** The contract belongs to the human; a child or shell edit must not be silently accepted.
+  **Check:** `contractChanges`/`assertContractsUnchanged` (`conduct.ts:434-455`), `resolvePlanTarget` (`conduct-tools.ts:736`), apply re-check (`cli.ts:3633-3640`); `conduct-tools.test.ts` "throws ContractChangedError for an external edit of either contract file", "stops the run in a runner waiting on an external contract edit", "keeps the same contract paths in the overlay and the policy matchers".
+
 ---
 
 К индексу инвариантов: [../SYSTEM_INVARIANTS.md](../SYSTEM_INVARIANTS.md).

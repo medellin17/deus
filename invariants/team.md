@@ -200,6 +200,32 @@ Phase 2c. The 2b rules below remain in force; 2c adds the pending/complete cost 
   **Why:** A lenient basis (root mtime, author date, partial walk maximum) makes a recently touched tree look old, and a boundary-inclusive threshold would delete objects the operator's `--older-than` did not cover.
   **Check:** `prune.test.ts` "old dead worktree is a candidate", "old live worktree is protected, not a candidate", "age exactly at the threshold is not a candidate", "future basis is skipped with invalid-basis", "NaN and missing bases are skipped with invalid-basis", "author-old/committer-fresh merged branch is young; author-fresh/committer-old is a candidate", "dangling and loop symlinks do not break the basis (walk never follows links)", "an unreadable subdirectory invalidates the basis (skipped invalid-basis, never a candidate)"; `cli-prune.test.ts` "CLI threshold edge: 60s short of 30d is unlisted, 60s past is a candidate", "false-old worktree at CLI level: a fresh file in a subdirectory unlists an aged worktree".
 
+## Orchestration C24 — conductor board
+
+- **Rule:** One conduct run owns exactly one board team named `conduct-<runId>`; the run card (`runCardId`) and one card per child (`boardTaskId`) live in it, and the final note of the run goes on the run card.
+  **Why:** A human reads the run in one place, and a second team or a card outside it would split the evidence.
+  **Check:** `ensureConductTeam` (`conduct.ts:2135-2148`), `finalizeConductBoard` (`conduct.ts:1264-1372`); `cli-conduct.test.ts` "merged run with a passed final gate exits 0, accepts the run card and closes the team".
+
+- **Rule:** The run card is `done` and the team closed only at exit 0; exit 2 with a pending merge blocks the card and keeps the team active; a waiting exit only notes the question; exit 1 cancels the run card and closes the team only when no child session may be live and no question waits.
+  **Why:** A card closed while the branch is unmerged or a session still writes would hide exactly the state the human must act on.
+  **Check:** `finalizeConductBoard`; `cli-conduct.test.ts` "a pending merge exits 2, blocks the run card and keeps the team active", "a waiting checkpoint notes the question and keeps the team active", "a failed run cancels the run card and the parked child card, then closes the team", "an in-place run skips apply and the final gate, and still closes the run card".
+
+- **Rule:** The runner is the only writer of the conductor state and of its cards; a child is accepted only after a passed gate run by the runner, and the model has no `accept` tool.
+  **Why:** Acceptance must stay with the code, and a model that could accept its own child would bypass the gate.
+  **Check:** `resultChild` (`conduct.ts:3011-3238`), `CONDUCT_TOOL_NAMES` (`conduct-tools.ts:37-46`); `conduct-tools.test.ts` "exposes exactly the eight spec tools and no accept/steer"; `cli-conduct.test.ts` "a failed final gate exits 1, writes the report and does not accept the run card".
+
+- **Rule:** Every card carries an execution ref that is unique in `board_tasks.execution_ref`: the run card `conduct/<runId>`, a child `<runId>/<childId>`.
+  **Why:** The column is UNIQUE; a shared constant leaves a later run card claimed by an earlier run and its team unclosable (e2e bug B4).
+  **Check:** `conduct.ts:2244` (child `start`), `conduct.ts:1308` (run card); `cli-conduct.test.ts` "the run card execution ref is unique per run, not a shared constant".
+
+- **Rule:** Exit 0 requires every child `done` or `cancelled`; a `failed` child is revived at most once through `send` or closed by `cancel`, and a run with an exhausted, uncancelled child fails instead of reporting `done`.
+  **Why:** `failed`/`lost` are terminal for a turn but not a success, and a false "children are terminal" would accept a route with a broken child (e2e bug B2).
+  **Check:** `decideClosing`/`exhaustedChildren` (`conduct.ts:741-769`), `finalizeConductRun` (`conduct.ts:1079-1109`); `conduct.test.ts` "never finishes with non-terminal or failed children", "closes after a failed child was cancelled", "fails the close instead of done when a failed child has no attempts left"; `cli-conduct.test.ts` "refuses exit 0 while a child is still open (no accept, no team close)".
+
+- **Rule:** Before a child card is accepted and before the run closes as done, the runner compares `SPEC.md`/`PLAN.md` with the recorded hashes; a mismatch keeps the run waiting for the human instead of accepting.
+  **Why:** The contract belongs to the human, and a card accepted against an edited contract is an unapproved result.
+  **Check:** `assertContractsUnchanged` (`conduct.ts:434-455`) before `accept` (`conduct.ts:3098-3110`) and before `done` (`conduct.ts:3579-3581`); `conduct-tools.test.ts` "throws ContractChangedError for an external edit of either contract file".
+
 ---
 
 К индексу инвариантов: [../SYSTEM_INVARIANTS.md](../SYSTEM_INVARIANTS.md).

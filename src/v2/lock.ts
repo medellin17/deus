@@ -14,7 +14,7 @@ import path from "node:path";
  * takeover, owner-only release) is shared.
  */
 
-export type RunKind = "team" | "pipeline" | "swarm" | "fanout" | "prune";
+export type RunKind = "team" | "pipeline" | "swarm" | "fanout" | "prune" | "conduct";
 
 export interface RunLockOwner {
   pid?: number;

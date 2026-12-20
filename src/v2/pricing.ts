@@ -66,7 +66,7 @@ export function preflightCostCap(maxCost: number | undefined, models: string[], 
   for (const model of models) {
     if (!hasModelPrice(model)) {
       throw new Error(
-        `${operation}: cost is unknown for model ${model}; --max-cost requires a known model price`,
+        `${operation}: cost is unknown for model ${model}; --max-cost requires a known model price (add one to MODEL_PRICES or drop --max-cost)`,
       );
     }
   }

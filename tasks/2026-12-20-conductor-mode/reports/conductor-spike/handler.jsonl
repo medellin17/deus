@@ -1,0 +1,17 @@
+{"step":"service","url":"http://127.0.0.1:49374"}
+{"step":"models","savant":[{"providerID":"opencode-go","id":"subq-savant-1.4-free","name":"SubQ Savant 1.4 Free","variants":["low","high","max"]},{"providerID":"opencode","id":"subq-savant-1.4-free","name":"SubQ Savant 1.4 Free","variants":["low","high","max"]},{"providerID":"subq","id":"subq-savant-1.4","name":"SubQ Savant 1.4","variants":["low","high","max"]},{"providerID":"subq","id":"subq-savant-latest","name":"SubQ Savant (latest)","variants":["low","medium","high"]}]}
+{"step":"chosen-models","conductor":{"providerID":"subq","id":"subq-savant-1.4","variant":"max"},"probe":{"providerID":"subq","id":"subq-savant-1.4","variant":"max"}}
+{"step":"conductor-session","id":"ses_d6c587186ffeCWWBZbYLr65cM0"}
+{"step":"T1-ping","calls":[],"text":"","conductorSession":"ses_d6c587186ffeCWWBZbYLr65cM0"}
+{"step":"normal-session","id":"ses_d6c5859d0ffet7bpMZCyvSwmdZ","model":{"providerID":"subq","id":"subq-savant-1.4","variant":"max"}}
+{"step":"tool-call","tool":"ping","sessionID":"ses_d6c587186ffeCWWBZbYLr65cM0","allowed":true,"args":{}}
+{"step":"tool-call","tool":"ping","sessionID":"ses_d6c5859d0ffet7bpMZCyvSwmdZ","allowed":false,"args":{}}
+{"step":"T2-leak","normalSession":"ses_d6c5859d0ffet7bpMZCyvSwmdZ","calls":[{"tool":"ping","sessionID":"ses_d6c587186ffeCWWBZbYLr65cM0","allowed":true,"args":{}},{"tool":"ping","sessionID":"ses_d6c5859d0ffet7bpMZCyvSwmdZ","allowed":false,"args":{}}],"text":""}
+{"step":"tool-call","tool":"needs_person","sessionID":"ses_d6c587186ffeCWWBZbYLr65cM0","allowed":true,"args":{"question":"Какой цвет выбрать?"},"waiting":{"question":"Какой цвет выбрать?"}}
+{"step":"T3-question","waiting":{"question":"Какой цвет выбрать?"},"calls":[{"tool":"ping","sessionID":"ses_d6c587186ffeCWWBZbYLr65cM0","allowed":true,"args":{}},{"tool":"ping","sessionID":"ses_d6c5859d0ffet7bpMZCyvSwmdZ","allowed":false,"args":{}},{"tool":"needs_person","sessionID":"ses_d6c587186ffeCWWBZbYLr65cM0","allowed":true,"args":{"question":"Какой цвет выбрать?"}}],"text":"DONE\nВопрос отправлен, жду ответа."}
+{"step":"T3-answered","waiting":{"question":"Какой цвет выбрать?"},"text":"DONE\nВопрос отправлен, жду ответа.\nСиний."}
+{"step":"done","evidencePath":"/mnt/disk-e/vibecoding/Project-Systems/deus/.context/conductor-spike/evidence.json"}
+{"step":"versions","server":"2.6.6","client":"2.3.2 (@opencode/client in deus)"}
+{"step":"session","id":"ses_d6c5777c3ffe3VIBdSHkv6zphB","model":{"providerID":"subq","id":"subq-savant-1.4","variant":"max"}}
+{"step":"tool-call","tool":"ping","sessionID":"ses_d6c5777c3ffe3VIBdSHkv6zphB","allowed":true,"args":{}}
+{"step":"T1-result","calls":[{"tool":"ping","sessionID":"ses_d6c5777c3ffe3VIBdSHkv6zphB","allowed":true,"args":{}}],"last":{"type":"idle","text":""}}

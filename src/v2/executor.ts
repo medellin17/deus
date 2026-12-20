@@ -1,12 +1,11 @@
 import type {
-  PermissionRequest,
   SessionMessageAssistant,
   SessionMessageAssistantText,
   SessionMessageInfo,
   TokenUsageInfo,
 } from "@opencode/client";
 
-import { parseModelRef, type OpenCodeClient } from "./client.ts";
+import type { OpenCodeClient } from "./client.ts";
 import {
   DEFAULT_CLEANUP_TIMEOUT_MS,
   DEFAULT_HTTP_TIMEOUT_MS,
@@ -16,9 +15,11 @@ import {
   sleepWithDeadline,
   withRequestDeadline,
 } from "./http.ts";
-import { decidePermission, DEFAULT_POLICY, type PermissionPolicy } from "./permissions.ts";
+import { DEFAULT_POLICY, type PermissionPolicy } from "./permissions.ts";
 import { resolveCost } from "./pricing.ts";
 import type { AgentWorkspace } from "./registry.ts";
+import { answerPendingPermissions } from "./session-watch.ts";
+import { createRunnerSession } from "./sessions.ts";
 import { isWriteStep, resolveSessionDirectory } from "./workspace.ts";
 import type {
   Executor,
@@ -207,84 +208,33 @@ export class SessionExecutor implements Executor {
         );
       }
 
-      const session = await request("session.create", (signal) =>
-        this.client.session.create(
-          {
-            title,
-            agent: input.step.agent,
-            model: parseModelRef(model),
-            location: { directory },
-            permissions: [...SESSION_OVERLAY, ...(input.step.permissions ?? [])],
-          },
-          { signal },
-        ),
-      );
+      const session = await createRunnerSession(this.client, {
+        title,
+        agent: input.step.agent,
+        model,
+        directory,
+        permissions: [...SESSION_OVERLAY, ...(input.step.permissions ?? [])],
+        signal: input.signal,
+        deadlineAt,
+        httpTimeoutMs: this.options.httpTimeoutMs,
+      });
       sessionID = session.id;
 
       const handled = new Set<string>();
       const replyAttempts = new Map<string, number>();
 
       const pollPermissions = async (): Promise<void> => {
-        try {
-          const requests: PermissionRequest[] = await request("permission.list", (signal) =>
-            this.client.permission.list({ sessionID }, { signal }),
-          );
-
-          for (const permissionRequest of requests) {
-            if (handled.has(permissionRequest.id)) continue;
-
-            const attempts = replyAttempts.get(permissionRequest.id) ?? 0;
-            if (attempts >= 5) {
-              handled.add(permissionRequest.id);
-              this.log(
-                `permission reply failed 5 times, giving up: ${permissionRequest.action} ${permissionRequest.resources.join(" ")}`,
-              );
-              continue;
-            }
-            replyAttempts.set(permissionRequest.id, attempts + 1);
-
-            const verdict = decidePermission(this.options.policy, {
-              action: permissionRequest.action,
-              resources: permissionRequest.resources,
-            });
-
-            try {
-              await request("permission.reply", (signal) =>
-                this.client.permission.reply(
-                  {
-                    sessionID,
-                    requestID: permissionRequest.id,
-                    decision: verdict.decision === "allow" ? "once" : "reject",
-                    message: verdict.reason,
-                  },
-                  { signal },
-                ),
-              );
-            } catch (error) {
-              this.log(
-                `permission reply failed, will retry: ${error instanceof Error ? error.message : String(error)}`,
-              );
-              continue;
-            }
-
-            replyAttempts.delete(permissionRequest.id);
-            handled.add(permissionRequest.id);
-            permissionDecisions.push({
-              requestID: permissionRequest.id,
-              action: permissionRequest.action,
-              resources: permissionRequest.resources,
-              decision: verdict.decision,
-              reason: verdict.reason,
-            });
-            this.log(
-              `permission ${verdict.decision}: ${permissionRequest.action} ${permissionRequest.resources.join(" ")} (${verdict.reason})`,
-            );
-          }
-        } catch (error) {
-          this.log(
-            `permission poll failed: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
+        const answered = await answerPendingPermissions(this.client, {
+          sessionID,
+          policy: this.options.policy,
+          handled,
+          replyAttempts,
+          signal: input.signal,
+          deadlineAt,
+          httpTimeoutMs: this.options.httpTimeoutMs,
+          log: (message) => this.log(message),
+        });
+        permissionDecisions.push(...answered);
       };
 
       try {

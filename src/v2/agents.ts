@@ -1,10 +1,13 @@
 import type { OpenCodeClient } from "./client.ts";
-import { DEFAULT_HTTP_TIMEOUT_MS, withRequestDeadline } from "./http.ts";
+import { DEFAULT_HTTP_TIMEOUT_MS, sleepWithDeadline, withRequestDeadline } from "./http.ts";
 import type { PlanAgent } from "./planner.ts";
 
 type AgentInfo = Awaited<ReturnType<OpenCodeClient["agent"]["list"]>>["data"][number];
 
 const INTERNAL_AGENTS = /^(compaction|title|summary)$/i;
+
+/** A fresh location answers its first list calls empty while the server initializes it. */
+const AGENT_LIST_RETRY_MS = 750;
 
 /** The fields a team runner needs: the id it can assign and the model it uses. */
 export interface AgentRef {
@@ -80,13 +83,27 @@ async function fetchAgents(
     )
   ).data;
   if (toPlanAgents(scoped).length > 0) return scoped;
-  return (
+  const fallback = (
     await withRequestDeadline(
       options.signal,
       deadlineAt,
       httpTimeoutMs,
       "agent.list(default)",
       (signal) => client.agent.list(undefined, { signal }),
+    )
+  ).data;
+  if (toPlanAgents(fallback).length > 0) return fallback;
+  // Both lists were empty: observed live for a fresh location whose server
+  // side is still initializing (the same directory answers fully a moment
+  // later). One bounded retry, then the caller decides whether empty is fatal.
+  await sleepWithDeadline(AGENT_LIST_RETRY_MS, options.signal, deadlineAt, "agent.list(retry)");
+  return (
+    await withRequestDeadline(
+      options.signal,
+      deadlineAt,
+      httpTimeoutMs,
+      "agent.list(retry)",
+      (signal) => client.agent.list({ location: { directory } }, { signal }),
     )
   ).data;
 }

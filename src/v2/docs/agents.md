@@ -64,6 +64,16 @@ runner сохраняет SPEC/PLAN, а reviewer/verifier получают read-
 не попадёт. Stack runner использует эти роли; старые `build/fix/audit` остаются на
 своих агентах, пока шаг не перепривязан через `deus.json.pipelineAgents`.
 
+## Роль conductor
+
+`deus-conductor` (`.opencode/agents/deus-conductor.md`) — дирижёр режима
+`--conduct`: ведёт маршрут живыми сессиями через восемь тулов раннера и не пишет
+код сам. Реестр читает её как любую другую роль; сессия дирижёра работает под
+overlay без `edit`, `shell` и сети, поэтому файловых и shell-тулов у неё нет.
+Ребёнок наследует `workspace` своего агента: change-ребёнок с
+`workspace: read-only` отклоняется до сессии, read-ребёнок получает read-only
+overlay. Подробно: [conductor.md](conductor.md).
+
 
 ---
 

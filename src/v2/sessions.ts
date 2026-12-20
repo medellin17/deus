@@ -9,9 +9,10 @@ import {
   sleepWithDeadline,
   withRequestDeadline,
 } from "./http.ts";
-import { estimateCost } from "./pricing.ts";
+import { parseModelRef } from "./model.ts";
+import { estimateCost, isFreeModel } from "./pricing.ts";
 import { runDirFor } from "./pipeline.ts";
-import type { GateResult, TokenUsage } from "./types.ts";
+import type { GateResult, PermissionRule, TokenUsage } from "./types.ts";
 
 export const DEFAULT_FOLLOWUP_TIMEOUT_MS = 120_000;
 export const DEFAULT_FIRST_OUTPUT_MS = 60_000;
@@ -73,7 +74,8 @@ export interface FollowUpResult {
   boardError?: string;
 }
 
-interface MessageLike {
+/** The message fields the turn helpers read; the service sends more. */
+export interface MessageLike {
   id: string;
   type: string;
   /** Persisted user messages carry the text here. */
@@ -95,7 +97,8 @@ interface Snapshot extends Baseline {
   ids: Set<string>;
 }
 
-interface RequestContext {
+/** Deadlines of one runner-owned session call. */
+export interface SessionRequestOptions {
   signal?: AbortSignal;
   deadlineAt: number;
   httpTimeoutMs: number;
@@ -126,7 +129,7 @@ function userText(message: MessageLike): string | undefined {
   return message.text ?? message.payload?.text;
 }
 
-function assistantText(message: MessageLike): string {
+export function assistantText(message: MessageLike): string {
   return (message.content ?? [])
     .filter((part) => part.type === "text")
     .map((part) => part.text ?? "")
@@ -170,10 +173,11 @@ function deltaTokens(
   };
 }
 
-async function listMessages(
+/** The transcript of a session, oldest first; one shared `message.list` call. */
+export async function listSessionMessages(
   client: OpenCodeClient,
   sessionID: string,
-  context: RequestContext,
+  context: SessionRequestOptions,
 ): Promise<MessageLike[]> {
   const response = await withRequestDeadline(
     context.signal,
@@ -188,7 +192,7 @@ async function listMessages(
 async function snapshot(
   client: OpenCodeClient,
   sessionID: string,
-  context: RequestContext,
+  context: SessionRequestOptions,
 ): Promise<Snapshot> {
   const info = await withRequestDeadline(
     context.signal,
@@ -197,12 +201,25 @@ async function snapshot(
     "session.get(snapshot)",
     (signal) => client.session.get({ sessionID }, { signal }),
   );
-  const messages = await listMessages(client, sessionID, context);
+  const messages = await listSessionMessages(client, sessionID, context);
   return {
     cost: info.cost ?? 0,
     tokens: info.tokens ? toTokens(info.tokens) : undefined,
     ids: new Set(messages.map((message) => message.id)),
   };
+}
+
+/**
+ * Boundary by the id we already know: the inbox id is echoed on the persisted
+ * user message. -1 while that message is not in the transcript yet. A caller
+ * that knows the id never falls back to guessing by text.
+ */
+export function findBoundaryById(
+  messages: MessageLike[],
+  inboxId: string | undefined,
+): number {
+  if (!inboxId) return -1;
+  return messages.findIndex((message) => message.id === inboxId);
 }
 
 /**
@@ -222,10 +239,8 @@ function findBoundary(
   beforeIds: Set<string>,
   inboxCreated: number | undefined,
 ): number {
-  if (inboxId) {
-    const exact = messages.findIndex((message) => message.id === inboxId);
-    if (exact >= 0) return exact;
-  }
+  const exact = findBoundaryById(messages, inboxId);
+  if (exact >= 0) return exact;
 
   const candidates = messages
     .map((message, index) => ({ message, index }))
@@ -254,7 +269,7 @@ const TURN_BREAK_TYPES = new Set(["user", "synthetic", "system", "shell", "compa
  * next block. Informational messages (`idle`, `model-selected`, ...) are not a
  * boundary and are filtered out anyway.
  */
-function answerAfter(messages: MessageLike[], boundary: number): MessageLike[] {
+export function answerAfter(messages: MessageLike[], boundary: number): MessageLike[] {
   let end = messages.length;
   for (let index = boundary + 1; index < messages.length; index++) {
     if (TURN_BREAK_TYPES.has(messages[index].type)) {
@@ -293,6 +308,63 @@ function lastIndexWhere(
   return -1;
 }
 
+export interface TurnClassification {
+  /** Index of the last successful stop, -1 while the turn did not stop. */
+  stoppedAt: number;
+  /** Index of the last terminal failure, -1 when there is none. */
+  failedAt: number;
+  /** Reason of the failure at `failedAt`, when there is one. */
+  failure?: string;
+}
+
+/**
+ * Where a turn stands: the last stop and the last terminal failure. A failure
+ * after the stop is still a failure; a stop after an errored message is a
+ * recovered turn.
+ */
+export function classifyTurn(answers: MessageLike[]): TurnClassification {
+  const failedAt = lastIndexWhere(
+    answers,
+    (message) => terminalFailure(message) !== undefined,
+  );
+  return {
+    stoppedAt: lastIndexWhere(answers, (message) => message.finish === "stop"),
+    failedAt,
+    ...(failedAt >= 0 ? { failure: terminalFailure(answers[failedAt]) } : {}),
+  };
+}
+
+export interface TurnCost {
+  cost?: number;
+  tokens?: TokenUsage;
+  costKnown: boolean;
+  costEstimated: boolean;
+}
+
+/**
+ * Cost of one turn: the delta between the session snapshot after it and the
+ * baseline taken at prompt admission. A reported delta wins; the model price
+ * is the fallback; neither means unknown, never zero.
+ */
+export function turnCost(
+  after: { cost?: number; tokens?: TokenUsage },
+  baseline: SessionBaseline,
+  model?: string,
+): TurnCost {
+  const tokens = deltaTokens(after.tokens, baseline.tokens);
+  const reported = Math.max(0, (after.cost ?? 0) - baseline.cost);
+  if (reported > 0) {
+    return { cost: reported, tokens, costKnown: true, costEstimated: false };
+  }
+  if (model && tokens) {
+    const estimated = estimateCost(model, tokens);
+    if (estimated !== undefined) {
+      return { cost: estimated, tokens, costKnown: true, costEstimated: !isFreeModel(model) };
+    }
+  }
+  return { tokens, costKnown: false, costEstimated: false };
+}
+
 async function finish(
   client: OpenCodeClient,
   sessionID: string,
@@ -301,7 +373,7 @@ async function finish(
   model: string | undefined,
   delivered: boolean,
   delivery: "steer" | "queue" | undefined,
-  context: RequestContext,
+  context: SessionRequestOptions,
 ): Promise<FollowUpResult> {
   let cost: number | undefined;
   let tokens: TokenUsage | undefined;
@@ -314,14 +386,97 @@ async function finish(
       "session.get(finish)",
       (signal) => client.session.get({ sessionID }, { signal }),
     );
-    tokens = deltaTokens(after.tokens ? toTokens(after.tokens) : undefined, baseline.tokens);
-    const reported = Math.max(0, (after.cost ?? 0) - baseline.cost);
-    cost = reported > 0 ? reported : model && tokens ? estimateCost(model, tokens) : undefined;
+    const turn = turnCost(
+      { cost: after.cost, tokens: after.tokens ? toTokens(after.tokens) : undefined },
+      baseline,
+      model,
+    );
+    cost = turn.cost;
+    tokens = turn.tokens;
   } catch {
     // The answer arrived; a failed metadata read must not discard it.
   }
 
   return { status: "completed", sessionID, text: text.trim(), cost, tokens, delivered, delivery };
+}
+
+/**
+ * Inputs of one runner-owned OpenCode session. The session is the only unit
+ * that owns a working directory and a permission overlay.
+ */
+export interface RunnerSessionInput {
+  title: string;
+  agent: string;
+  model: string;
+  directory: string;
+  permissions: PermissionRule[];
+  signal?: AbortSignal;
+  /** Absolute deadline of this call; defaults to now + httpTimeoutMs. */
+  deadlineAt?: number;
+  httpTimeoutMs?: number;
+}
+
+/**
+ * Creates one session on the shared service. This is the single
+ * `session.create` path of the V2 runner: executor steps and conductor
+ * children both go through it, so the request deadline and the session fields
+ * stay in one place.
+ */
+export async function createRunnerSession(
+  client: OpenCodeClient,
+  input: RunnerSessionInput,
+): Promise<{ id: string }> {
+  const httpTimeoutMs = input.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+  const deadlineAt = input.deadlineAt ?? Date.now() + httpTimeoutMs;
+  const session = await withRequestDeadline(
+    input.signal,
+    deadlineAt,
+    httpTimeoutMs,
+    "session.create",
+    (signal) =>
+      client.session.create(
+        {
+          title: input.title,
+          agent: input.agent,
+          model: parseModelRef(input.model),
+          location: { directory: input.directory },
+          permissions: input.permissions,
+        },
+        { signal },
+      ),
+  );
+  return { id: session.id };
+}
+
+/** Cost and tokens of a session at one moment; a delta needs both ends. */
+export interface SessionBaseline {
+  cost: number;
+  tokens?: TokenUsage;
+}
+
+/**
+ * Snapshot taken when a prompt is admitted: the matching turn result is the
+ * delta from it. A failed read is an error the caller decides how to treat; it
+ * is never a silent zero baseline.
+ */
+export async function readSessionBaseline(
+  client: OpenCodeClient,
+  sessionID: string,
+  options: { signal?: AbortSignal; deadlineAt?: number; httpTimeoutMs?: number } = {},
+): Promise<SessionBaseline> {
+  const httpTimeoutMs = options.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+  const deadlineAt = options.deadlineAt ?? Date.now() + httpTimeoutMs;
+  const info = await withRequestDeadline(
+    options.signal,
+    deadlineAt,
+    httpTimeoutMs,
+    "session.get(baseline)",
+    (signal) => client.session.get({ sessionID }, { signal }),
+  );
+  return {
+    cost: info.cost ?? 0,
+    tokens: info.tokens ? toTokens(info.tokens) : undefined,
+  };
 }
 
 /**
@@ -354,7 +509,7 @@ export async function followUp(
     ? (input.deadlineAt as number)
     : started + timeoutMs;
   const deadlineAt = Math.min(requestedDeadline, started + timeoutMs);
-  const context: RequestContext = {
+  const context: SessionRequestOptions = {
     signal: input.signal,
     deadlineAt,
     httpTimeoutMs: input.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS,
@@ -436,7 +591,7 @@ export async function followUp(
 
     let messages: MessageLike[];
     try {
-      messages = await listMessages(client, sessionID, context);
+      messages = await listSessionMessages(client, sessionID, context);
       consecutiveErrors = 0;
     } catch (error) {
       if (error instanceof RequestAbortedError) {
@@ -545,13 +700,12 @@ export async function followUp(
     }
 
     const answers = answerAfter(messages, boundary);
-    const stoppedAt = lastIndexWhere(answers, (message) => message.finish === "stop");
-    const failedAt = lastIndexWhere(answers, (message) => terminalFailure(message) !== undefined);
+    const turn = classifyTurn(answers);
 
-    if (failedAt > stoppedAt) {
+    if (turn.failedAt > turn.stoppedAt) {
       // A truncated turn still produced useful text; return it next to the error.
       const partial = answers
-        .slice(0, failedAt + 1)
+        .slice(0, turn.failedAt + 1)
         .map(assistantText)
         .filter((part) => part.trim().length > 0)
         .join("\n\n")
@@ -561,13 +715,13 @@ export async function followUp(
         sessionID,
         delivered,
         delivery,
-        error: terminalFailure(answers[failedAt]),
+        error: turn.failure,
         text: partial.length > 0 ? partial : undefined,
       };
     }
 
-    if (stoppedAt >= 0) {
-      const stopping = answers[stoppedAt];
+    if (turn.stoppedAt >= 0) {
+      const stopping = answers[turn.stoppedAt];
       // A final `stop` may be empty when the text arrived in an earlier part of
       // the same turn; join what the turn actually said before failing.
       const text =

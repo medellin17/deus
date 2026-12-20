@@ -106,6 +106,7 @@ deus --cwd /path/to/project --prune --older-than 30d --prune-token <токен �
 - [agents.md](docs/agents.md) — реестр агентов, `workspace`, `budget`, пять ролей stack.
 - [board.md](docs/board.md) — доска задач, CLI, stack-карточки, `--board-graph`.
 - [team.md](docs/team.md) — команда: worktree/gate/merge, resume, цикл доработки, авто-лид, C18 финальный гейт, очистка `--prune`.
+- [conductor.md](docs/conductor.md) — `--conduct`: LLM-дирижёр над тулами раннера, 8 тулов, автономность, waiting/answer, бюджет, доска.
 - [swarm.md](docs/swarm.md) — bounded read-only swarm.
 - [wake.md](docs/wake.md) — пробуждения и сообщения в сессию.
 - [operations.md](docs/operations.md) — артефакты, модель и стоимость, границы доверия, ограничения, тесты.

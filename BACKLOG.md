@@ -6,7 +6,7 @@
 
 ## Сейчас
 
-- — Активной задачи нет: mission-гейт на реальных change-волнах (2026-12-18, `run-20261218T202811200Z`) закрыт — реальная auto-волна в копии satella2, все 4 пункта PASS, C6-фиксы V2 (`modelExplicit`, `model` у failed-шага), `npm test` 1662 pass; SPEC/PLAN/STATUS — в `tasks/2026-12-18-mission-gate-real-waves/`, evidence — `.context/mission-gate-real-waves-2026-12-18/`. До него закрыты long-horizon пилот `2026-12-14-pilot-prune` (`--prune`, влит в `master` 2026-12-15 `9ec2ee7`, ledger `e523d02`; SPEC/PLAN в `tasks/2026-12-14-pilot-prune/`, evidence — `.context/pilot-prune-2026-12-14/`, решение §10 — «Правим дизайн») и `2026-12-14-mission-contract-v1` (K1–K6) (см. [INDEX.md](INDEX.md), раздел «Задачи»).
+- — Активной задачи нет: conductor-режим `--conduct` (2026-12-20) закрыт — 17/17 карточек, живой e2e на OpenCode 2.6.6, `npm test` 1862 pass; SPEC/PLAN/STATUS и evidence — в `tasks/2026-12-20-conductor-mode/`. До него закрыты mission-гейт на реальных change-волнах (2026-12-18, `run-20261218T202811200Z`; SPEC/PLAN/STATUS — в `tasks/2026-12-18-mission-gate-real-waves/`, evidence — `.context/mission-gate-real-waves-2026-12-18/`), long-horizon пилот `2026-12-14-pilot-prune` (`--prune`, влит в `master` 2026-12-15 `9ec2ee7`, ledger `e523d02`; SPEC/PLAN в `tasks/2026-12-14-pilot-prune/`, evidence — `.context/pilot-prune-2026-12-14/`, решение §10 — «Правим дизайн») и `2026-12-14-mission-contract-v1` (K1–K6) (см. [INDEX.md](INDEX.md), раздел «Задачи»).
 
 ## Следующее
 

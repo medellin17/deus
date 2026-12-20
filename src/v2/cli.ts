@@ -32,9 +32,25 @@ import {
   type TeamGraph,
 } from "./board-graph.ts";
 import { listTeamTasks } from "./board-ready.ts";
-import { createOpenCodeClient } from "./client.ts";
+import { createOpenCodeClient, createOpenCodeRuntime } from "./client.ts";
 import { STACK_STEP_MODELS_IDS } from "./card-stack.ts";
 import { loadConfig, resolveChecks, type DeusConfig } from "./config.ts";
+import {
+  assertContractsUnchanged,
+  CONDUCT_AGENT,
+  CONDUCT_DEFAULT_MODEL,
+  conductExitCode,
+  conductorAnswerCommand,
+  conductorResumeCommand,
+  ContractChangedError,
+  finalizeConductRun,
+  interruptSessionStrict,
+  runConductor,
+  suspendConductRun,
+  validateConductorCheckpoint,
+  type ConductAutonomy,
+  type ConductorRuntime,
+} from "./conduct.ts";
 import { SessionExecutor } from "./executor.ts";
 import { DEFAULT_HTTP_TIMEOUT_MS, withRequestDeadline } from "./http.ts";
 import {
@@ -68,6 +84,16 @@ import { PlanBoardError, runPlanBoardAdapter } from "./plan-board.ts";
 import { formatPlanFanoutProgress } from "./plan-fanout.ts";
 import { missingStackRoles, resolveStackAgents, STACK_ROLES } from "./roles.ts";
 import { assertStackDocumentsUnchanged, runStack, type StackProgress } from "./stack.ts";
+import {
+  answerAfter,
+  assistantText,
+  createRunnerSession,
+  findBoundaryById,
+  followUp,
+  listSessionMessages,
+  readSessionBaseline,
+} from "./sessions.ts";
+import { waitForSessionTurn } from "./session-watch.ts";
 import { runSwarm, swarmExitCode, SwarmError, type SwarmLimits } from "./swarm.ts";
 import {
   runCodingTeam,
@@ -185,6 +211,10 @@ export interface CliOptions {
   swarmNodeTimeoutMs?: number;
   direct: boolean;
   agent?: string;
+  conduct: boolean;
+  autonomy: ConductAutonomy;
+  autonomyExplicit: boolean;
+  answer?: string;
   planOnly: boolean;
   fromPlan?: string;
   boardFromPlan?: string;
@@ -213,6 +243,9 @@ Usage:
   node --import tsx src/v2/cli.ts --swarm --cwd <project> "investigate ..."
   node --import tsx src/v2/cli.ts --pipeline stack "task"
   node --import tsx src/v2/cli.ts --cwd <project> --pipeline stack --resume <runId> [--approve-spec]
+  node --import tsx src/v2/cli.ts --cwd <project> --conduct "<task>"
+  node --import tsx src/v2/cli.ts --cwd <project> --conduct --resume <runId>
+  node --import tsx src/v2/cli.ts --cwd <project> --answer "<text>" --run <runId>
 
 Options:
   --pipeline <name>    Pipeline: build, fix, audit, auto, stack (default: build)
@@ -220,6 +253,10 @@ Options:
   --agent <id>         Agent for --direct; fallback for team tasks (default: build)
   --cwd <path>         Project directory (default: current directory)
   --resume <runId>     Resume a checkpointed run (--pipeline stack or --team-run)
+  --run <runId>        Alias of --resume (conduct mode spelling)
+  --conduct            Conductor mode: an LLM route driver over runner-owned tools
+  --autonomy <level>   strict|balanced|auto for --conduct (default: auto); class 1 always waits
+  --answer <text>      Deliver a human answer to a waiting conduct run (needs --run)
   --approve-spec       Approve the current SPEC.md and resume a stack run
   --mission <path>     Mission contract for the auto pipeline (relative to --cwd)
   --approve-mission    Approve the current mission contract and resume an auto run
@@ -328,6 +365,9 @@ function parseArgs(argv: string[]): CliOptions {
     teamAutoLead: false,
     swarm: false,
     direct: false,
+    conduct: false,
+    autonomy: "auto",
+    autonomyExplicit: false,
     planOnly: false,
     prune: false,
     olderThanExplicit: false,
@@ -342,6 +382,9 @@ function parseArgs(argv: string[]): CliOptions {
   // (the --prune allowlist must catch e.g. `--pipeline build` even though
   // "build" is also the default value).
   const seenFlags = new Set<string>();
+  // --run is an alias of --resume: one field, two spellings.
+  let resumeFlag: string | undefined;
+  let runFlag: string | undefined;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -368,6 +411,26 @@ function parseArgs(argv: string[]): CliOptions {
         break;
       case "--resume":
         options.resume = next();
+        resumeFlag = options.resume;
+        break;
+      case "--run":
+        options.resume = next();
+        runFlag = options.resume;
+        break;
+      case "--conduct":
+        options.conduct = true;
+        break;
+      case "--autonomy": {
+        const value = next();
+        if (value !== "strict" && value !== "balanced" && value !== "auto") {
+          throw new CliInputError("--autonomy must be strict, balanced or auto");
+        }
+        options.autonomy = value;
+        options.autonomyExplicit = true;
+        break;
+      }
+      case "--answer":
+        options.answer = next();
         break;
       case "--approve-spec":
         options.approveSpec = true;
@@ -660,6 +723,43 @@ function parseArgs(argv: string[]): CliOptions {
   }
 
   options.task = positional.join(" ").trim();
+  if (resumeFlag !== undefined && runFlag !== undefined && resumeFlag !== runFlag) {
+    throw new CliInputError("--run and --resume must name the same run");
+  }
+  if (options.answer !== undefined) {
+    if (options.answer.trim().length === 0) {
+      throw new CliInputError("--answer must not be empty");
+    }
+    if (options.resume === undefined) {
+      throw new CliInputError("--answer requires --run <runId> (or --resume)");
+    }
+  }
+  if (options.conduct) {
+    const together: Array<[boolean, string]> = [
+      [options.pipelineExplicit, "--pipeline"],
+      [options.direct, "--direct"],
+      [options.agent !== undefined, "--agent"],
+      [options.fromPlan !== undefined, "--from-plan"],
+      [options.planOnly, "--plan-only"],
+      [options.teamRun, "--team-run"],
+      [options.teamAdd === true, "--team-add"],
+      [options.swarm, "--swarm"],
+      [options.board, "--board"],
+      [options.boardGraph, "--board-graph"],
+      [options.boardTask !== undefined, "--board-task"],
+      [options.boardMessage !== undefined, "--board-message"],
+      [options.boardFromPlan !== undefined, "--board-from-plan"],
+      [options.wake, "--wake"],
+      [options.wakeStatus, "--wake-status"],
+      [options.wakeRegister !== undefined, "--wake-register"],
+      [options.smoke, "--smoke"],
+      [options.prune, "--prune"],
+      [options.mission !== undefined, "--mission"],
+    ];
+    for (const [present, flag] of together) {
+      if (present) throw new CliInputError(`--conduct cannot be combined with ${flag}`);
+    }
+  }
   // --prune allowlist (PLAN I6, S2-2/R3-4): with --prune only --cwd, --prune,
   // --older-than, --dry-run and --prune-token may be seen (--help/-h exits
   // inside the switch above). Detection is by seen flags, never by values
@@ -1252,6 +1352,30 @@ export function printHumanResult(
     state.status !== "running"
   ) {
     log(`resume:   ${stackResumeCommand(state)}`);
+  }
+  if (state.conductor) {
+    log(`conduct:  ${state.conductor.phase}`);
+    if (state.conductor.waiting) {
+      log(`question: ${state.conductor.waiting.question}`);
+      if (state.conductor.waiting.options?.length) {
+        log(`options:  ${state.conductor.waiting.options.join(" | ")}`);
+      }
+    }
+    const finalGate = state.conductor.finalGate;
+    if (finalGate) {
+      const detail =
+        finalGate.status === "skipped"
+          ? ` (${finalGate.reason})`
+          : finalGate.report !== undefined
+            ? ` report=${finalGate.report}`
+            : "";
+      log(`final gate: ${finalGate.status}${detail}`);
+      if (finalGate.status === "failed") log(`final gate error: ${finalGate.error}`);
+    }
+  }
+  if (state.conductor && state.status !== "running") {
+    log(`resume:   ${conductorResumeCommand(state)}`);
+    if (state.conductor.waiting) log(`answer:   ${conductorAnswerCommand(state)}`);
   }
   if (state.mission && state.status === "waiting") {
     log(`resume:   ${missionResumeCommand(state, missionPath)}`);
@@ -2831,6 +2955,30 @@ async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number
   }
 }
 
+/**
+ * Loads a checkpoint the conduct flags may act on. Any other run kind is
+ * refused by name, before `.deus` is created and before the service is touched.
+ */
+function loadConductRunState(projectDir: string, runId: string): RunState {
+  let state: RunState;
+  try {
+    state = loadRunState(projectDir, runId);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/belongs to a team run/.test(message)) {
+      throw new CliInputError(`run ${runId} is not a conduct run`);
+    }
+    throw error;
+  }
+  if (state.pipeline !== "conduct") {
+    throw new CliInputError(`run ${runId} is not a conduct run`);
+  }
+  // A checkpoint that cannot be continued is refused by name before any
+  // service call, worktree or session (same contract as the team checkpoint).
+  validateConductorCheckpoint(state);
+  return state;
+}
+
 async function main(): Promise<void> {
   const options = parseArgs(process.argv.slice(2));
 
@@ -2943,6 +3091,28 @@ async function main(): Promise<void> {
   }
 
   const projectDir = path.resolve(options.cwd);
+
+  // Conduct-specific flag validation, before any `.deus` is created and before
+  // the service is touched: a wrong mode combination must cost nothing.
+  const conductRequested = options.conduct || options.answer !== undefined;
+  let conductResumeState: RunState | undefined;
+  if (options.resume && (conductRequested || options.autonomyExplicit)) {
+    conductResumeState = loadConductRunState(projectDir, options.resume);
+  }
+  if (options.autonomyExplicit && !options.conduct) {
+    const conductResume =
+      conductResumeState?.pipeline === "conduct" || options.answer !== undefined;
+    if (!conductResume) {
+      throw new CliInputError("--autonomy requires --conduct or a conduct resume");
+    }
+  }
+  if (options.answer !== undefined) {
+    const checkpoint = conductResumeState?.conductor;
+    if (checkpoint?.phase !== "waiting" || !checkpoint.waiting) {
+      throw new CliInputError(`run ${options.resume} is not waiting for an answer`);
+    }
+  }
+
   ensureDeusDir(projectDir);
   const config = loadConfig(projectDir);
 
@@ -2964,13 +3134,19 @@ async function main(): Promise<void> {
     throw new Error("task is required (or use --resume)");
   }
 
-  const state = options.resume ? loadRunState(projectDir, options.resume) : undefined;
+  const state =
+    conductResumeState ?? (options.resume ? loadRunState(projectDir, options.resume) : undefined);
+  // Every resume path validates a conduct checkpoint, including a bare
+  // `--resume` that derives the mode from the checkpoint itself.
+  if (state?.pipeline === "conduct") validateConductorCheckpoint(state);
   const runId = state?.runId ?? makeRunId();
   let task = state?.task ?? options.task;
 
   let pipelineName: string;
   if (state) {
     pipelineName = state.pipeline;
+  } else if (options.conduct) {
+    pipelineName = "conduct";
   } else if (options.fromPlan) {
     pipelineName = "plan";
   } else if (options.direct) {
@@ -2989,6 +3165,18 @@ async function main(): Promise<void> {
   }
   if (options.approveMission && (pipelineName !== "auto" || !options.resume)) {
     throw new Error("--approve-mission is only valid for an auto pipeline resume");
+  }
+
+  // Waiting without an answer: print the checkpoint and its commands, touch no
+  // session, take no lock and create no worktree.
+  if (
+    pipelineName === "conduct" &&
+    state?.conductor?.phase === "waiting" &&
+    options.answer === undefined
+  ) {
+    printHumanResult({ runDir: runDirFor(projectDir, runId), state });
+    process.exitCode = 2;
+    return;
   }
 
   // Mission resolution/loading happens before service discovery: an invalid
@@ -3037,7 +3225,9 @@ async function main(): Promise<void> {
 
   const model = options.modelExplicit
     ? options.model
-    : (state?.model ?? config.model ?? DEFAULT_MODEL);
+    : (state?.model ??
+      config.model ??
+      (pipelineName === "conduct" ? CONDUCT_DEFAULT_MODEL : DEFAULT_MODEL));
   const modelExplicit = options.modelExplicit || state?.modelExplicit === true;
   assertModelRef(model, options.modelExplicit ? "--model" : "run model");
   const timeoutSeconds = options.timeoutExplicit
@@ -3053,7 +3243,8 @@ async function main(): Promise<void> {
     state?.plan?.length ||
     pipelineName === "auto" ||
     pipelineName === "plan" ||
-    pipelineName === "stack"
+    pipelineName === "stack" ||
+    pipelineName === "conduct"
   ) {
     staticSteps = undefined;
   } else if (pipelineName === "direct") {
@@ -3106,7 +3297,15 @@ async function main(): Promise<void> {
       "pipeline steps",
     );
   } else {
-    preflightCostCap(maxCost, [model], "pipeline");
+    // On a conduct resume the checkpoint's conductor model is the one the
+    // session actually runs, so the cap preflights that model, not the CLI one.
+    const conductorModel =
+      pipelineName === "conduct" ? (state?.conductor?.model ?? model) : model;
+    preflightCostCap(
+      maxCost,
+      [conductorModel],
+      pipelineName === "conduct" ? "conductor" : "pipeline",
+    );
   }
 
   if (state && maxCost !== undefined && !isRunCostKnown(state)) {
@@ -3129,7 +3328,8 @@ async function main(): Promise<void> {
 
   // Service discovery/ensure is bounded and happens before the project lock,
   // so a silent local service cannot leave a live runner holding that lock.
-  const client = await createOpenCodeClient(controller.signal);
+  const openCodeRuntime = await createOpenCodeRuntime(controller.signal);
+  const client = openCodeRuntime.client;
 
   // Opt-in step bindings are checked against the live agent list before the
   // lock, the worktree and the first session, so a typo costs nothing.
@@ -3141,10 +3341,31 @@ async function main(): Promise<void> {
     );
   }
 
+  // The conductor is an agent like any other: a missing role fails before the
+  // lock and the worktree, with the same clear message as missing stack roles.
+  // The same live list is the membership check of every `spawn` handler.
+  let conductAgents: AgentRef[] | undefined;
+  if (pipelineName === "conduct") {
+    const conductorAgent = state?.conductor?.agent ?? CONDUCT_AGENT;
+    const liveAgents = await loadAgents(client, projectDir, { signal: controller.signal });
+    conductAgents = liveAgents.map((agent) => ({ id: agent.name, model: agent.model }));
+    if (
+      !liveAgents.some((agent) => agent.name.toLowerCase() === conductorAgent.toLowerCase())
+    ) {
+      throw new Error(
+        `conductor agent "${conductorAgent}" is not available: add .opencode/agents/deus-conductor.md to the project`,
+      );
+    }
+  }
+
   // A pipeline writes the same project worktree, `.deus/worktrees` and git
   // index as a team run, so it takes the same project lock. An exception here
   // leaves the file behind; the next run steals it by a dead pid.
-  const runLock = acquireProjectLock(projectDir, runId, "pipeline");
+  const runLock = acquireProjectLock(
+    projectDir,
+    runId,
+    pipelineName === "conduct" ? "conduct" : "pipeline",
+  );
   // Exceptions and normal exits both release; SIGKILL leaves the file and the
   // next run takes it over by a dead pid.
   process.once("exit", () => runLock.release());
@@ -3210,26 +3431,29 @@ async function main(): Promise<void> {
       registry,
       fallback: model,
     });
-  preflightCostCap(
-    maxCost,
-    modelExplicit
-      ? [model]
-      : [
-          model,
-          ...registry.list().flatMap((agent) => (agent.model ? [agent.model] : [])),
-          ...steps.map(modelFor),
-          ...(stackAgents
-            ? STACK_ROLES.map((role) =>
-                modelFor({ id: role, agent: stackAgents[role], task: "" }),
-              )
-            : []),
-        ],
-    "pipeline agents",
-  );
+  if (pipelineName !== "conduct") {
+    preflightCostCap(
+      maxCost,
+      modelExplicit
+        ? [model]
+        : [
+            model,
+            ...registry.list().flatMap((agent) => (agent.model ? [agent.model] : [])),
+            ...steps.map(modelFor),
+            ...(stackAgents
+              ? STACK_ROLES.map((role) =>
+                  modelFor({ id: role, agent: stackAgents[role], task: "" }),
+                )
+              : []),
+          ],
+      "pipeline agents",
+    );
+  }
+  const policy = loadPolicy(resolvePolicyPath(options, config, projectDir));
   const executor = new SessionExecutor(client, {
     model,
     modelFor,
-    policy: loadPolicy(resolvePolicyPath(options, config, projectDir)),
+    policy,
     keepSessions: true,
     onLog: log,
     workspaceFor: policies.workspaceFor,
@@ -3253,12 +3477,107 @@ async function main(): Promise<void> {
       ? { agents: await loadAgents(client, workDir, { signal: controller.signal }) }
       : undefined;
 
-  if (!state && steps.length === 0 && !planner && pipelineName !== "stack") {
+  if (
+    !state &&
+    steps.length === 0 &&
+    !planner &&
+    pipelineName !== "stack" &&
+    pipelineName !== "conduct"
+  ) {
     throw new Error(`pipeline "${pipelineName}" has no steps`);
   }
 
+  const conductRuntime: ConductorRuntime = {
+    createSession: (input) => createRunnerSession(client, input),
+    followUp: (input) => followUp(client, input),
+    // Errors are propagated: a failed cancel must say so, not look cancelled.
+    interruptSession: (sessionID) => interruptSessionStrict(client, sessionID),
+    sessionBaseline: (sessionID, input) => readSessionBaseline(client, sessionID, input),
+    // Resume reads one session: its outcome is the only proof of what a turn
+    // did, its busy stamps say whether a turn is running now, and the message
+    // tail after the child's last prompt only feeds the summary. Undefined
+    // means the session is gone (the child becomes lost, never a blind retry).
+    sessionInfo: async (sessionID, input) => {
+      const deadlineAt = input?.deadlineAt ?? Date.now() + DEFAULT_HTTP_TIMEOUT_MS;
+      const context = {
+        signal: input?.signal,
+        deadlineAt,
+        httpTimeoutMs: DEFAULT_HTTP_TIMEOUT_MS,
+      };
+      try {
+        const info = await withRequestDeadline(
+          context.signal,
+          deadlineAt,
+          DEFAULT_HTTP_TIMEOUT_MS,
+          "session.get(resume)",
+          (signal) => client.session.get({ sessionID }, { signal }),
+        );
+        let lastText: string | undefined;
+        try {
+          const messages = await listSessionMessages(client, sessionID, context);
+          const boundary =
+            input?.afterPromptId === undefined
+              ? -1
+              : findBoundaryById(messages, input.afterPromptId);
+          if (input?.afterPromptId === undefined || boundary >= 0) {
+            const answers = boundary >= 0 ? answerAfter(messages, boundary) : messages;
+            lastText = answers
+              .map(assistantText)
+              .filter((part) => part.trim().length > 0)
+              .at(-1)
+              ?.trim();
+          }
+        } catch {
+          // The summary is optional evidence; its read failure does not fail resume.
+          lastText = undefined;
+        }
+        return {
+          outcome: info.outcome,
+          busy:
+            info.time.busy !== undefined &&
+            (info.time.idle === undefined || info.time.busy > info.time.idle),
+          cost: info.cost,
+          updated: info.time.updated,
+          ...(lastText === undefined || lastText.length === 0 ? {} : { lastText }),
+        };
+      } catch {
+        return undefined;
+      }
+    },
+    waitTurn: (input) => waitForSessionTurn(client, input),
+  };
+
+  const conductBoard = pipelineName === "conduct" ? openBoard(projectDir) : undefined;
   const result =
-    pipelineName === "stack" && stackAgents
+    pipelineName === "conduct"
+      ? await runConductor({
+          runId,
+          projectDir,
+          workDir,
+          worktree: worktreeUsed,
+          baseCommit,
+          baseBranch,
+          task,
+          model,
+          modelExplicit,
+          autonomy: options.autonomy,
+          autonomyExplicit: options.autonomyExplicit,
+          timeoutMs: timeoutSeconds * 1000,
+          checks,
+          baseline,
+          agents: conductAgents ?? [],
+          workspaceFor: policies.workspaceFor,
+          maxCost,
+          policy,
+          board: conductBoard,
+          answer: options.answer,
+          resume: state,
+          runtime: conductRuntime,
+          mcp: { endpoint: openCodeRuntime.endpoint },
+          signal: controller.signal,
+          onLog: log,
+        })
+      : pipelineName === "stack" && stackAgents
       ? await runStack({
           agents: stackAgents,
           task,
@@ -3308,6 +3627,17 @@ async function main(): Promise<void> {
           signal: controller.signal,
           onProgress: printProgress,
         });
+
+  // The contract may move between the closing pass and apply: re-check before
+  // anything lands in the project, and stop for the human instead of merging.
+  if (pipelineName === "conduct" && result.state.status === "succeeded") {
+    try {
+      assertContractsUnchanged(result.state.workDir, result.state);
+    } catch (error) {
+      if (!(error instanceof ContractChangedError)) throw error;
+      suspendConductRun(result.state, result.runDir, error.change);
+    }
+  }
 
   if (pipelineName === "stack" && result.state.status === "succeeded") {
     try {
@@ -3366,6 +3696,26 @@ async function main(): Promise<void> {
     }
   }
 
+  // The conduct finale: the post-merge final gate, the run card on the board
+  // and the exit table. It runs after apply so the gate sees the merged tree,
+  // and before the human summary so that summary prints the final gate.
+  let conductExit: number | undefined;
+  if (pipelineName === "conduct") {
+    const finalized = await finalizeConductRun({
+      runId,
+      projectDir,
+      runDir: result.runDir,
+      state: result.state,
+      checks,
+      timeoutMs: timeoutSeconds * 1000,
+      signal: controller.signal,
+      board: conductBoard,
+      mergeCommand: result.state.apply?.mergeCommand,
+      log,
+    });
+    conductExit = finalized.exitCode;
+  }
+
   printHumanResult(result, missionPath);
 
   const appliedStatus = result.state.apply?.status;
@@ -3389,6 +3739,8 @@ async function main(): Promise<void> {
     console.log(JSON.stringify(result.state, null, 2));
   }
 
+  conductBoard?.close();
+
   const mergePending =
     merge &&
     worktreeUsed &&
@@ -3399,9 +3751,11 @@ async function main(): Promise<void> {
 
   runLock.release();
   process.exitCode =
-    pipelineName === "stack"
-      ? stackExitCode(result.state, mergePending)
-      : pipelineExitCode(result.state, mergePending);
+    pipelineName === "conduct"
+      ? (conductExit ?? conductExitCode(result.state))
+      : pipelineName === "stack"
+        ? stackExitCode(result.state, mergePending)
+        : pipelineExitCode(result.state, mergePending);
 }
 
 /** True when this module is the program, not an import from a test. */

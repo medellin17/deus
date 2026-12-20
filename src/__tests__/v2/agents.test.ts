@@ -86,8 +86,38 @@ void describe("loadAgents", () => {
       /no agents available for \/tmp\/empty: the server returned an empty agent list/,
     );
 
-    assert.deepEqual(calls, ["scoped", "default"]);
+    assert.deepEqual(calls, ["scoped", "default", "scoped"]);
     assert.equal(plannerCalled, false);
+  });
+
+  void it("retries once when a fresh location is still initializing", async () => {
+    const calls: string[] = [];
+    let scopedCalls = 0;
+    const client = {
+      agent: {
+        list: async (input?: { location?: { directory?: string } }) => {
+          if (input?.location === undefined) {
+            calls.push("default");
+            return { location: {}, data: [] };
+          }
+          scopedCalls += 1;
+          calls.push(`scoped-${scopedCalls}`);
+          const data =
+            scopedCalls === 1
+              ? []
+              : [{ id: "explore", name: "Explore", hidden: false, description: "" }];
+          return { location: {}, data };
+        },
+      },
+    } as unknown as OpenCodeClient;
+
+    const agents = await loadAgents(client, "/tmp/fresh-project");
+
+    assert.deepEqual(
+      agents.map((agent) => agent.name),
+      ["explore"],
+    );
+    assert.deepEqual(calls, ["scoped-1", "default", "scoped-2"]);
   });
 
   void it("bounds a silent agent list call", async () => {
