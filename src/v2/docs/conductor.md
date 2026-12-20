@@ -45,8 +45,11 @@ deus --cwd <project> --conduct --resume <runId> --autonomy balanced
   проверяются на границе (`conduct-tools.ts`).
 - **Overlay'и.** Сессия дирижёра получает `LEAD_DENY_RULES` +
   `CONTRACT_DENY_RULES` (нет `edit`, `read`, `shell`, `subagent`, сети). Read-ребёнок
-  получает `READ_ONLY_RULES`; change-ребёнок — обычный `SESSION_OVERLAY` плюс
-  contract deny.
+  получает `READ_ONLY_RULES` (и те же read-only матчеры в policy-loop его `wait`);
+  change-ребёнок — обычный `SESSION_OVERLAY` плюс contract deny (`SPEC.md`,
+  `PLAN.md`, `plan.json` — только чтение; `PLAN.md` пишется лишь `plan_update`).
+- `observe` читает `PLAN.md` через ту же realpath-проверку, что и `plan_update`:
+  симлинк наружу не отдаёт содержимое цели.
 - Это **не песочница**: shell-запись в контракт не перехватить. Настоящая защита
   `SPEC.md`/`PLAN.md` — hash-guard, deny-правила только defense-in-depth.
 
@@ -74,7 +77,7 @@ deus --cwd <project> --conduct --resume <runId> --autonomy balanced
 
 | Тул | Аргументы | Что делает |
 |---|---|---|
-| `spawn` | `title` 1..200, `goal` 1..8000, `done_when?` ≤ 2000, `agent` (живой список), `model?` (`provider/model[#variant]`), `mode?` `read`\|`change` (default `read`) | Карточка на доске → intent в состоянии → claim/start → дочерняя сессия с overlay роли → первый промпт очередью. Change-ребёнок занимает единственный слот. |
+| `spawn` | `title` 1..200, `goal` 1..8000, `done_when?` ≤ 2000, `agent` (живой список), `model?` (`provider/model[#variant]`), `mode?` `read`\|`change` (default `read`) | Карточка на доске → intent в состоянии → claim/start → дочерняя сессия с overlay роли → `sessionID`, baseline и `pendingPromptId` персистятся до первого промпта → первый промпт очередью. Change-ребёнок занимает единственный слот. |
 | `send` | `child`, `text` 1..8000 | `idle → running` под замком и `followUp` очередью. `failed` оживает так один раз (вторая попытка); после неё отказ. Второй не-терминальный change-ребёнок блокирует. |
 | `wait` | `child`, `timeout_ms?` 1000..600000 (default 120000) | Ждёт завершения текущего хода ребёнка, отвечая на его permission по политике. Таймаут — не ошибка: `still running`. |
 | `observe` | `child?` | Срез: фаза, автономность, waiting, дети (id/status/agent/mode/board/gate/summary), бюджет, текст `PLAN.md` (обрезан) и путь `SPEC.md`. Мир не меняет. |
@@ -100,6 +103,9 @@ deus --cwd <project> --conduct --resume <runId> --autonomy balanced
   `spawn`, `send` и `result` отказывают, пока есть другой change-ребёнок в
   `starting`, `running`, `idle` или `gating`. `starting` включён намеренно:
   карточка и сессия создаются вне замка.
+- `cancel` не применяет результат долгой операции к изменившемуся ребёнку:
+  при гонке с `send` старт хода фиксируется, а стоимость отменённого хода
+  пишется как unknown, не теряется.
 - `wait` сериализуется по ребёнку; уже отвеченные permission-id хранятся в
   `handledPermissionIds` (последние 50) и восстанавливаются на resume, поэтому
   два параллельных wait не отвечают на один запрос дважды.
@@ -129,7 +135,8 @@ deus --cwd <project> --conduct --resume <runId> --autonomy balanced
   не шлёт, другой текст для того же waiting id получает отказ.
 - Waiting с `origin: "runner"` (внешняя правка контракта) отвечается не
   доставкой текста дирижёру, а пере-базой hash'ей: контрактом владеет человек.
-- Пока прогон ждёт, все тулы кроме `observe` отказывают.
+- Пока прогон ждёт, все тулы кроме `observe` отказывают (проверка в
+  `checkConductCall` под мьютексом, поэтому параллельный вызов не проскакивает).
 
 ## Бюджет и ценовой пробел
 
@@ -139,7 +146,13 @@ deus --cwd <project> --conduct --resume <runId> --autonomy balanced
   `resolveTaskSession` находит сессию по `executionRef`.
 - Неизвестная стоимость никогда не превращается в ноль. С `--max-cost`
   неизвестная цена модели или неизвестная потраченная сумма отказывают до
-  платной работы; ход, завершившийся сверх потолка, валит прогон.
+  платной работы; ход, завершившийся сверх потолка, валит прогон (в том числе
+  сразу после `wait`, записавшего стоимость ребёнка). С `--max-cost`
+  одновременно допускается один оплачиваемый ход ребёнка: остальные `spawn`/`send`
+  отказывают, пока он `starting`/`running`.
+- Ход, переживший рестарт раннера, атрибутируется по персистентному baseline
+  (`turnBaseline` ребёнка и дирижёра) и `session.get`; если стоимость снять нельзя,
+  пишется шаг с `costKnown: false`, а не ноль.
 - Модель дирижёра: `--model` → `deus.json.model` →
   `subq/subq-savant-1.4#max` (`CONDUCT_DEFAULT_MODEL`). У `subq` нет записи в
   `MODEL_PRICES`, поэтому `--max-cost` с моделью по умолчанию честно падает на

@@ -57,6 +57,9 @@ export interface FollowUpResult {
   /** Cost and tokens of this turn only: the delta since our message boundary. */
   cost?: number;
   tokens?: TokenUsage;
+  /** Cost provenance of this turn; absent on failed turns that never finished. */
+  costKnown?: boolean;
+  costEstimated?: boolean;
   /** Set only when the turn itself failed; a board problem goes to `boardError`. */
   error?: string;
   sessionID: string;
@@ -136,7 +139,7 @@ export function assistantText(message: MessageLike): string {
     .join("");
 }
 
-function toTokens(tokens: {
+export function toTokens(tokens: {
   input: number;
   output: number;
   reasoning: number;
@@ -377,6 +380,8 @@ async function finish(
 ): Promise<FollowUpResult> {
   let cost: number | undefined;
   let tokens: TokenUsage | undefined;
+  let costKnown = false;
+  let costEstimated = false;
 
   try {
     const after = await withRequestDeadline(
@@ -393,11 +398,23 @@ async function finish(
     );
     cost = turn.cost;
     tokens = turn.tokens;
+    costKnown = turn.costKnown;
+    costEstimated = turn.costEstimated;
   } catch {
     // The answer arrived; a failed metadata read must not discard it.
   }
 
-  return { status: "completed", sessionID, text: text.trim(), cost, tokens, delivered, delivery };
+  return {
+    status: "completed",
+    sessionID,
+    text: text.trim(),
+    cost,
+    tokens,
+    costKnown,
+    costEstimated,
+    delivered,
+    delivery,
+  };
 }
 
 /**

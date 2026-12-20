@@ -982,7 +982,7 @@ void describe("send: queue into the live child session", () => {
     assert.equal(sent.wait, false);
     assert.equal(Object.hasOwn(sent, "delivery"), false, "FollowUpInput has no delivery field");
     assert.equal(sent.model, "test/model");
-    assert.deepEqual(h.baselineCalls, ["ses-child-1"]);
+    assert.deepEqual(h.baselineCalls, ["ses-conductor", "ses-child-1", "ses-conductor"]);
 
     const childState = result.state.conductor?.children[0];
     assert.equal(childState?.status, "running");
@@ -2035,16 +2035,33 @@ void describe("contract protection", () => {
       [
         "edit SPEC.md deny",
         "edit **/SPEC.md deny",
+        "edit PLAN.md deny",
+        "edit **/PLAN.md deny",
         "edit plan.json deny",
         "edit **/plan.json deny",
       ],
     );
 
     const policy = childPermissionPolicy(DEFAULT_POLICY);
-    for (const resource of ["SPEC.md", "nested/SPEC.md", "plan.json", "deep/dir/plan.json"]) {
+    for (const resource of [
+      "SPEC.md",
+      "nested/SPEC.md",
+      "PLAN.md",
+      "nested/PLAN.md",
+      "plan.json",
+      "deep/dir/plan.json",
+    ]) {
       const verdict = decidePermission(policy, { action: "edit", resources: [resource] });
       assert.equal(verdict.decision, "deny", `edit ${resource}`);
-      assert.match(verdict.reason, /belongs to the human|runner-owned/);
+      assert.match(verdict.reason, /belongs to the human|runner-owned|plan_update/);
+    }
+    const readPolicy = childPermissionPolicy(DEFAULT_POLICY, "read");
+    for (const action of ["edit", "shell", "subagent"]) {
+      assert.equal(
+        decidePermission(readPolicy, { action, resources: ["src/a.ts"] }).decision,
+        "deny",
+        `read child ${action}`,
+      );
     }
     assert.equal(
       decidePermission(policy, { action: "read", resources: ["SPEC.md"] }).decision,
@@ -2235,6 +2252,133 @@ void describe("contract protection", () => {
       (result.state.conductor?.events ?? []).some((event) => event.kind === "contract-answer"),
       true,
       "the answer is journaled",
+    );
+  });
+});
+
+void describe("review fixes: waiting, budget, containment and aborted gates", () => {
+  const FREE_MODEL = "tokenharbor/deepseek-v4.1-flash:free";
+
+  void it("refuses every tool except observe while waiting, including at the tool boundary", async () => {
+    const h = harness({
+      state: { waiting: true, children: [childView("child-1", "idle")] },
+    });
+    for (const name of [
+      "spawn",
+      "send",
+      "wait",
+      "result",
+      "cancel",
+      "needs_person",
+      "plan_update",
+    ] as const) {
+      const result = await call(h, name, validArgs(name));
+      assert.equal(result.isError, true, `${name} is refused while waiting`);
+      assert.match(textOf(result), /waiting for a human answer/);
+    }
+    const observed = await call(h, "observe", {});
+    assert.equal(observed.isError, undefined, "observe stays available while waiting");
+  });
+
+  void it("with --max-cost refuses a second in-flight paid child turn", async () => {
+    const h = harness({
+      state: {
+        maxCost: 1,
+        spentCost: 0,
+        costKnown: true,
+        agents: [{ id: "build", model: FREE_MODEL }],
+        children: [
+          {
+            id: "child-1",
+            agent: "build",
+            model: FREE_MODEL,
+            mode: "read",
+            status: "running",
+          },
+        ],
+      },
+    });
+    const spawned = await call(h, "spawn", {
+      title: "t",
+      goal: "g",
+      agent: "build",
+    });
+    assert.equal(spawned.isError, true);
+    assert.match(textOf(spawned), /one in-flight paid child turn/);
+
+    const hSend = harness({
+      state: {
+        maxCost: 1,
+        spentCost: 0,
+        costKnown: true,
+        children: [
+          {
+            id: "child-1",
+            agent: "build",
+            model: FREE_MODEL,
+            mode: "read",
+            status: "running",
+          },
+          {
+            id: "child-2",
+            agent: "build",
+            model: FREE_MODEL,
+            mode: "read",
+            status: "idle",
+          },
+        ],
+      },
+    });
+    const sent = await call(hSend, "send", { child: "child-2", text: "go" });
+    assert.equal(sent.isError, true);
+    assert.match(textOf(sent), /one in-flight paid child turn/);
+  });
+
+  void it("observe refuses a PLAN.md symlink that resolves outside the run directory", async () => {
+    const outside = tempDir();
+    fs.writeFileSync(path.join(outside, "secret.txt"), "TOP-SECRET-VALUE", "utf-8");
+    const h = runOps({
+      script: [{ tool: "observe" }],
+      resume: (dir) => conductRunState(dir, { sessionID: "ses-conductor" }),
+      prepareDir: (dir) => {
+        fs.symlinkSync(path.join(outside, "secret.txt"), path.join(dir, "PLAN.md"));
+      },
+    });
+    await h.done;
+
+    const text = textOf(h.results[0]);
+    assert.equal(h.results[0]?.isError, undefined);
+    assert.doesNotMatch(text, /TOP-SECRET-VALUE/, "the target outside the worktree is not read");
+    assert.match(text, /PLAN\.md недоступен/);
+  });
+
+  void it("does not cache or submit an aborted gate; the child returns to idle", async () => {
+    const h = runOps({
+      script: [{ tool: "result", args: { child: "child-1" } }],
+      resume: (dir) =>
+        conductRunState(dir, {
+          sessionID: "ses-conductor",
+          children: [
+            conductChild("child-1", "idle", "change", {
+              sessionID: "ses-child-1",
+              claimToken: "tok-1",
+            }),
+          ],
+        }),
+      gate: () => ({ status: "failed", aborted: true, checks: [], durationMs: 0 }),
+    });
+    const result = await h.done;
+
+    assert.equal(h.results[0]?.isError, true);
+    assert.match(textOf(h.results[0]), /gate aborted/);
+    const childState = result.state.conductor?.children[0];
+    assert.equal(childState?.status, "idle");
+    assert.equal(childState?.gate, undefined, "the aborted gate is not cached");
+    assert.equal(childState?.gateFingerprint, undefined);
+    assert.equal(
+      h.boardCalls.some((entry) => entry.op === "submit"),
+      false,
+      "nothing is submitted to the board",
     );
   });
 });

@@ -44,7 +44,7 @@ import {
 } from "./final-gate.ts";
 import { applyBaseline, runGate, type RunGateOptions } from "./gate.ts";
 import { isAncestor, listFiles, revParse } from "./gitflow.ts";
-import { LEAD_DENY_RULES, LEAD_POLICY } from "./lead.ts";
+import { LEAD_DENY_RULES } from "./lead.ts";
 import {
   DEFAULT_POLICY,
   type PermissionPolicy,
@@ -101,6 +101,8 @@ export const CONDUCT_CONTINUE_PROMPT =
 export const CONTRACT_DENY_RULES: PermissionRule[] = [
   { action: "edit", resource: "SPEC.md", effect: "deny" },
   { action: "edit", resource: "**/SPEC.md", effect: "deny" },
+  { action: "edit", resource: "PLAN.md", effect: "deny" },
+  { action: "edit", resource: "**/PLAN.md", effect: "deny" },
   { action: "edit", resource: "plan.json", effect: "deny" },
   { action: "edit", resource: "**/plan.json", effect: "deny" },
 ];
@@ -118,15 +120,37 @@ export const CONTRACT_DENY_MATCHERS: PermissionRuleDecision[] = [
     reason: "SPEC.md belongs to the human; the conductor changes PLAN.md through plan_update",
   },
   {
+    match: /\bedit\b[^\n]*(?:^|[\s/])PLAN\.md(?:\s|$)/i,
+    decision: "deny",
+    reason: "PLAN.md changes only through plan_update",
+  },
+  {
     match: /\bedit\b[^\n]*(?:^|[\s/])plan\.json(?:\s|$)/i,
     decision: "deny",
     reason: "plan.json is runner-owned; the conductor changes PLAN.md through plan_update",
   },
 ];
 
-/** Policy of a conduct child: the run policy plus the contract deny at the end. */
-export function childPermissionPolicy(policy: PermissionPolicy): PermissionPolicy {
-  return { ...policy, rules: [...policy.rules, ...CONTRACT_DENY_MATCHERS] };
+/** A read child may not write, run commands or spawn subagents through the policy loop either. */
+export const READ_ONLY_MATCHERS: PermissionRuleDecision[] = [
+  { match: /^(?:edit|write|patch|apply_patch)\b/i, decision: "deny", reason: "read child cannot edit" },
+  { match: /^shell\b/i, decision: "deny", reason: "read child cannot run commands" },
+  { match: /^subagent\b/i, decision: "deny", reason: "read child cannot spawn subagents" },
+];
+
+/** Policy of a conduct child: the run policy plus optional read-only and contract deny at the end. */
+export function childPermissionPolicy(
+  policy: PermissionPolicy,
+  mode: "read" | "change" = "change",
+): PermissionPolicy {
+  return {
+    ...policy,
+    rules: [
+      ...policy.rules,
+      ...(mode === "read" ? READ_ONLY_MATCHERS : []),
+      ...CONTRACT_DENY_MATCHERS,
+    ],
+  };
 }
 
 /**
@@ -172,7 +196,7 @@ export function childDispatchPrompt(
     info.mode === "read"
       ? "- только чтение: не изменяй файлы и не запускай команды."
       : "- меняй только то, что нужно задаче; минимальный дифф.",
-    "- не выходи за пределы рабочего каталога и не трогай SPEC.md: контракт принадлежит человеку.",
+    "- не выходи за пределы рабочего каталога и не трогай SPEC.md и PLAN.md: контракт принадлежит человеку.",
     "- приёмку делает раннер: тула accept нет, не проси её.",
     "",
     "## Deliverable",
@@ -185,12 +209,8 @@ export function childDispatchPrompt(
 }
 
 
-/**
- * Second line of the overlay: any permission the server still asks is denied.
- * The session-watch loop answers requests with this policy.
- */
-export const CONDUCTOR_POLICY: PermissionPolicy = LEAD_POLICY;
-
+// The conductor session's remaining permission requests are denied by the
+// server overlay before they are asked; the surface has no ask-capable tool.
 export type ConductAutonomy = "strict" | "balanced" | "auto";
 export type ConductPhase = "active" | "waiting" | "closing" | "done" | "failed";
 
@@ -206,6 +226,8 @@ export interface ConductChild extends ConductChildView {
   /** Monotonic; raised on every committed status change. Long results apply only to the same generation. */
   generation: number;
   lastPromptId?: string;
+  /** Prompt id persisted before delivery so a crash can attribute the in-flight turn. */
+  pendingPromptId?: string;
   /** Cost/token snapshot at prompt admission, consumed by the matching wait. */
   turnBaseline?: { cost: number; tokens?: TokenUsage };
   /** Permission request ids already answered, bounded; restored on resume. */
@@ -277,6 +299,10 @@ export interface ConductorState {
   eventsDropped?: number;
   waiting?: ConductWaiting;
   finalGate?: FinalGateVerdict;
+  /** Baseline of a conductor turn in flight; cleared when its cost is recorded. */
+  turnBaseline?: SessionBaseline;
+  /** True while a conductor prompt is in flight (persists across a crash). */
+  turnInFlight?: boolean;
   waitingSeq: number;
   childrenSeq: number;
   turns: number;
@@ -490,9 +516,39 @@ export function suspendConductRun(
     hashAfter: change.actual,
   });
   appendConductJournal(runDir, event);
-  setPhase(conductor, "waiting", `contract changed: ${change.path}`);
+  setPhase(conductor, "waiting", `contract changed: ${change.path}`, runDir);
   persistRunState(runDir, state);
   return event;
+}
+
+/**
+ * True only for a proven "session does not exist" answer. Timeouts, aborts,
+ * 5xx and transport errors are not proof of absence and must not be treated
+ * as a gone session by resume.
+ */
+export function isSessionGoneError(error: unknown): boolean {
+  if (error === null || typeof error !== "object") return false;
+  const value = error as {
+    status?: unknown;
+    statusCode?: unknown;
+    code?: unknown;
+    data?: { status?: unknown } | null;
+    message?: unknown;
+    cause?: unknown;
+  };
+  const status = value.status ?? value.statusCode ?? value.data?.status;
+  if (status === 404) return true;
+  const code = typeof value.code === "string" ? value.code.toLowerCase() : "";
+  if (code === "not_found" || code === "session_not_found") return true;
+  const message =
+    typeof value.message === "string" ? value.message : error instanceof Error ? error.message : "";
+  if (/timed out|timeout|aborted|ECONN|socket|network/i.test(message)) return false;
+  if (/\bsession\s+(?:was\s+)?not\s+found\b|\bsession\s+not\s+found\b/i.test(message)) return true;
+  const cause = value.cause;
+  if (cause !== undefined && cause !== error) {
+    return isSessionGoneError(cause);
+  }
+  return false;
 }
 
 export function hashAnswer(text: string): string {
@@ -722,14 +778,20 @@ export function recordConductEvent(
   return full;
 }
 
-function setPhase(conductor: ConductorState, phase: ConductPhase, detail?: string): void {
+function setPhase(
+  conductor: ConductorState,
+  phase: ConductPhase,
+  detail?: string,
+  runDir?: string,
+): void {
   if (conductor.phase === phase) return;
   conductor.phase = phase;
-  recordConductEvent(conductor, {
+  const event = recordConductEvent(conductor, {
     turn: conductor.turns,
     kind: "phase",
     detail: detail === undefined ? phase : `${phase}: ${detail}`,
   });
+  if (runDir !== undefined) appendConductJournal(runDir, event);
 }
 
 export type ClosingDecision = "done" | "rework" | "retry" | "failed";
@@ -927,6 +989,8 @@ export interface ConductSessionInfo {
   busy?: boolean;
   /** Whole-session cost; a turn delta is computed against `turnBaseline`. */
   cost?: number;
+  /** Whole-session tokens; needed to price a resumed turn when cost is unreported. */
+  tokens?: TokenUsage;
   /** Last session update, for the summary only. */
   updated?: number;
   /** Tail of the messages after the child's last prompt, for the summary only. */
@@ -1123,9 +1187,13 @@ async function runConductFinalGate(options: FinalizeConductOptions): Promise<voi
 
   // The contract may move between apply and the final gate: a changed
   // SPEC/PLAN stops the run for the human instead of being verified and
-  // reported as green. The gate is not run on a mismatched contract.
+  // reported as green. The gate is not run on a mismatched contract. The
+  // merged project tree is checked too: the final gate runs there.
   try {
     assertContractsUnchanged(state.workDir, state);
+    if (path.resolve(options.projectDir) !== path.resolve(state.workDir)) {
+      assertContractsUnchanged(options.projectDir, state);
+    }
   } catch (error) {
     if (!(error instanceof ContractChangedError)) throw error;
     suspendConductRun(state, options.runDir, error.change);
@@ -1515,6 +1583,14 @@ export function validateConductorCheckpoint(state: RunState): void {
     ) {
       throw new ConductCheckpointError(`child ${id}: sessionID must be a non-empty string`);
     }
+    if (
+      raw.pendingPromptId !== undefined &&
+      (typeof raw.pendingPromptId !== "string" || raw.pendingPromptId.length === 0)
+    ) {
+      throw new ConductCheckpointError(
+        `child ${id}: pendingPromptId must be a non-empty string`,
+      );
+    }
     if (raw.mode !== "read" && raw.mode !== "change") {
       throw new ConductCheckpointError(`child ${id}: mode must be read or change`);
     }
@@ -1637,7 +1713,13 @@ export async function resumeConductor(
   const conductor = state.conductor as ConductorState;
   const log = deps.log ?? ((): void => {});
   restoreConductorCounters(conductor);
-  conductor.contractHashes ??= hashContract(state.workDir);
+  // A checkpoint may miss one of the contract hashes (legacy or hand edit):
+  // take each missing hash from the current file, never leave a file unguarded.
+  const currentHashes = hashContract(state.workDir);
+  conductor.contractHashes = {
+    spec: conductor.contractHashes?.spec ?? currentHashes.spec,
+    plan: conductor.contractHashes?.plan ?? currentHashes.plan,
+  };
   fs.mkdirSync(deps.runDir, { recursive: true });
 
   const save = (): void => {
@@ -1678,6 +1760,55 @@ export async function resumeConductor(
     note(taskId, `resume: ${reason}`);
   };
 
+  // A turn that was in flight when the runner stopped has spent money that no
+  // in-memory step recorded. Attribute it from the baseline captured before
+  // the prompt, or record it as unknown: never let it disappear as known zero.
+  const resumeStamp = new Date().toISOString();
+  const resumedDurationMs = (): number => {
+    const started = Date.parse(state.updatedAt);
+    return Number.isFinite(started) ? Math.max(0, Date.parse(resumeStamp) - started) : 0;
+  };
+  const recordResumedTurn = (
+    stepId: string,
+    agent: string,
+    model: string | undefined,
+    sessionID: string,
+    baseline: SessionBaseline | undefined,
+    info: ConductSessionInfo,
+    failed: boolean,
+    text: string,
+  ): boolean => {
+    const outcomeFinished = info.outcome !== undefined;
+    const turn =
+      baseline === undefined
+        ? { cost: undefined, tokens: info.tokens, costKnown: false, costEstimated: false }
+        : turnCost(
+            { cost: info.cost, tokens: info.tokens },
+            baseline,
+            model,
+          );
+    const known = outcomeFinished && turn.costKnown;
+    state.steps.push({
+      stepId,
+      agent,
+      ...(model === undefined ? {} : { model }),
+      sessionID,
+      status: failed ? "failed" : "succeeded",
+      text,
+      transcript: text,
+      ...(failed ? { error: info.lastText?.trim() || "turn interrupted by runner restart" } : {}),
+      ...(turn.tokens === undefined ? {} : { tokens: turn.tokens }),
+      ...(known && turn.cost !== undefined ? { cost: turn.cost } : {}),
+      costEstimated: known ? turn.costEstimated : false,
+      costKnown: known,
+      startedAt: state.updatedAt,
+      endedAt: resumeStamp,
+      durationMs: resumedDurationMs(),
+      permissionDecisions: [],
+    });
+    return known;
+  };
+
   // The conductor session must still exist: a new one is never started
   // silently, and a waiting snapshot is kept for the human instead of being
   // replaced. The loop handles the missing-id case with its own message.
@@ -1690,10 +1821,30 @@ export async function resumeConductor(
       state.error = conductor.waiting
         ? "conductor session is gone: the waiting question is kept but no answer can be delivered"
         : "conductor session is gone: the checkpoint points at a session that no longer exists";
-      if (conductor.waiting === undefined) setPhase(conductor, "failed", state.error);
+      if (conductor.waiting === undefined) {
+        setPhase(conductor, "failed", state.error, deps.runDir);
+      }
       record("error", state.error);
       save();
       return { continue: false };
+    }
+    if (conductor.turnInFlight === true || conductor.turnBaseline !== undefined) {
+      const known = recordResumedTurn(
+        "conductor",
+        conductor.agent,
+        conductor.model,
+        conductor.sessionID,
+        conductor.turnBaseline,
+        info,
+        info.outcome !== "succeeded",
+        info.lastText?.trim() ?? "",
+      );
+      conductor.turnBaseline = undefined;
+      conductor.turnInFlight = undefined;
+      record(
+        "resume",
+        `conductor turn across restart: cost ${known ? "recovered from session delta" : "unknown"}`,
+      );
     }
   }
 
@@ -1734,48 +1885,84 @@ export async function resumeConductor(
       continue;
     }
 
+    const promptBoundary = child.lastPromptId ?? child.pendingPromptId;
     const info = await deps.runtime.sessionInfo(child.sessionID, {
       signal: deps.signal,
-      ...(child.lastPromptId === undefined ? {} : { afterPromptId: child.lastPromptId }),
+      ...(promptBoundary === undefined ? {} : { afterPromptId: promptBoundary }),
     });
     if (info === undefined) {
       child.status = "lost";
       child.generation += 1;
       child.turnBaseline = undefined;
+      child.pendingPromptId = undefined;
       child.summary = RESUME_LOST;
       record("resume", `${child.id}: ${RESUME_LOST} (${child.sessionID})`);
       blockCard(child.boardTaskId, RESUME_LOST, child.claimToken);
       continue;
     }
     if (info.outcome === "succeeded") {
-      child.status = "idle";
-      child.generation += 1;
-      child.turnBaseline = undefined;
-      child.summary = clipConductText(
+      const summary = clipConductText(
         info.lastText?.trim() || "turn finished",
         CONDUCT_CHILD_SUMMARY_MAX_CHARS,
       );
-      record("resume", `${child.id}: session succeeded -> idle`);
+      const known = recordResumedTurn(
+        child.id,
+        child.agent,
+        child.model,
+        child.sessionID,
+        child.turnBaseline,
+        info,
+        false,
+        summary,
+      );
+      child.status = "idle";
+      child.generation += 1;
+      child.turnBaseline = undefined;
+      child.lastPromptId = promptBoundary;
+      child.pendingPromptId = undefined;
+      child.summary = summary;
+      record(
+        "resume",
+        `${child.id}: session succeeded -> idle (turn cost ${known ? "recovered" : "unknown"})`,
+      );
       continue;
     }
     if (info.outcome === "failed" || info.outcome === "interrupted") {
-      child.status = "failed";
-      child.generation += 1;
-      child.turnBaseline = undefined;
-      child.summary = clipConductText(
+      const summary = clipConductText(
         `${info.outcome}: ${info.lastText?.trim() || "no answer"}`,
         CONDUCT_CHILD_SUMMARY_MAX_CHARS,
       );
-      record("resume", `${child.id}: session ${info.outcome} -> failed`);
+      const known = recordResumedTurn(
+        child.id,
+        child.agent,
+        child.model,
+        child.sessionID,
+        child.turnBaseline,
+        info,
+        true,
+        info.lastText?.trim() ?? "",
+      );
+      child.status = "failed";
+      child.generation += 1;
+      child.turnBaseline = undefined;
+      child.lastPromptId = promptBoundary;
+      child.pendingPromptId = undefined;
+      child.summary = summary;
+      record(
+        "resume",
+        `${child.id}: session ${info.outcome} -> failed (turn cost ${known ? "recovered" : "unknown"})`,
+      );
       continue;
     }
 
     // outcome undefined: the session still owns a turn (busy or quiet). No
     // output alone is not proof of loss, so the child stays running; only the
-    // summary learns what the last messages said.
+    // summary learns what the last messages said. A starting child keeps the
+    // change slot and adopts its pre-delivery prompt id as the boundary.
     if (child.status === "starting") {
       child.status = "running";
       child.generation += 1;
+      child.lastPromptId = child.lastPromptId ?? child.pendingPromptId;
       record("resume", `${child.id}: starting with a session -> running`);
     }
     if (info.lastText !== undefined && info.lastText.trim().length > 0) {
@@ -1877,9 +2064,15 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
   state.conductor = conductor;
   if (options.autonomyExplicit === true) conductor.autonomy = options.autonomy;
   if (!options.resume) conductor.model = options.model;
-  conductor.contractHashes ??= hashContract(state.workDir);
+  {
+    const currentHashes = hashContract(state.workDir);
+    conductor.contractHashes = {
+      spec: conductor.contractHashes?.spec ?? currentHashes.spec,
+      plan: conductor.contractHashes?.plan ?? currentHashes.plan,
+    };
+  }
   if (conductor.phase === "waiting" && !conductor.waiting) {
-    setPhase(conductor, "active", "waiting snapshot is missing");
+    setPhase(conductor, "active", "waiting snapshot is missing", runDir);
   }
 
   const save = (): void => {
@@ -1893,7 +2086,7 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
   ): ConductorResult => {
     state.status = status;
     state.error = error;
-    if (phase !== undefined) setPhase(conductor, phase, error);
+    if (phase !== undefined) setPhase(conductor, phase, error, runDir);
     if (status === "failed") conductor.error = error;
     save();
     return { runDir, state };
@@ -1912,14 +2105,26 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
     startedAt: string,
     startedMs: number,
   ): void => {
+    conductor.turnBaseline = undefined;
+    conductor.turnInFlight = undefined;
     if (conductor.sessionID === undefined) return;
     const paid =
       result.status === "completed" ||
       result.delivered === true ||
       result.cost !== undefined ||
       result.tokens !== undefined;
-    if (!paid) return;
-    const resolved = resolveCost(conductor.model, result.cost, result.tokens);
+    if (!paid) {
+      save();
+      return;
+    }
+    const resolved =
+      result.costKnown === true
+        ? {
+            cost: result.cost,
+            costEstimated: result.costEstimated === true,
+            costKnown: true,
+          }
+        : resolveCost(conductor.model, result.cost, result.tokens);
     state.steps.push({
       stepId: "conductor",
       agent: conductor.agent,
@@ -2040,7 +2245,7 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
           conductor.contractHashes = hashContract(state.workDir);
         }
         conductor.waiting = undefined;
-        setPhase(conductor, "active", "answer already delivered");
+        setPhase(conductor, "active", "answer already delivered", runDir);
         pending = { text: CONDUCT_CONTINUE_PROMPT };
       } else if (waiting.origin === "runner") {
         // A runner waiting is a contract question: the human owns the
@@ -2057,7 +2262,7 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
           detail: `human answer: ${options.answer}`,
         });
         appendConductJournal(runDir, event);
-        setPhase(conductor, "active", `contract re-based after ${waiting.id}`);
+        setPhase(conductor, "active", `contract re-based after ${waiting.id}`, runDir);
         save();
         pending = { text: CONDUCT_CONTINUE_PROMPT };
       } else {
@@ -2270,6 +2475,9 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
       });
       sessionID = session.id;
 
+      const firstPromptId = serviceMessageId(
+        `conduct-${options.runId}-${intent.childId}-1`,
+      );
       let baseline: SessionBaseline | undefined;
       try {
         baseline = await options.runtime.sessionBaseline(sessionID, {
@@ -2281,6 +2489,26 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
         baseline = undefined;
       }
 
+      // Persist the session and its turn boundary before the prompt is sent:
+      // a crash after delivery must not forget a live child (slot + cost).
+      const prepared = await lock(() => {
+        const child = childOf();
+        if (child === undefined || child.generation !== intent.generation) return false;
+        child.sessionID = sessionID;
+        child.pendingPromptId = firstPromptId;
+        child.turnBaseline = baseline;
+        save();
+        return true;
+      });
+      if (!prepared) {
+        await options.runtime.interruptSession(sessionID).catch(() => undefined);
+        return {
+          text: `spawn: ${intent.childId} changed concurrently; the late session result was discarded`,
+          isError: true,
+          status: "error",
+        };
+      }
+
       const delivered = await options.runtime.followUp({
         sessionID,
         text: childDispatchPrompt(input, {
@@ -2289,7 +2517,7 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
           mode: input.mode,
           workDir: state.workDir,
         }),
-        id: serviceMessageId(`conduct-${options.runId}-${intent.childId}-1`),
+        id: firstPromptId,
         wait: false,
         model: intent.model,
         signal: call.signal,
@@ -2314,8 +2542,9 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
           return false;
         }
         child.sessionID = sessionID;
-        child.lastPromptId = delivered.promptId;
+        child.lastPromptId = delivered.promptId ?? firstPromptId;
         child.turnBaseline = baseline;
+        child.pendingPromptId = undefined;
         // The card is claimed by this run: `result` needs the token to submit
         // and accept it later (Board.submit is strictly token-owned).
         child.claimToken = claimToken;
@@ -2357,6 +2586,8 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
           child.status = "failed";
           child.generation += 1;
           if (sessionID !== undefined) child.sessionID = sessionID;
+          child.pendingPromptId = undefined;
+          child.turnBaseline = undefined;
           child.summary = clipConductText(reason, CONDUCT_CHILD_SUMMARY_MAX_CHARS);
         }
         const note = clipConductText(`spawn failed: ${reason}`, 500);
@@ -2480,9 +2711,35 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
       baseline = undefined;
     }
 
+    const sendPromptId = serviceMessageId(
+      `conduct-${options.runId}-${intent.childId}-send-${intent.generation}`,
+    );
+    const prepared = await lock(() => {
+      const child = findChildOf(intent.childId);
+      if (
+        child === undefined ||
+        child.generation !== intent.generation ||
+        child.status !== "running"
+      ) {
+        return false;
+      }
+      child.pendingPromptId = sendPromptId;
+      child.turnBaseline = baseline;
+      save();
+      return true;
+    });
+    if (!prepared) {
+      return {
+        text: `send: ${intent.childId} changed before its message was sent; nothing was queued`,
+        isError: true,
+        status: "refused",
+      };
+    }
+
     const delivered = await options.runtime.followUp({
       sessionID: intent.sessionID,
       text: input.text,
+      id: sendPromptId,
       wait: false,
       model: intent.model,
       signal: call.signal,
@@ -2500,6 +2757,8 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
           child.status = intent.priorStatus;
           if (intent.revived) child.attempts = intent.priorAttempts;
           child.generation += 1;
+          child.pendingPromptId = undefined;
+          child.turnBaseline = undefined;
           child.summary = clipConductText(
             `send failed: ${reason}`,
             CONDUCT_CHILD_SUMMARY_MAX_CHARS,
@@ -2523,6 +2782,7 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
         save();
         return;
       }
+      child.pendingPromptId = undefined;
       if (deliveryUnknown) {
         // The message may or may not be queued. Without a boundary a wait
         // cannot attribute an answer, so the old boundary is dropped too.
@@ -2530,7 +2790,7 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
         child.turnBaseline = undefined;
         child.summary = "message delivery unknown; do not resend blindly";
       } else {
-        child.lastPromptId = delivered.promptId;
+        child.lastPromptId = delivered.promptId ?? sendPromptId;
         child.turnBaseline = baseline;
         child.summary = undefined;
         if (intent.revived) {
@@ -2586,10 +2846,16 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
       return { text: `observe: unknown child "${filter}"`, isError: true, status: "refused" };
     }
     const facts = deps.toolState();
-    const plan = readTextPreview(
-      path.join(state.workDir, "PLAN.md"),
-      OBSERVE_PLAN_TEXT_MAX * 4,
-    );
+    let plan: { text: string; truncated: boolean } | undefined;
+    let planRefused = false;
+    try {
+      const target = resolvePlanTarget(state.workDir);
+      if (target.exists) {
+        plan = readTextPreview(target.file, OBSERVE_PLAN_TEXT_MAX * 4);
+      }
+    } catch {
+      planRefused = true;
+    }
     const snapshot = {
       run: options.runId,
       phase: conductor.phase,
@@ -2622,8 +2888,9 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
         spent: facts.spentCost,
         costKnown: facts.costKnown,
       },
-      plan:
-        plan === undefined
+      plan: planRefused
+        ? "(PLAN.md недоступен: путь вне рабочего каталога)"
+        : plan === undefined
           ? "(PLAN.md отсутствует)"
           : clipConductText(
               plan.truncated ? `${plan.text}…` : plan.text,
@@ -2671,6 +2938,7 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
       turnBaseline?: { cost: number; tokens?: TokenUsage };
       wasRunning: boolean;
       status: ConductChildStatus;
+      generation: number;
     };
     try {
       intent = await lock(() => {
@@ -2694,6 +2962,7 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
           turnBaseline: child.turnBaseline,
           wasRunning: child.status === "running",
           status: child.status,
+          generation: child.generation,
         };
       });
     } catch (error) {
@@ -2775,27 +3044,35 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
       }
       // The cancelled turn is recorded once, like a matching wait would: only
       // while the turn is still the child's own (a wait may have just consumed
-      // it and cleared the baseline).
-      if (intent.wasRunning && child.status === "running" && intent.sessionID !== undefined) {
+      // it and cleared the baseline). A turn started/attributed concurrently
+      // after the cancel began (generation moved, e.g. send revived/started the
+      // child) is recorded fail-closed as unknown instead of dropped.
+      const moved = child.generation !== intent.generation;
+      if (child.status === "running" && child.sessionID !== undefined) {
+        const turn =
+          !moved && intent.wasRunning && intent.turnBaseline !== undefined
+            ? cancelledTurn
+            : { cost: undefined, tokens: undefined, costKnown: false, costEstimated: false };
         state.steps.push({
           stepId: child.id,
           agent: child.agent,
           model: child.model,
-          sessionID: intent.sessionID,
+          sessionID: child.sessionID,
           status: "failed",
           text: "",
           transcript: "",
           error: `cancelled: ${input.reason}`,
-          tokens: cancelledTurn.tokens,
-          cost: cancelledTurn.cost,
-          costEstimated: cancelledTurn.costEstimated,
-          costKnown: cancelledTurn.costKnown,
+          ...(turn.tokens === undefined ? {} : { tokens: turn.tokens }),
+          ...(turn.cost === undefined ? {} : { cost: turn.cost }),
+          costEstimated: turn.costEstimated,
+          costKnown: turn.costKnown,
           startedAt: turnStartedAt,
           endedAt: new Date().toISOString(),
           durationMs: Date.now() - turnStarted,
           permissionDecisions: [],
         });
         child.turnBaseline = undefined;
+        child.pendingPromptId = undefined;
       }
       child.status = "cancelled";
       child.generation += 1;
@@ -2854,6 +3131,17 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
     if (child === undefined) {
       return { text: `wait: unknown child "${input.child}"`, isError: true, status: "refused" };
     }
+    if (conductor.phase === "waiting") {
+      return {
+        text: "wait: the run is waiting for a human answer",
+        isError: true,
+        status: "refused",
+      };
+    }
+    const capBefore = checkConductCap(state, options.maxCost);
+    if (capBefore !== undefined) {
+      return { text: `wait: ${capBefore}`, isError: true, status: "refused" };
+    }
     if (child.status !== "running") {
       return {
         text: `wait: child ${child.id} is ${child.status}; only a running child has a turn to wait for`,
@@ -2862,7 +3150,7 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
       };
     }
     const sessionID = child.sessionID;
-    const promptId = child.lastPromptId;
+    const promptId = child.lastPromptId ?? child.pendingPromptId;
     if (sessionID === undefined || promptId === undefined) {
       return {
         text: `wait: child ${child.id} has no turn boundary (lastPromptId); the answer cannot be attributed to a turn`,
@@ -2901,7 +3189,7 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
       signal: call.signal,
       // Children inherit the run policy plus the contract deny at the end:
       // last match wins, so no policy file can re-allow a contract write.
-      policy: childPermissionPolicy(options.policy ?? DEFAULT_POLICY),
+      policy: childPermissionPolicy(options.policy ?? DEFAULT_POLICY, child.mode),
       handled,
       onAnswered: (decision) => persistAnswered(decision.requestID),
       log: (message) => log(`wait ${input.child}: ${message}`),
@@ -2929,6 +3217,13 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
           status: "ok",
         };
       }
+      if (conductor.phase === "waiting") {
+        return {
+          text: "wait: the run is waiting for a human answer; the turn result stays for the next wait",
+          isError: true,
+          status: "refused",
+        };
+      }
       if (watched.status === "timeout" || watched.status === "aborted") {
         return {
           text:
@@ -2944,6 +3239,7 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
       current.status = watched.status === "idle" ? "idle" : lost ? "lost" : "failed";
       current.generation += 1;
       current.turnBaseline = undefined;
+      current.pendingPromptId = undefined;
       const tail = clipConductText(watched.text ?? "", CONDUCT_CHILD_SUMMARY_MAX_CHARS);
       current.summary = clipConductText(
         watched.status === "idle" ? tail || "turn finished" : (watched.error ?? "turn failed"),
@@ -2990,18 +3286,21 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
       const costLabel = watched.costKnown
         ? `$${(watched.cost ?? 0).toFixed(4)}${watched.costEstimated ? " (estimated)" : ""}`
         : "unknown";
+      const capAfter = checkConductCapAfterTurn(state, options.maxCost);
       if (watched.status === "idle") {
         return {
           text:
             `wait: ${current.id} finished its turn (idle); cost ${costLabel}; ` +
             `permissions answered: ${watched.permissionsAnswered}` +
+            `${capAfter === undefined ? "" : `\nbudget stop: ${capAfter}`}` +
             `${tail.length > 0 ? `\n\n${tail}` : ""}`,
-          status: "ok",
+          ...(capAfter === undefined ? { status: "ok" as const } : { isError: true, status: "error" as const }),
         };
       }
       return {
         text:
           `wait: ${current.id} ${current.status}: ${watched.error ?? "the turn failed"}` +
+          `${capAfter === undefined ? "" : `\nbudget stop: ${capAfter}`}` +
           `${tail.length > 0 ? `\n\n${tail}` : ""}`,
         isError: true,
         status: "error",
@@ -3106,6 +3405,43 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
       gate = applyBaseline(options.baseline === false ? undefined : state.baseline, raw);
     }
 
+    // An aborted gate is not a red gate: never cache it or submit it as the
+    // child's verification. The child returns to idle and a retry runs again.
+    if (gate.aborted === true) {
+      return lock((): ConductOutcome => {
+        const current = findChildOf(intent.childId);
+        if (current === undefined) {
+          return {
+            text: `result: child ${intent.childId} disappeared`,
+            isError: true,
+            status: "error",
+          };
+        }
+        if (current.generation !== intent.generation) {
+          recordConductEvent(conductor, {
+            turn: conductor.turns,
+            kind: "stale-result",
+            tool: "result",
+            detail: `${intent.childId} changed while its gate was aborted`,
+          });
+          save();
+          return {
+            text: `result: ${intent.childId} changed while its gate was aborted; nothing was recorded`,
+            status: "ok",
+          };
+        }
+        current.status = "idle";
+        current.generation += 1;
+        current.summary = "gate aborted; call result again to rerun it";
+        save();
+        return {
+          text: `result: ${intent.childId} gate aborted (run interrupted or timed out); nothing was cached; call result again`,
+          isError: true,
+          status: "error",
+        };
+      });
+    }
+
     try {
       assertContractsUnchanged(state.workDir, state);
     } catch (error) {
@@ -3146,14 +3482,16 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
       if (cached) {
         // This exact tree was already gated and submitted: a repeat reports
         // the stored evidence instead of running the gate or submitting twice.
+        let acceptError: string | undefined;
         if (gate.status === "passed") {
           try {
             accept(current.boardTaskId, actor);
             current.status = "done";
           } catch (error) {
+            acceptError = error instanceof Error ? error.message : String(error);
             current.status = "idle";
             current.summary = clipConductText(
-              `accept failed: ${error instanceof Error ? error.message : String(error)}`,
+              `accept failed: ${acceptError}`,
               CONDUCT_CHILD_SUMMARY_MAX_CHARS,
             );
           }
@@ -3162,6 +3500,22 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
         }
         current.generation += 1;
         save();
+        if (acceptError !== undefined) {
+          recordConductEvent(conductor, {
+            turn: conductor.turns,
+            kind: "error",
+            tool: "result",
+            detail: `board: ${acceptError}`,
+          });
+          save();
+          return {
+            text:
+              `result: ${intent.childId} gate passed (cached) but accept failed: ${acceptError}; ` +
+              "the child is idle and the card was not accepted",
+            isError: true,
+            status: "error",
+          };
+        }
         return {
           text:
             `result: ${intent.childId} gate ${gate.status} ` +
@@ -3345,7 +3699,7 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
             origin: "conductor",
             requestedAt: new Date().toISOString(),
           };
-          setPhase(conductor, "waiting", input.question);
+          setPhase(conductor, "waiting", input.question, runDir);
           save();
           return {
             text:
@@ -3464,6 +3818,23 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
         deadlineAt: turnDeadlineAt,
       };
 
+      // Persist the turn baseline before the prompt is admitted: a crash while
+      // the turn runs then still allows cost attribution (or fail-closed unknown).
+      let turnBaseline: SessionBaseline | undefined;
+      try {
+        turnBaseline = await options.runtime.sessionBaseline(conductor.sessionID, {
+          signal: turnController.signal,
+          deadlineAt: turnDeadlineAt,
+        });
+      } catch {
+        turnBaseline = undefined;
+      }
+      await lock(() => {
+        conductor.turnBaseline = turnBaseline;
+        conductor.turnInFlight = true;
+        save();
+      });
+
       let result: FollowUpResult;
       try {
         result = await options.runtime.followUp({
@@ -3531,14 +3902,14 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
         const waiting = conductor.waiting;
         recordAnswerDelivery(waiting, options.answer, result.promptId);
         conductor.waiting = undefined;
-        setPhase(conductor, "active", `answer delivered for ${waiting.id}`);
+        setPhase(conductor, "active", `answer delivered for ${waiting.id}`, runDir);
       }
       answerWaitingId = undefined;
 
       if (conductor.waiting) {
         state.status = "waiting";
         state.error = undefined;
-        setPhase(conductor, "waiting", conductor.waiting.question);
+        setPhase(conductor, "waiting", conductor.waiting.question, runDir);
         save();
         return { runDir, state };
       }
@@ -3566,7 +3937,7 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
       }
 
       // No tool calls and all children terminal: the route is closing.
-      setPhase(conductor, "closing", `attempt ${conductor.closeAttempt + 1}`);
+      setPhase(conductor, "closing", `attempt ${conductor.closeAttempt + 1}`, runDir);
       conductor.closeAttempt += 1;
       save();
 
@@ -3592,12 +3963,12 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
           return finish("succeeded", undefined, "done");
         }
         case "rework":
-          setPhase(conductor, "active", "children need work");
+          setPhase(conductor, "active", "children need work", runDir);
           pending = { text: conductorReworkPrompt(conductor) };
           save();
           break;
         case "retry":
-          setPhase(conductor, "active", "closing gate failed");
+          setPhase(conductor, "active", "closing gate failed", runDir);
           pending = { text: conductorGatePrompt(applied, conductor.closeAttempt) };
           save();
           break;

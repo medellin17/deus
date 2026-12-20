@@ -638,6 +638,25 @@ function assertTurnBudget(state: ConductToolState, tool: ConductToolName): void 
 }
 
 /** One change child in the tree: any other non-terminal change child blocks it. */
+/** With a cost cap, at most one paid child turn may be in flight at a time. */
+function assertOnePaidChild(
+  state: ConductToolState,
+  tool: ConductToolName,
+  selfId?: string,
+): void {
+  if (state.maxCost === undefined) return;
+  const inFlight = state.children.find(
+    (child) =>
+      child.id !== selfId &&
+      (child.status === "running" || child.status === "starting"),
+  );
+  if (inFlight !== undefined) {
+    throw new ConductRefusal(
+      `${tool}: --max-cost allows one in-flight paid child turn; ${inFlight.id} is ${inFlight.status}`,
+    );
+  }
+}
+
 function assertNoOtherChangeChild(
   state: ConductToolState,
   tool: ConductToolName,
@@ -793,6 +812,7 @@ export function checkConductCall(input: ConductToolInput, state: ConductToolStat
   switch (input.tool) {
     case "spawn": {
       assertTurnBudget(state, input.tool);
+      assertNotWaiting(state, input.tool);
       const agent = findAgent(state, input.agent);
       assertSessionDirectory(state, agent.id);
       if (input.mode === "change") {
@@ -812,6 +832,7 @@ export function checkConductCall(input: ConductToolInput, state: ConductToolStat
       }
       assertModelRef(input.model, input.tool);
       assertBudget(state, input.tool, input.model ?? agent.model);
+      assertOnePaidChild(state, input.tool);
       return;
     }
     case "send": {
@@ -838,6 +859,7 @@ export function checkConductCall(input: ConductToolInput, state: ConductToolStat
       }
       assertSessionDirectory(state, child.agent);
       assertBudget(state, input.tool, child.model);
+      assertOnePaidChild(state, input.tool, child.id);
       return;
     }
     case "wait": {
@@ -852,6 +874,7 @@ export function checkConductCall(input: ConductToolInput, state: ConductToolStat
       return;
     }
     case "result": {
+      assertNotWaiting(state, input.tool);
       const child = findChild(state, input.child);
       assertMutableChild(child);
       if (child.mode === "change") {
@@ -862,6 +885,7 @@ export function checkConductCall(input: ConductToolInput, state: ConductToolStat
       return;
     }
     case "cancel": {
+      assertNotWaiting(state, input.tool);
       const child = findChild(state, input.child);
       // The table allows cancel from every live status and from the terminal
       // failed/lost; done and cancelled stay immutable.
@@ -869,6 +893,7 @@ export function checkConductCall(input: ConductToolInput, state: ConductToolStat
       return;
     }
     case "needs_person": {
+      assertNotWaiting(state, input.tool);
       const busy = state.children.find(
         (child) => child.status === "running" || child.status === "gating",
       );

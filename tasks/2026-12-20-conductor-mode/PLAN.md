@@ -852,7 +852,7 @@ A9 и M2: conducted worktree должен быть применён и смер�
 Повторяет финальную последовательность team (baseline из исходного дерева, финальный gate на exit-tree, отчёт `.deus/runs/<runId>/final-gate.json`) и pipeline apply. Карточка `done` только при exit 0; при final gate failed карточка прогона cancelled/blocked с отчётом.
 
 #### Зависимости и деградация
-Зависит от K9, K13 (hash-guard перед apply/final gate) и K14 (resume). Если apply упал: exit по состоянию (`apply.status`), карточка не done. Если финальный gate failed после merge: exit 1, отчёт записан, карточка blocked с путём отчёта; rollback не делается (как team).
+Зависит от K9, K13 (hash-guard перед apply/final gate) и K14 (resume). Если apply упал: exit по состоянию (`apply.status`), карточка не done. Если финальный gate failed после merge: exit 1, отчёт записан, карточка прогона и карточки детей отменяются (канон C24), rollback не делается (как team).
 
 #### Как проверить?
 - `node --import tsx --test src/__tests__/v2/cli-conduct.test.ts` → exit 0 на fake apply/gate/board:

@@ -45,6 +45,7 @@ import {
   ContractChangedError,
   finalizeConductRun,
   interruptSessionStrict,
+  isSessionGoneError,
   runConductor,
   suspendConductRun,
   validateConductorCheckpoint,
@@ -92,6 +93,7 @@ import {
   followUp,
   listSessionMessages,
   readSessionBaseline,
+  toTokens,
 } from "./sessions.ts";
 import { waitForSessionTurn } from "./session-watch.ts";
 import { runSwarm, swarmExitCode, SwarmError, type SwarmLimits } from "./swarm.ts";
@@ -3167,6 +3169,14 @@ async function main(): Promise<void> {
     throw new Error("--approve-mission is only valid for an auto pipeline resume");
   }
 
+  // An explicit autonomy on a conduct resume overrides the checkpoint before
+  // the waiting shortcut: the waiting path must persist it, otherwise the
+  // answer would later resume under the old (possibly looser) level.
+  if (pipelineName === "conduct" && state?.conductor && options.autonomyExplicit) {
+    state.conductor.autonomy = options.autonomy;
+    persistRunState(runDirFor(projectDir, runId), state);
+  }
+
   // Waiting without an answer: print the checkpoint and its commands, touch no
   // session, take no lock and create no worktree.
   if (
@@ -3537,11 +3547,15 @@ async function main(): Promise<void> {
             info.time.busy !== undefined &&
             (info.time.idle === undefined || info.time.busy > info.time.idle),
           cost: info.cost,
+          tokens: info.tokens ? toTokens(info.tokens) : undefined,
           updated: info.time.updated,
           ...(lastText === undefined || lastText.length === 0 ? {} : { lastText }),
         };
-      } catch {
-        return undefined;
+      } catch (error) {
+        // Only a proven "session not found" is gone (undefined); a timeout or
+        // a 5xx must fail the resume loudly instead of marking children lost.
+        if (isSessionGoneError(error)) return undefined;
+        throw error;
       }
     },
     waitTurn: (input) => waitForSessionTurn(client, input),
@@ -3633,6 +3647,12 @@ async function main(): Promise<void> {
   if (pipelineName === "conduct" && result.state.status === "succeeded") {
     try {
       assertContractsUnchanged(result.state.workDir, result.state);
+      if (
+        result.state.worktree &&
+        path.resolve(projectDir) !== path.resolve(result.state.workDir)
+      ) {
+        assertContractsUnchanged(projectDir, result.state);
+      }
     } catch (error) {
       if (!(error instanceof ContractChangedError)) throw error;
       suspendConductRun(result.state, result.runDir, error.change);

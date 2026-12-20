@@ -34,6 +34,17 @@ OpenCode 2.6.6 с клиентом `@opencode/client` 2.3.2.
 Нет. При новом запросе по conductor-режиму: вход через `INDEX.md`, факты —
 `src/v2/docs/conductor.md` и ADR `docs/adr/0001-conductor-mode.md`.
 
+## Постревью-фиксы (2026-12-21)
+
+Независимое ревью `716384e` нашло 8 Major и 10 Minor; исправлены:
+стоимость ходов при рестарте, `--autonomy` на waiting-resume, waiting-guard
+под мьютексом, generation-guard `cancel`, один in-flight оплачиваемый ребёнок
+при `--max-cost`, персист `sessionID` до первого промпта, различение
+«session not found» и транзиентной ошибки, realpath-проверка `observe` для
+`PLAN.md`; остальные Minors — в коде/доках. Type-only цикл `types ↔ conduct`
+оставлен как архитектурная заметка. Проверки: typecheck 0, conduct-набор
+210/210, полный `npm test` 1873/1873.
+
 ## Артефакты
 
 - SPEC/PLAN: `SPEC.md`, `PLAN.md` рядом.

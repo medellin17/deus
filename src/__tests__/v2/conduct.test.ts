@@ -19,6 +19,7 @@ import {
   finalizeConductRun,
   hashAnswer,
   interruptSessionStrict,
+  isSessionGoneError,
   recordConductEvent,
   resumeConductor,
   runConductor,
@@ -2107,5 +2108,150 @@ void describe("resume: the loop after a restart", () => {
     assert.equal(conductExitCode(result.state), 2);
     assert.equal(fake.prompts.length, 0);
     assert.equal(infoCalls, 0, "no session is touched before the human answers");
+  });
+});
+
+void describe("review fixes: resume cost, partial hashes and gone-session detection", () => {
+  void it("records a resumed child turn's cost from the session delta instead of dropping it", async () => {
+    const dir = tempDir();
+    const check = await resumeCheckpoint({
+      dir,
+      conductor: {
+        children: [
+          child("child-1", "running", "read", {
+            model: "tokenharbor/deepseek-v4.1-flash",
+            lastPromptId: "msg-1",
+            turnBaseline: { cost: 1 },
+          }),
+        ],
+      },
+      sessionInfo: (sessionID) =>
+        sessionID === "ses-child-1"
+          ? { outcome: "succeeded", cost: 1.4, lastText: "done" }
+          : {},
+    });
+
+    const step = check.state.steps.find((entry) => entry.stepId === "child-1");
+    assert.ok(step, "the resumed turn is written as a step");
+    assert.equal(step.status, "succeeded");
+    assert.equal(step.costKnown, true);
+    assert.ok(step.cost !== undefined && Math.abs(step.cost - 0.4) < 1e-9, `cost=${step.cost}`);
+    assert.equal(check.state.conductor?.children[0]?.turnBaseline, undefined);
+  });
+
+  void it("records a resumed child turn with unknowable cost as unknown, never zero", async () => {
+    const dir = tempDir();
+    const check = await resumeCheckpoint({
+      dir,
+      conductor: {
+        children: [
+          child("child-1", "running", "read", {
+            model: "test/unpriced",
+            lastPromptId: "msg-1",
+            turnBaseline: { cost: 1 },
+          }),
+        ],
+      },
+      sessionInfo: (sessionID) =>
+        sessionID === "ses-child-1" ? { outcome: "succeeded", lastText: "done" } : {},
+    });
+
+    const step = check.state.steps.find((entry) => entry.stepId === "child-1");
+    assert.ok(step, "the resumed turn is still recorded");
+    assert.equal(step.costKnown, false);
+    assert.equal(step.cost, undefined);
+  });
+
+  void it("records an in-flight conductor turn's cost from its persisted baseline", async () => {
+    const dir = tempDir();
+    const check = await resumeCheckpoint({
+      dir,
+      conductor: { turnBaseline: { cost: 2 } },
+      sessionInfo: (sessionID) =>
+        sessionID === "ses-conductor" ? { outcome: "succeeded", cost: 2.5 } : {},
+    });
+
+    const step = check.state.steps.find((entry) => entry.stepId === "conductor");
+    assert.ok(step);
+    assert.equal(step.costKnown, true);
+    assert.ok(step.cost !== undefined && Math.abs(step.cost - 0.5) < 1e-9, `cost=${step.cost}`);
+    assert.equal(check.state.conductor?.turnBaseline, undefined);
+  });
+
+  void it("re-fills each missing contract hash on resume instead of leaving a file unguarded", async () => {
+    const dir = tempDir();
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "spec", "utf-8");
+    fs.writeFileSync(path.join(dir, "PLAN.md"), "plan", "utf-8");
+    const hashes = hashContract(dir);
+
+    const check = await resumeCheckpoint({
+      dir,
+      conductor: { contractHashes: { spec: hashes.spec } },
+    });
+
+    assert.deepEqual(check.state.conductor?.contractHashes, hashes);
+  });
+
+  void it("keeps a starting child with a persisted session (crash before first commit)", async () => {
+    const dir = tempDir();
+    const check = await resumeCheckpoint({
+      dir,
+      conductor: {
+        children: [
+          child("child-1", "starting", "change", {
+            sessionID: "ses-child-1",
+            pendingPromptId: "msg-pending",
+            turnBaseline: { cost: 0 },
+          }),
+        ],
+      },
+      sessionInfo: (sessionID) =>
+        sessionID === "ses-child-1"
+          ? { outcome: "succeeded", cost: 0.5, lastText: "finished" }
+          : {},
+    });
+
+    const resumed = check.state.conductor?.children[0];
+    assert.equal(resumed?.status, "idle", "the live session is classified, not failed");
+    assert.equal(resumed?.lastPromptId, "msg-pending");
+    assert.ok(check.state.steps.some((step) => step.stepId === "child-1" && step.costKnown));
+  });
+
+  void it("keeps the estimated flag of a conductor turn reported as an estimate", async () => {
+    const dir = tempDir();
+    const controller = new AbortController();
+    const fake = fakeRuntime(() => ({
+      status: "completed",
+      cost: 0.25,
+      costEstimated: true,
+      costKnown: true,
+    }));
+
+    const result = await runConductor(
+      baseOptions(dir, {
+        runtime: fake.runtime,
+        signal: controller.signal,
+        onTurn: (turn, hooks) => {
+          if (turn === 1) hooks.noteToolCall();
+          else controller.abort();
+        },
+      }),
+    );
+
+    const step = result.state.steps.find((entry) => entry.stepId === "conductor");
+    assert.ok(step);
+    assert.equal(step.cost, 0.25);
+    assert.equal(step.costEstimated, true);
+    assert.equal(step.costKnown, true);
+  });
+
+  void it("distinguishes a gone session from a transient service failure", () => {
+    assert.equal(isSessionGoneError({ status: 404 }), true);
+    assert.equal(isSessionGoneError({ statusCode: 404 }), true);
+    assert.equal(isSessionGoneError(new Error("Session not found")), true);
+    assert.equal(isSessionGoneError(new Error("request timed out")), false);
+    assert.equal(isSessionGoneError(new Error("HTTP 500 internal error")), false);
+    assert.equal(isSessionGoneError({ status: 503 }), false);
+    assert.equal(isSessionGoneError(new Error("session not found after timeout")), false);
   });
 });

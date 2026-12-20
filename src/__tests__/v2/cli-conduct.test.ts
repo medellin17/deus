@@ -142,6 +142,10 @@ void describe("conduct CLI flags", () => {
     assert.match(result.stderr, /resume:.*--conduct --resume 'run-conduct1'/);
     assert.match(result.stderr, /answer:.*--answer/);
     assertNoService(result.stderr);
+    const saved = JSON.parse(
+      fs.readFileSync(path.join(dir, ".deus", "runs", "run-conduct1", "run.json"), "utf-8"),
+    ) as { conductor?: { autonomy?: string } };
+    assert.equal(saved.conductor?.autonomy, "strict", "the explicit override is persisted");
   });
 
   void it("treats --run as the --resume alias", () => {
