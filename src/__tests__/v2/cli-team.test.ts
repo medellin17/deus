@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   discoverTeamAgentsWithRetry,
+  finalGateLine,
   formatCost,
   teamResumeCommand,
   teamRunFlags,
@@ -15,6 +16,7 @@ import {
   teamSummaryLine,
 } from "../../v2/cli.ts";
 import { openBoard } from "../../v2/board.ts";
+import type { FinalGateVerdict } from "../../v2/final-gate.ts";
 import { teamExitCode, type TeamRunResult } from "../../v2/team.ts";
 
 const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
@@ -109,11 +111,95 @@ void describe("teamExitCode", () => {
     assert.equal(teamExitCode(summary({ errors: 1, review: 1 })), 1);
   });
 
+  void it("returns exit 2 for an unverified final gate and 1 for errors", () => {
+    const failed: FinalGateVerdict = {
+      status: "failed",
+      baselineHead: "abc123",
+      head: "def456",
+      error: "boom",
+      failedChecks: ["test"],
+    };
+    assert.equal(teamExitCode(summary({ merged: 1, review: 0, finalGate: failed })), 1);
+    assert.equal(teamExitCode(summary({ errors: 1, finalGate: failed })), 1);
+
+    assert.equal(
+      teamExitCode(summary({ finalGate: { status: "skipped", reason: "no run baseline" } })),
+      2,
+    );
+    assert.equal(
+      teamExitCode(
+        summary({ merged: 1, finalGate: { status: "skipped", reason: "run interrupted" } }),
+      ),
+      2,
+    );
+    // Runner errors still win over an unverified tree.
+    assert.equal(
+      teamExitCode(
+        summary({ errors: 1, finalGate: { status: "skipped", reason: "run interrupted" } }),
+      ),
+      1,
+    );
+    assert.equal(
+      teamExitCode(summary({ merged: 0, finalGate: { status: "skipped", reason: "head unchanged" } })),
+      0,
+    );
+    assert.equal(
+      teamExitCode(
+        summary({ finalGate: { status: "passed", baselineHead: "abc123", head: "def456" } }),
+      ),
+      0,
+    );
+  });
+
   void it("returns 2 when a task waits for a human spec", () => {
     assert.equal(teamExitCode(summary({ awaitingSpec: 1 })), 2);
     // A pause must not mask a runner error or the cost cap.
     assert.equal(teamExitCode(summary({ awaitingSpec: 1, errors: 1 })), 1);
     assert.equal(teamExitCode(summary({ awaitingSpec: 1, costCapped: true })), 1);
+  });
+});
+
+void describe("finalGateLine", () => {
+  void it("formats the final gate line with and without a report", () => {
+    const report = ".deus/runs/run-test/final-gate.json";
+    const passed: FinalGateVerdict = {
+      status: "passed",
+      baselineHead: "abc1234567890",
+      head: "def4567890abc",
+      report,
+    };
+    assert.equal(
+      finalGateLine(passed),
+      `final-gate: pass baseline=abc1234 head=def4567 report=${report}`,
+    );
+    assert.equal(
+      finalGateLine({ status: "passed", baselineHead: "abc1234567890", head: "def4567890abc" }),
+      "final-gate: pass baseline=abc1234 head=def4567",
+    );
+
+    const failed: FinalGateVerdict = {
+      status: "failed",
+      baselineHead: "abc1234567890",
+      head: "def4567890abc",
+      error: "readme check failed",
+      failedChecks: ["readme", "lint"],
+      report,
+    };
+    assert.equal(
+      finalGateLine(failed),
+      `final-gate: fail — readme check failed; failed=readme,lint; report=${report}`,
+    );
+    const { report: _dropped, ...failedWithoutReport } = failed;
+    assert.equal(
+      finalGateLine(failedWithoutReport),
+      "final-gate: fail — readme check failed; failed=readme,lint",
+    );
+    assert.equal(finalGateLine(failed).includes(report), true);
+  });
+
+  void it("prints no final gate line for a skipped gate", () => {
+    assert.equal(finalGateLine({ status: "skipped", reason: "head unchanged" }), "");
+    assert.equal(finalGateLine(undefined), "");
   });
 });
 

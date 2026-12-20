@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import type { FinalGateVerdict } from "./final-gate.ts";
 import { runDirFor } from "./pipeline.ts";
 import { readAgentUsage, type AgentUsage } from "./registry.ts";
 import type { CheckCommand } from "./types.ts";
@@ -62,6 +63,8 @@ export interface TeamRunRecord {
   summary: TeamRunSummary;
   /** Per-agent spend and session count; absent in checkpoints written before it. */
   agentUsage?: Record<string, AgentUsage>;
+  /** Last final-gate verdict that really ran; absent in legacy checkpoints. */
+  finalGate?: FinalGateVerdict;
 }
 
 /** A checkpoint the operator pointed at that cannot be continued as a team. */
@@ -161,6 +164,63 @@ function assertTeamSummary(summary: unknown): asserts summary is TeamRunSummary 
   }
 }
 
+/**
+ * Mirrors the `FinalGateVerdict` union: a present marker must carry exactly the
+ * fields its status allows. Absence is a legacy checkpoint and stays legal.
+ */
+function assertFinalGate(finalGate: unknown): asserts finalGate is FinalGateVerdict | undefined {
+  if (finalGate === undefined) return;
+  if (typeof finalGate !== "object" || finalGate === null) {
+    throw new Error("finalGate must be an object");
+  }
+  const value = finalGate as Record<string, unknown>;
+  const { status } = value;
+  if (status !== "passed" && status !== "failed" && status !== "skipped") {
+    throw new Error('finalGate.status must be "passed", "failed" or "skipped"');
+  }
+  const requiredString = (field: string): void => {
+    if (typeof value[field] !== "string" || (value[field] as string).length === 0) {
+      throw new Error(`finalGate.${field} must be a non-empty string`);
+    }
+  };
+  const optionalString = (field: string): void => {
+    if (value[field] !== undefined && typeof value[field] !== "string") {
+      throw new Error(`finalGate.${field} must be a string`);
+    }
+  };
+  const forbidden = (...fields: string[]): void => {
+    for (const field of fields) {
+      if (value[field] !== undefined) {
+        throw new Error(`finalGate.${field} is not allowed when status is "${status}"`);
+      }
+    }
+  };
+
+  if (status === "passed") {
+    requiredString("baselineHead");
+    requiredString("head");
+    optionalString("report");
+    forbidden("error", "failedChecks", "reason");
+  } else if (status === "failed") {
+    requiredString("baselineHead");
+    requiredString("head");
+    requiredString("error");
+    if (
+      !Array.isArray(value.failedChecks) ||
+      value.failedChecks.some((check) => typeof check !== "string")
+    ) {
+      throw new Error("finalGate.failedChecks must be an array of strings");
+    }
+    optionalString("report");
+    forbidden("reason");
+  } else {
+    requiredString("reason");
+    optionalString("baselineHead");
+    optionalString("head");
+    forbidden("error", "failedChecks", "report");
+  }
+}
+
 function isTeamRecord(value: unknown, runId: string): value is TeamRunRecord {
   if (typeof value !== "object" || value === null) return false;
   const record = value as Record<string, unknown>;
@@ -201,6 +261,7 @@ export function loadTeamRun(projectDir: string, runId: string): TeamRunRecord | 
   try {
     // Cost totals drive the global cap; a malformed number must not become NaN.
     assertTeamSummary(raw.summary);
+    assertFinalGate(raw.finalGate);
     // A malformed usage map would make an agent budget NaN-based; refuse it
     // here, where the operator can still see which file is wrong.
     readAgentUsage(raw.agentUsage, "team checkpoint");

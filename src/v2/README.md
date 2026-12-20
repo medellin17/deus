@@ -41,7 +41,7 @@ npm run v2 -- --cwd /path/to/project --pipeline build "Добавь multiply(a, 
 - [permissions.md](docs/permissions.md) — permission-политика и границы (не песочница).
 - [agents.md](docs/agents.md) — реестр агентов, `workspace`, `budget`, пять ролей stack.
 - [board.md](docs/board.md) — доска задач, CLI, stack-карточки, `--board-graph`.
-- [team.md](docs/team.md) — команда: worktree/gate/merge, resume, цикл доработки, авто-лид.
+- [team.md](docs/team.md) — команда: worktree/gate/merge, resume, цикл доработки, авто-лид, C18 финальный гейт.
 - [swarm.md](docs/swarm.md) — bounded read-only swarm.
 - [wake.md](docs/wake.md) — пробуждения и сообщения в сессию.
 - [operations.md](docs/operations.md) — артефакты, модель и стоимость, границы доверия, ограничения, тесты.

@@ -84,6 +84,7 @@ import {
   registerLeadSession,
   runWave,
 } from "./wake.ts";
+import type { FinalGateVerdict } from "./final-gate.ts";
 import { loadRegistry, agentModel, agentPolicies } from "./registry.ts";
 import type { ApplyResult, PipelineStepDef, PlanStep, RunState } from "./types.ts";
 import { acquireProjectLock } from "./lock.ts";
@@ -2204,6 +2205,27 @@ async function runSwarmCli(signal: AbortSignal, options: CliOptions): Promise<nu
   }
 }
 
+/**
+ * The short final-gate line printed after `teamSummaryLine`. A run gate never
+ * launched (`skipped`/absent) prints nothing; the report segment is omitted
+ * when the artifact could not be written (`report === undefined`).
+ */
+export function finalGateLine(verdict?: FinalGateVerdict): string {
+  if (verdict === undefined || verdict.status === "skipped") return "";
+  if (verdict.status === "passed") {
+    return (
+      `final-gate: pass baseline=${verdict.baselineHead.slice(0, 7)} ` +
+      `head=${verdict.head.slice(0, 7)}` +
+      `${verdict.report !== undefined ? ` report=${verdict.report}` : ""}`
+    );
+  }
+  return (
+    `final-gate: fail — ${oneLine(verdict.error)}` +
+    `${verdict.failedChecks.length > 0 ? `; failed=${verdict.failedChecks.join(",")}` : ""}` +
+    `${verdict.report !== undefined ? `; report=${verdict.report}` : ""}`
+  );
+}
+
 /** The final `team:` line; pure so its shape is testable without a live run. */
 export function teamSummaryLine(result: TeamRunResult): string {
   return (
@@ -2379,6 +2401,8 @@ async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number
       console.log(details.join(" "));
     }
     console.log(teamSummaryLine(result));
+    const gateLine = finalGateLine(result.finalGate);
+    if (gateLine.length > 0) console.log(gateLine);
 
     const exitCode = teamExitCode(result);
     if (exitCode !== 0) {

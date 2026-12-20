@@ -11,7 +11,7 @@ import {
 } from "./http.ts";
 import { estimateCost } from "./pricing.ts";
 import { runDirFor } from "./pipeline.ts";
-import type { TokenUsage } from "./types.ts";
+import type { GateResult, TokenUsage } from "./types.ts";
 
 export const DEFAULT_FOLLOWUP_TIMEOUT_MS = 120_000;
 export const DEFAULT_FIRST_OUTPUT_MS = 60_000;
@@ -695,21 +695,73 @@ export function resolveTaskSession(
   return undefined;
 }
 
+const GATE_STATUSES = new Set(["passed", "failed", "skipped"]);
+const CHECK_STATUSES = new Set(["passed", "failed", "timedOut"]);
+
 /**
- * Records the session of a run step so `resolveTaskSession` can find it later
- * (a rework wakes the agent that wrote the code). The file is the same shape
- * `pipeline.ts` writes; a full pipeline run state is never overwritten.
+ * A stored baseline gate is only trusted when the fields its consumer
+ * (`applyBaseline`) reads are present and well-typed; anything else is treated
+ * as "no recorded baseline", never as a crash.
  */
-export function recordStepSession(
+function isGateResult(value: unknown): value is GateResult {
+  if (typeof value !== "object" || value === null) return false;
+  const gate = value as { status?: unknown; checks?: unknown };
+  if (typeof gate.status !== "string" || !GATE_STATUSES.has(gate.status)) return false;
+  if (!Array.isArray(gate.checks)) return false;
+  return gate.checks.every((check) => {
+    if (typeof check !== "object" || check === null) return false;
+    const record = check as Record<string, unknown>;
+    return (
+      typeof record.name === "string" &&
+      typeof record.status === "string" &&
+      CHECK_STATUSES.has(record.status) &&
+      typeof record.output === "string" &&
+      typeof record.durationMs === "number"
+    );
+  });
+}
+
+/**
+ * Reads the durable baseline of a team run from its `run.json`: the HEAD the
+ * run started from and the checks as they were then. Never throws — a missing
+ * or malformed baseline simply means there is none recorded.
+ */
+export function readRunBaseline(
   projectDir: string,
   runId: string,
-  step: { stepId: string; sessionID: string; agent: string },
-): void {
-  if (step.sessionID.trim().length === 0) return;
+): { head: string; gate: GateResult } | undefined {
+  try {
+    const file = `${runDirFor(projectDir, runId)}/run.json`;
+    if (!fs.existsSync(file)) return undefined;
+    const state = JSON.parse(fs.readFileSync(file, "utf-8")) as Record<string, unknown>;
+    if (typeof state !== "object" || state === null) return undefined;
+    const head = state.baselineHead;
+    if (typeof head !== "string" || head.length === 0) return undefined;
+    if (!isGateResult(state.baselineGate)) return undefined;
+    return { head, gate: state.baselineGate };
+  } catch {
+    return undefined;
+  }
+}
 
+/**
+ * Writes the run baseline into `run.json`, keeping the recorded step sessions.
+ * A pipeline run state is refused, exactly as in `recordStepSession`.
+ */
+export function writeRunBaseline(
+  projectDir: string,
+  runId: string,
+  baseline: { head: string; gate: GateResult },
+): void {
   const runDir = runDirFor(projectDir, runId);
   const file = `${runDir}/run.json`;
   fs.mkdirSync(runDir, { recursive: true });
+
+  // A directory where the file belongs cannot be replaced by rename; refuse
+  // before writing anything so no partial record is left behind.
+  if (fs.existsSync(file) && fs.statSync(file).isDirectory()) {
+    throw new Error(`run ${runId} has a directory where run.json belongs; refusing to overwrite`);
+  }
 
   let steps: Array<Record<string, unknown>> = [];
   if (fs.existsSync(file)) {
@@ -736,14 +788,77 @@ export function recordStepSession(
     }
   }
 
-  steps.push({ stepId: step.stepId, sessionID: step.sessionID, agent: step.agent });
-
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(
     tmp,
-    `${JSON.stringify({ version: 1, steps }, null, 2)}\n`,
+    `${JSON.stringify(
+      { version: 1, baselineHead: baseline.head, baselineGate: baseline.gate, steps },
+      null,
+      2,
+    )}\n`,
     "utf-8",
   );
+  fs.renameSync(tmp, file);
+}
+
+/**
+ * Records the session of a run step so `resolveTaskSession` can find it later
+ * (a rework wakes the agent that wrote the code). The file is the same shape
+ * `pipeline.ts` writes; a full pipeline run state is never overwritten.
+ */
+export function recordStepSession(
+  projectDir: string,
+  runId: string,
+  step: { stepId: string; sessionID: string; agent: string },
+): void {
+  if (step.sessionID.trim().length === 0) return;
+
+  const runDir = runDirFor(projectDir, runId);
+  const file = `${runDir}/run.json`;
+  fs.mkdirSync(runDir, { recursive: true });
+
+  let steps: Array<Record<string, unknown>> = [];
+  let baselineHead: unknown;
+  let baselineGate: unknown;
+  if (fs.existsSync(file)) {
+    try {
+      const existing = JSON.parse(fs.readFileSync(file, "utf-8")) as {
+        pipeline?: unknown;
+        workDir?: unknown;
+        steps?: unknown;
+        baselineHead?: unknown;
+        baselineGate?: unknown;
+      };
+      if (existing.pipeline !== undefined || existing.workDir !== undefined) {
+        throw new Error(
+          `run ${runId} belongs to a pipeline run; refusing to overwrite its state`,
+        );
+      }
+      if (Array.isArray(existing.steps)) {
+        steps = existing.steps as Array<Record<string, unknown>>;
+      }
+      // The run baseline survives every step record; it is never rewritten here.
+      baselineHead = existing.baselineHead;
+      baselineGate = existing.baselineGate;
+    } catch (error) {
+      if (error instanceof Error && error.message.includes("belongs to a pipeline")) {
+        throw error;
+      }
+      // A truncated file is replaced: it cannot be trusted anyway.
+      steps = [];
+      baselineHead = undefined;
+      baselineGate = undefined;
+    }
+  }
+
+  steps.push({ stepId: step.stepId, sessionID: step.sessionID, agent: step.agent });
+
+  const record: Record<string, unknown> = { version: 1, steps };
+  if (baselineHead !== undefined) record.baselineHead = baselineHead;
+  if (baselineGate !== undefined) record.baselineGate = baselineGate;
+
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(record, null, 2)}\n`, "utf-8");
   fs.renameSync(tmp, file);
 }
 
