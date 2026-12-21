@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -20,6 +21,7 @@ import {
   CONDUCT_CHILD_SUMMARY_MAX_CHARS,
   CONDUCT_MCP_NAME,
   CONDUCT_PLAN_MAX_BYTES,
+  CONDUCT_TOOL_NAMES,
   checkConductCall,
   ConductRefusal,
   isTerminalChildStatus,
@@ -44,7 +46,7 @@ import {
 } from "./final-gate.ts";
 import { applyBaseline, runGate, type RunGateOptions } from "./gate.ts";
 import { isAncestor, listFiles, revParse } from "./gitflow.ts";
-import { LEAD_DENY_RULES } from "./lead.ts";
+import { RequestAbortedError, RequestTimeoutError } from "./http.ts";
 import {
   DEFAULT_POLICY,
   type PermissionPolicy,
@@ -60,7 +62,13 @@ import {
 } from "./pipeline.ts";
 import { resolveCost } from "./pricing.ts";
 import type { AgentWorkspace } from "./registry.ts";
-import type { WaitTurnOptions, WaitTurnResult } from "./session-watch.ts";
+import type {
+  ConductorPermissionAnswer,
+  ConductorPermissionGate,
+  ConductorPermissionRequest,
+  WaitTurnOptions,
+  WaitTurnResult,
+} from "./session-watch.ts";
 import {
   turnCost,
   type FollowUpInput,
@@ -71,6 +79,7 @@ import { formatGateEvidence, stackGit } from "./stack-card.ts";
 import type {
   CheckCommand,
   GateResult,
+  PermissionEffect,
   PermissionRule,
   RunState,
   TokenUsage,
@@ -89,6 +98,8 @@ export const CONDUCT_MAX_CHILDREN_TOTAL = 32;
 export const CONDUCT_MAX_TURNS = 60;
 export const CONDUCT_MAX_CLOSE_ATTEMPTS = 3;
 export const CONDUCT_MAX_EVENTS = 500;
+/** Answered permission ids kept per child or conductor session; the state stays bounded. */
+const HANDLED_PERMISSION_IDS_MAX = 50;
 
 export const CONDUCT_CONTINUE_PROMPT =
   "Продолжай: следующий шаг маршрута или закончи ход без вызовов, если маршрут завершён";
@@ -154,14 +165,290 @@ export function childPermissionPolicy(
 }
 
 /**
- * The conductor session's overlay: the server denies file, shell and network
- * tools before they are ever asked. The conductor's only actuator is the tool
- * surface below.
+ * The conductor session's overlay (SPEC §4.1): it reads the project except
+ * secrets, writes only the contract and its own `.context` notes, runs
+ * read-only git and asks a human for any other shell command. The server
+ * applies rules last-match-wins, so broad rules come first and exceptions
+ * after them (C0: `.context/conductor-contract-edit/permission-probe.md`).
+ * This is defense-in-depth: `decideConductorPermission` is the second line.
  */
 export const CONDUCTOR_SESSION_PERMISSIONS: PermissionRule[] = [
-  ...LEAD_DENY_RULES,
-  ...CONTRACT_DENY_RULES,
+  // read: the project is readable, secrets are not.
+  { action: "read", resource: "*", effect: "allow" },
+  { action: "read", resource: "*.env", effect: "deny" },
+  { action: "read", resource: "*.env.*", effect: "deny" },
+  { action: "read", resource: "*.env.example", effect: "allow" },
+  { action: "read", resource: "*.envrc", effect: "deny" },
+  { action: "read", resource: "*id_rsa", effect: "deny" },
+  { action: "read", resource: "*id_ed25519", effect: "deny" },
+  { action: "read", resource: "*.pem", effect: "deny" },
+  { action: "read", resource: "*.key", effect: "deny" },
+  { action: "read", resource: "*.p12", effect: "deny" },
+  { action: "read", resource: "*.pfx", effect: "deny" },
+  { action: "read", resource: ".ssh/*", effect: "deny" },
+  { action: "read", resource: "*/.ssh/*", effect: "deny" },
+  { action: "read", resource: ".aws/*", effect: "deny" },
+  { action: "read", resource: "*/.aws/*", effect: "deny" },
+  { action: "read", resource: ".gnupg/*", effect: "deny" },
+  { action: "read", resource: "*/.gnupg/*", effect: "deny" },
+
+  // edit: only the contract and the conductor's notes; everything else is denied.
+  { action: "edit", resource: "*", effect: "deny" },
+  { action: "edit", resource: "SPEC.md", effect: "allow" },
+  { action: "edit", resource: "PLAN.md", effect: "allow" },
+  { action: "edit", resource: ".context/*", effect: "allow" },
+  { action: "edit", resource: "*..*", effect: "deny" },
+  { action: "edit", resource: "/*", effect: "deny" },
+  { action: "edit", resource: "*/.context/*", effect: "deny" },
+
+  // shell: ask by default; read-only git is allowed; destructive commands and
+  // non-read-only git options are denied after the allow rules (last wins).
+  { action: "shell", resource: "*", effect: "ask" },
+  { action: "shell", resource: "git status *", effect: "allow" },
+  { action: "shell", resource: "git diff *", effect: "allow" },
+  { action: "shell", resource: "git log *", effect: "allow" },
+  { action: "shell", resource: "git show *", effect: "allow" },
+  { action: "shell", resource: "rm *", effect: "deny" },
+  { action: "shell", resource: "mv *", effect: "deny" },
+  { action: "shell", resource: "sed -i*", effect: "deny" },
+  { action: "shell", resource: "tee *", effect: "deny" },
+  { action: "shell", resource: "git commit*", effect: "deny" },
+  { action: "shell", resource: "git push*", effect: "deny" },
+  { action: "shell", resource: "git reset*", effect: "deny" },
+  { action: "shell", resource: "git checkout*", effect: "deny" },
+  { action: "shell", resource: "*--output*", effect: "deny" },
+  { action: "shell", resource: "* -O *", effect: "deny" },
+  { action: "shell", resource: "*--open-files-in-pager*", effect: "deny" },
+  { action: "shell", resource: "*--no-index*", effect: "deny" },
+  { action: "shell", resource: "*--ext-diff*", effect: "deny" },
+  { action: "shell", resource: "*--textconv*", effect: "deny" },
+  { action: "shell", resource: "*--exec-path*", effect: "deny" },
+  { action: "shell", resource: "*--upload-pack*", effect: "deny" },
+  { action: "shell", resource: "* -c *", effect: "deny" },
+  { action: "shell", resource: "*--config*", effect: "deny" },
+
+  // the runner's own MCP tools arrive as `<server>_<tool>` actions, not execute/automation.
+  ...CONDUCT_TOOL_NAMES.map(
+    (tool): PermissionRule => ({
+      action: `${CONDUCT_MCP_NAME}_${tool}`,
+      resource: "*",
+      effect: "allow",
+    }),
+  ),
+
+  // everything else stays off.
+  { action: "subagent", resource: "*", effect: "deny" },
+  { action: "webfetch", resource: "*", effect: "deny" },
+  { action: "websearch", resource: "*", effect: "deny" },
+  { action: "external_directory", resource: "*", effect: "deny" },
+  { action: "skill", resource: "*", effect: "deny" },
+  { action: "execute", resource: "*", effect: "deny" },
+  { action: "automation", resource: "*", effect: "deny" },
 ];
+
+export interface ConductorPermissionVerdict {
+  decision: PermissionEffect;
+  reason: string;
+}
+
+/** Paths that name secrets: env files, private keys, credential directories. */
+const CONDUCTOR_SECRET_PATH =
+  /(?:^|[\s/:=])(?:[\w.-]*\.env(?!\.example\b)(?:\.[\w-]+)?|\.envrc|id_rsa|id_ed25519|[\w.-]*\.pem|[\w.-]*\.key|[\w.-]*\.p12|[\w.-]*\.pfx|\.(?:ssh|aws|gnupg)(?:\/|$))/i;
+
+/** Shell syntax that makes a line composite; only one plain command can be allowed. */
+const CONDUCTOR_SHELL_METACHARS = /[;&|$`()<>\n]/;
+
+/** The one allowed shell grammar: a single read-only git command. */
+const CONDUCTOR_SHELL_ALLOW = /^git (status|diff|log|show)(\s+[^;&|<>$`\n]*)?$/;
+
+/** git options that write files, read arbitrary paths or run external commands. */
+const CONDUCTOR_GIT_UNSAFE_OPTIONS =
+  /(?:^|\s)(?:--output|-O|--open-files-in-pager|--no-index|--ext-diff|--textconv|--exec-path|--upload-pack|-c|--config)/;
+
+/** Commands that are never allowed, whatever the allow list says. */
+const CONDUCTOR_SHELL_DENY: Array<{ match: RegExp; reason: string }> = [
+  { match: CONDUCTOR_SECRET_PATH, reason: "shell commands must not read secrets" },
+  {
+    match: /\bprintenv\b|\benv\s*(?:-i\b|$|[|;&])/i,
+    reason: "printing the environment leaks secrets",
+  },
+  { match: /\bset\s*(?:$|[|;&])/i, reason: "printing shell variables leaks secrets" },
+  { match: /\brm\b/i, reason: "rm is destructive" },
+  { match: /\bmv\b/i, reason: "mv is destructive" },
+  { match: /\bsed\b[^\n]*\s-i/i, reason: "sed -i rewrites files in place" },
+  { match: /\btee\b/i, reason: "tee writes files" },
+  { match: /\bgit\b[^\n]*\bcommit\b/i, reason: "git commit is a human decision" },
+  { match: /\bgit\b[^\n]*\bpush\b/i, reason: "git push is a human decision" },
+  { match: /\bgit\b[^\n]*\breset\b/i, reason: "git reset is destructive" },
+  { match: /\bgit\b[^\n]*\bcheckout\b/i, reason: "git checkout rewrites the tree" },
+];
+
+const PERMISSION_RANK: Record<PermissionEffect, number> = { allow: 0, ask: 1, deny: 2 };
+
+function allowDecision(reason: string): ConductorPermissionVerdict {
+  return { decision: "allow", reason };
+}
+
+function denyDecision(reason: string): ConductorPermissionVerdict {
+  return { decision: "deny", reason };
+}
+
+function askDecision(reason: string): ConductorPermissionVerdict {
+  return { decision: "ask", reason };
+}
+
+/** Several resources in one request: the strictest verdict wins. */
+function strictest(verdicts: ConductorPermissionVerdict[]): ConductorPermissionVerdict {
+  return verdicts.reduce((worst, verdict) =>
+    PERMISSION_RANK[verdict.decision] > PERMISSION_RANK[worst.decision] ? verdict : worst,
+  );
+}
+
+function hasTraversal(resource: string): boolean {
+  return resource.split("/").includes("..");
+}
+
+function isSymlink(target: string): boolean {
+  try {
+    return fs.lstatSync(target).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function isRealDirectory(target: string): boolean {
+  try {
+    const stat = fs.lstatSync(target);
+    return stat.isDirectory() && !stat.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/** True when target or its nearest existing ancestor resolves inside root. */
+function realPathInside(root: string, target: string): boolean {
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(root);
+  } catch {
+    return false;
+  }
+  let probe = target;
+  for (;;) {
+    try {
+      const relative = path.relative(realRoot, fs.realpathSync(probe));
+      return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+    } catch {
+      const parent = path.dirname(probe);
+      if (parent === probe) return false;
+      probe = parent;
+    }
+  }
+}
+
+/** True when an existing component of target below root is a symlink. */
+function hasSymlinkComponent(root: string, target: string): boolean {
+  const relative = path.relative(root, target);
+  if (relative.startsWith("..") || path.isAbsolute(relative)) return true;
+  let current = root;
+  for (const part of relative.split(path.sep)) {
+    if (part === "" || part === ".") continue;
+    current = path.join(current, part);
+    try {
+      if (fs.lstatSync(current).isSymbolicLink()) return true;
+    } catch {
+      return false; // the rest does not exist yet; the normalized path is contained
+    }
+  }
+  return false;
+}
+
+function decideConductorEdit(workDir: string, resource: string): ConductorPermissionVerdict {
+  if (CONDUCTOR_SECRET_PATH.test(resource)) return denyDecision("secret path");
+  if (hasTraversal(resource)) return denyDecision("path traversal");
+  if (path.isAbsolute(resource)) return denyDecision("absolute path");
+
+  const absolute = path.resolve(workDir, resource);
+  const relative = path.relative(workDir, absolute);
+  if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) {
+    return denyDecision("outside the working directory");
+  }
+
+  if (relative === "SPEC.md" || relative === "PLAN.md") {
+    return isSymlink(absolute)
+      ? denyDecision("contract file is a symlink")
+      : allowDecision(`${relative} is the contract`);
+  }
+
+  if (relative.startsWith(`.context${path.sep}`)) {
+    const contextDir = path.join(workDir, ".context");
+    if (!isRealDirectory(contextDir)) return denyDecision(".context is not a real directory");
+    if (hasSymlinkComponent(contextDir, absolute)) return denyDecision("path escapes .context");
+    return allowDecision("conductor notes live in .context");
+  }
+
+  return denyDecision("only SPEC.md, PLAN.md and .context are writable");
+}
+
+function decideConductorRead(workDir: string, resource: string): ConductorPermissionVerdict {
+  if (CONDUCTOR_SECRET_PATH.test(resource)) return denyDecision("secret path");
+  if (hasTraversal(resource)) return denyDecision("path traversal");
+
+  const absolute = path.resolve(workDir, resource);
+  const relative = path.relative(workDir, absolute);
+  if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) {
+    return denyDecision("outside the working directory");
+  }
+  if (!realPathInside(workDir, absolute)) return denyDecision("path escapes the working directory");
+  return allowDecision("read is allowed except secrets");
+}
+
+function decideConductorShell(command: string): ConductorPermissionVerdict {
+  if (CONDUCTOR_GIT_UNSAFE_OPTIONS.test(command)) {
+    return denyDecision("git option is not read-only");
+  }
+  for (const rule of CONDUCTOR_SHELL_DENY) {
+    if (rule.match.test(command)) return denyDecision(rule.reason);
+  }
+  if (/[<>]/.test(command)) return denyDecision("redirection reads or writes files");
+  if (CONDUCTOR_SHELL_METACHARS.test(command)) {
+    return askDecision("composite shell commands need a human");
+  }
+  if (CONDUCTOR_SHELL_ALLOW.test(command.trim())) return allowDecision("read-only git command");
+  return askDecision("shell command needs a human");
+}
+
+/**
+ * The conductor's own permission decision, the second line after
+ * CONDUCTOR_SESSION_PERMISSIONS. Precedence is deny > allow > ask: hard denies
+ * (secrets, path escapes, destructive commands, non-read-only git options) are
+ * checked before any allow, and the overlay orders its deny rules last because
+ * the server keeps the last match (C0).
+ */
+export function decideConductorPermission(
+  request: { action: string; resources: string[] },
+  workDir: string,
+): ConductorPermissionVerdict {
+  const resources = request.resources.length > 0 ? request.resources : [""];
+
+  // The runner's own MCP server reaches the model as `<server>_<tool>` actions.
+  if (request.action.startsWith(`${CONDUCT_MCP_NAME}_`)) {
+    return allowDecision("runner MCP tool");
+  }
+  if (request.action === "shell") {
+    return strictest(resources.map((resource) => decideConductorShell(resource)));
+  }
+  if (request.action === "edit" || request.action === "read") {
+    return strictest(
+      resources.map((resource) =>
+        request.action === "edit"
+          ? decideConductorEdit(workDir, resource)
+          : decideConductorRead(workDir, resource),
+      ),
+    );
+  }
+  return denyDecision(`action ${request.action} is not available to the conductor`);
+}
 
 /**
  * Overlay of one conduct child. A read child can never write or run anything;
@@ -209,8 +496,8 @@ export function childDispatchPrompt(
 }
 
 
-// The conductor session's remaining permission requests are denied by the
-// server overlay before they are asked; the surface has no ask-capable tool.
+// The conductor's agent surface is the eight MCP tools; file, shell and
+// network permissions come from CONDUCTOR_SESSION_PERMISSIONS.
 export type ConductAutonomy = "strict" | "balanced" | "auto";
 export type ConductPhase = "active" | "waiting" | "closing" | "done" | "failed";
 
@@ -244,7 +531,16 @@ export interface ConductWaiting {
   klass: 1 | 2 | 3;
   options?: string[];
   origin: "conductor" | "runner";
-  reason?: "contract-changed";
+  reason?: "contract-changed" | "shell-ask" | "spec-approval";
+  /** shell-ask: the server permission request the human answers. */
+  requestId?: string;
+  /** shell-ask: the command (or resource) the request is about. */
+  command?: string;
+  /** spec-approval: the contract file whose edit waits for the human. */
+  file?: "SPEC.md" | "PLAN.md";
+  /** spec-approval: the accepted hash and the hash of the pending file. */
+  hashBefore?: string;
+  hashAfter?: string;
   requestedAt: string;
   answer?: string;
   /** sha256 of the answer text. */
@@ -263,8 +559,16 @@ export type ConductEventKind =
   | "needs-person"
   | "contract-changed"
   | "contract-answer"
+  | "contract-edited"
+  | "contract-edit-rejected"
+  | "spec-edit-pending"
+  | "spec-approval-answer"
   | "stale-result"
-  | "gate";
+  | "gate"
+  | "shell-denied"
+  | "shell-ask-denied"
+  | "shell-answer"
+  | "shell-ask-expired";
 
 export interface ConductEvent {
   at: string;
@@ -274,12 +578,20 @@ export interface ConductEvent {
   detail?: string;
   /** needs_person: the class the model declared (the runner journals it, it cannot verify it). */
   klass?: 1 | 2 | 3;
-  /** needs_person: what the autonomy table decided. */
-  decision?: "wait" | "continue";
+  /** needs_person: what the autonomy table decided; shell: the permission outcome. */
+  decision?: "wait" | "continue" | "allow" | "reject";
   /** needs_person: the level the decision was made under. */
   autonomy?: ConductAutonomy;
   hashBefore?: string;
   hashAfter?: string;
+}
+
+/** A conductor turn suspended by a shell-ask waiting. */
+export interface PendingConductorTurn {
+  /** Boundary of the suspended turn (its admitted user message). */
+  promptId: string;
+  /** Cost/token snapshot at admission; the step is priced after the answer/resume. */
+  baseline?: SessionBaseline;
 }
 
 export interface ConductorState {
@@ -303,6 +615,10 @@ export interface ConductorState {
   turnBaseline?: SessionBaseline;
   /** True while a conductor prompt is in flight (persists across a crash). */
   turnInFlight?: boolean;
+  /** Answered permission ids of the conductor session, bounded; restored on resume. */
+  handledConductorPermissionIds?: string[];
+  /** The conductor turn suspended by a shell-ask waiting (answer/expired clears it). */
+  pendingTurn?: PendingConductorTurn;
   waitingSeq: number;
   childrenSeq: number;
   turns: number;
@@ -436,6 +752,141 @@ export function hashContract(workDir: string): { spec: string; plan: string } {
   };
 }
 
+/** The contract files the runner owns; snapshot paths are fixed, never user input. */
+export const CONTRACT_FILES = ["SPEC.md", "PLAN.md"] as const;
+export type ContractFile = (typeof CONTRACT_FILES)[number];
+
+function contractHashKey(file: ContractFile): "spec" | "plan" {
+  return file === "SPEC.md" ? "spec" : "plan";
+}
+
+/** Last accepted version of one contract file, kept under the run directory. */
+export function contractSnapshotPath(runDir: string, file: ContractFile): string {
+  return path.join(runDir, "contract", file);
+}
+
+/** One read of a contract file; a missing or unreadable file is absent. */
+function readContractFile(workDir: string, file: ContractFile): Buffer | undefined {
+  try {
+    return fs.readFileSync(path.join(workDir, file));
+  } catch {
+    return undefined;
+  }
+}
+
+/** Atomic replacement: tmp + rename; a failed write leaves no temp file behind. */
+function writeFileAtomic(target: string, bytes: Buffer): void {
+  const tmp = path.join(
+    path.dirname(target),
+    `.${path.basename(target)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
+  );
+  try {
+    fs.writeFileSync(tmp, bytes, { mode: 0o644, flag: "wx" });
+    fs.renameSync(tmp, target);
+  } catch (error) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // Best effort: the original error is the one worth reporting.
+    }
+    throw error;
+  }
+}
+
+/** Writes one snapshot file from the given bytes and returns their hash. */
+function writeContractSnapshotFile(
+  runDir: string,
+  file: ContractFile,
+  bytes: Buffer,
+): string {
+  const target = contractSnapshotPath(runDir, file);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  writeFileAtomic(target, bytes);
+  return hashContractBytes(bytes);
+}
+
+/**
+ * Stages one contract file and returns the hash of exactly the bytes written:
+ * the accepted hash and the snapshot come from one read, never two.
+ */
+function stageContractFile(workDir: string, runDir: string, file: ContractFile): string {
+  const bytes = readContractFile(workDir, file);
+  if (bytes === undefined) {
+    fs.rmSync(contractSnapshotPath(runDir, file), { force: true });
+    return "absent";
+  }
+  return writeContractSnapshotFile(runDir, file, bytes);
+}
+
+/**
+ * Stages the accepted contract snapshot `<runDir>/contract/{SPEC,PLAN}.md`.
+ * Each file is read once: the returned hashes are computed from exactly the
+ * bytes written to the snapshot, so the caller records them as
+ * `contractHashes` without a second read. A missing file removes its snapshot:
+ * absent is a state too.
+ */
+export function stageContractSnapshot(
+  workDir: string,
+  runDir: string,
+): { spec: string; plan: string } {
+  fs.mkdirSync(path.join(runDir, "contract"), { recursive: true });
+  return {
+    spec: stageContractFile(workDir, runDir, "SPEC.md"),
+    plan: stageContractFile(workDir, runDir, "PLAN.md"),
+  };
+}
+
+/**
+ * Restores one accepted contract file from the snapshot, atomically. No
+ * snapshot means absent: the working file is removed (best effort).
+ */
+export function restoreContractSnapshot(
+  runDir: string,
+  workDir: string,
+  file: ContractFile,
+): void {
+  let bytes: Buffer;
+  try {
+    bytes = fs.readFileSync(contractSnapshotPath(runDir, file));
+  } catch {
+    fs.rmSync(path.join(workDir, file), { force: true });
+    return;
+  }
+  writeFileAtomic(path.join(workDir, file), bytes);
+}
+
+/**
+ * Backfills a missing contract hash from one read of the file and re-stages the
+ * snapshot from the same bytes. A file whose working copy no longer matches its
+ * accepted hash is never snapshotted: an unapproved edit must not replace the
+ * last accepted version (`contractStop` asks the human instead). Returns the
+ * effective hashes.
+ */
+export function syncContractSnapshot(
+  workDir: string,
+  runDir: string,
+  accepted: { spec?: string; plan?: string } | undefined,
+): { spec: string; plan: string } {
+  const effective: { spec: string; plan: string } = {
+    spec: accepted?.spec ?? "absent",
+    plan: accepted?.plan ?? "absent",
+  };
+  for (const file of CONTRACT_FILES) {
+    const key = contractHashKey(file);
+    const bytes = readContractFile(workDir, file);
+    const current = bytes === undefined ? "absent" : hashContractBytes(bytes);
+    if (accepted?.[key] === undefined) effective[key] = current;
+    if (hashContractFile(contractSnapshotPath(runDir, file)) === effective[key]) continue;
+    if (current !== effective[key]) continue;
+    if (bytes === undefined) {
+      fs.rmSync(contractSnapshotPath(runDir, file), { force: true });
+    } else {
+      writeContractSnapshotFile(runDir, file, bytes);
+    }
+  }
+  return effective;
+}
+
 /** One contract file that no longer matches the hash the run recorded. */
 export interface ContractChange {
   path: "SPEC.md" | "PLAN.md";
@@ -478,6 +929,64 @@ export function contractChanges(workDir: string, state: RunState): ContractChang
 export function assertContractsUnchanged(workDir: string, state: RunState): void {
   const change = contractChanges(workDir, state)[0];
   if (change !== undefined) throw new ContractChangedError(change);
+}
+
+/**
+ * Contract hashes at a commit. A worktree run merges later, so the project tree
+ * may legitimately still hold the contract from `baseCommit`; absent is a state
+ * too. A file the commit does not have is "absent", any other read error is
+ * rethrown so the caller fails closed instead of accepting what it cannot read.
+ */
+export function hashContractAtCommit(
+  cwd: string,
+  commit: string,
+): { spec: string; plan: string } {
+  const read = (file: ContractFile): string => {
+    try {
+      const bytes = execFileSync("git", ["-C", cwd, "show", `${commit}:${file}`], {
+        stdio: ["ignore", "pipe", "pipe"],
+        maxBuffer: 64 * 1024 * 1024,
+      });
+      return hashContractBytes(bytes);
+    } catch (error) {
+      const stderr =
+        error instanceof Error && "stderr" in error
+          ? String((error as { stderr?: unknown }).stderr ?? "")
+          : "";
+      const message = `${stderr}${error instanceof Error ? error.message : String(error)}`;
+      if (/path '[^']*' does not exist in|exists on disk, but not in/i.test(message)) {
+        return "absent";
+      }
+      throw error;
+    }
+  };
+  return { spec: read("SPEC.md"), plan: read("PLAN.md") };
+}
+
+/**
+ * Pre-apply check of a worktree run against the project tree: the project may
+ * still hold the contract from `baseCommit` because the merge is pending (the
+ * accepted version lives in the worktree). Anything else is a changed
+ * contract. An unreadable base commit is never accepted silently.
+ */
+export function assertProjectContractForApply(projectDir: string, state: RunState): void {
+  const pending = contractChanges(projectDir, state);
+  if (pending.length === 0) return;
+  const baseCommit = state.baseCommit;
+  let base: { spec: string; plan: string } | undefined;
+  if (baseCommit !== undefined) {
+    try {
+      base = hashContractAtCommit(projectDir, baseCommit);
+    } catch {
+      base = undefined; // fail closed: the base contract cannot be read
+    }
+  }
+  for (const change of pending) {
+    const key = change.path === "SPEC.md" ? "spec" : "plan";
+    if (base === undefined || base[key] !== change.actual) {
+      throw new ContractChangedError(change);
+    }
+  }
 }
 
 /**
@@ -556,6 +1065,75 @@ export function hashAnswer(text: string): string {
 }
 
 /**
+ * The human's answer to a shell-ask: only an explicit yes allows the command;
+ * everything else (including a typo) rejects it conservatively.
+ */
+function shellAskDecision(answer: string): "once" | "reject" {
+  const normalized = answer.trim().toLowerCase();
+  return normalized === "разрешить" || normalized === "allow" || normalized === "да"
+    ? "once"
+    : "reject";
+}
+
+/**
+ * The human's answer to a spec-approval: only the two printed options, trimmed
+ * and case-insensitive. No synonyms: anything else is refused, never guessed.
+ */
+function specApprovalDecision(answer: string): "accept" | "reject" | undefined {
+  const normalized = answer.trim().toLowerCase();
+  if (normalized === "принять") return "accept";
+  if (normalized === "отклонить") return "reject";
+  return undefined;
+}
+
+/**
+ * A permission error that proves the request no longer exists: it was answered
+ * elsewhere (PermissionNotFoundError / 404) or its session is gone. A timeout,
+ * an abort, a 5xx or a transport error is NOT proof: the request may still be
+ * pending, so the caller keeps waiting instead of declaring it expired.
+ */
+function isPermissionGoneError(error: unknown): boolean {
+  if (error instanceof RequestTimeoutError || error instanceof RequestAbortedError) return false;
+  if (typeof error === "object" && error !== null) {
+    const value = error as {
+      _tag?: unknown;
+      code?: unknown;
+      status?: unknown;
+      statusCode?: unknown;
+      data?: { status?: unknown } | null;
+      message?: unknown;
+      cause?: unknown;
+    };
+    if (value._tag === "PermissionNotFoundError") return true;
+    const status = value.status ?? value.statusCode ?? value.data?.status;
+    if (typeof status === "number") {
+      if (status >= 500) return false;
+      if (status === 404) return true;
+    }
+    const code = typeof value.code === "string" ? value.code.toLowerCase() : "";
+    if (code === "not_found" || code === "permission_not_found") return true;
+    const message =
+      typeof value.message === "string"
+        ? value.message
+        : error instanceof Error
+          ? error.message
+          : "";
+    if (/timed out|timeout|aborted|ECONN|socket|network|fetch failed/i.test(message)) return false;
+    if (
+      /\b(?:permission|request)\b[^\n]*\b(?:not found|already|no longer|gone|expired|resolved)\b/i.test(
+        message,
+      )
+    ) {
+      return true;
+    }
+    if (value.cause !== undefined && value.cause !== error) {
+      return isPermissionGoneError(value.cause);
+    }
+  }
+  return false;
+}
+
+/**
  * Stable prompt ids are service message ids: the server rejects any user
  * message id that does not start with "msg_" and refuses to reuse one across
  * durable records. The run id keeps them unique per run, the stable suffix
@@ -587,6 +1165,8 @@ export interface PlanUpdateResult {
   beforeHash: string;
   afterHash: string;
   bytes: number;
+  /** Exactly the bytes written: the contract snapshot is staged from them, never re-read. */
+  content: Buffer;
 }
 
 /**
@@ -618,22 +1198,8 @@ export function writePlanUpdate(
   }
 
   const beforeHash = target.exists ? hashContractBytes(existing) : "absent";
-  const tmp = path.join(
-    target.dir,
-    `.PLAN.md.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
-  );
-  try {
-    fs.writeFileSync(tmp, content, { mode: 0o644, flag: "wx" });
-    fs.renameSync(tmp, target.file);
-  } catch (error) {
-    try {
-      fs.rmSync(tmp, { force: true });
-    } catch {
-      // Best effort: the original error is the one worth reporting.
-    }
-    throw error;
-  }
-  return { beforeHash, afterHash: hashContractBytes(content), bytes: content.length };
+  writeFileAtomic(target.file, content);
+  return { beforeHash, afterHash: hashContractBytes(content), bytes: content.length, content };
 }
 
 /** run.json keeps events bounded; the append-only journal keeps the full line. */
@@ -997,10 +1563,17 @@ export interface ConductSessionInfo {
   lastText?: string;
 }
 
+/** One conductor turn as the loop sees it: a normal follow-up or a suspended ask. */
+export interface ConductorTurnResult extends FollowUpResult {
+  /** Set when the conduct gate stopped on an ask: the turn is suspended, not failed. */
+  permission?: ConductorPermissionRequest;
+}
+
 /** The session operations the conductor loop needs; the CLI wires the real client. */
 export interface ConductorRuntime {
   createSession(input: ConductorSessionInput): Promise<{ id: string }>;
-  followUp(input: FollowUpInput): Promise<FollowUpResult>;
+  /** Sends a prompt; with a gate, the wait answers that session's permissions too. */
+  followUp(input: FollowUpInput, gate?: ConductorPermissionGate): Promise<ConductorTurnResult>;
   interruptSession(sessionID: string): Promise<void>;
   /** Cost/token snapshot taken when a child prompt is admitted. */
   sessionBaseline(
@@ -1018,6 +1591,21 @@ export interface ConductorRuntime {
   ): Promise<ConductSessionInfo | undefined>;
   /** Waits for one turn of a child session, answering its permission requests. */
   waitTurn(input: WaitTurnOptions): Promise<WaitTurnResult>;
+  /** Pending permission requests of one session; [] when it has none. */
+  pendingPermissions(
+    sessionID: string,
+    options?: { signal?: AbortSignal; deadlineAt?: number },
+  ): Promise<ConductorPermissionRequest[]>;
+  /** Answers one permission request of a session. */
+  replyPermission(
+    input: {
+      sessionID: string;
+      requestID: string;
+      decision: "once" | "reject";
+      message?: string;
+    },
+    options?: { signal?: AbortSignal; deadlineAt?: number },
+  ): Promise<void>;
 }
 
 /** The client shape of the interrupt adapter: only the one call it makes. */
@@ -1633,6 +2221,108 @@ export function validateConductorCheckpoint(state: RunState): void {
     if (waiting.origin !== "conductor" && waiting.origin !== "runner") {
       throw new ConductCheckpointError("waiting.origin must be conductor or runner");
     }
+    const reason = waiting.reason;
+    if (
+      reason !== undefined &&
+      reason !== "contract-changed" &&
+      reason !== "shell-ask" &&
+      reason !== "spec-approval"
+    ) {
+      throw new ConductCheckpointError(`unknown waiting reason: ${String(reason)}`);
+    }
+    if (
+      waiting.requestId !== undefined &&
+      (typeof waiting.requestId !== "string" || waiting.requestId.length === 0)
+    ) {
+      throw new ConductCheckpointError("waiting.requestId must be a non-empty string");
+    }
+    if (waiting.command !== undefined && typeof waiting.command !== "string") {
+      throw new ConductCheckpointError("waiting.command must be a string");
+    }
+    if (
+      waiting.file !== undefined &&
+      waiting.file !== "SPEC.md" &&
+      waiting.file !== "PLAN.md"
+    ) {
+      throw new ConductCheckpointError("waiting.file must be SPEC.md or PLAN.md");
+    }
+    for (const field of ["hashBefore", "hashAfter"] as const) {
+      const value = waiting[field];
+      if (value !== undefined && (typeof value !== "string" || value.length === 0)) {
+        throw new ConductCheckpointError(`waiting.${field} must be a non-empty string`);
+      }
+    }
+    if (reason === "shell-ask") {
+      if (waiting.requestId === undefined) {
+        throw new ConductCheckpointError("waiting shell-ask must carry a requestId");
+      }
+      if (typeof waiting.command !== "string" || waiting.command.length === 0) {
+        throw new ConductCheckpointError("waiting shell-ask must carry a command");
+      }
+      if (waiting.origin !== "runner") {
+        throw new ConductCheckpointError("waiting shell-ask must originate from the runner");
+      }
+      if (waiting.klass !== 2) {
+        throw new ConductCheckpointError("waiting shell-ask must be class 2");
+      }
+    }
+    if (reason === "spec-approval") {
+      if (waiting.file !== "SPEC.md") {
+        throw new ConductCheckpointError("waiting spec-approval requires file SPEC.md");
+      }
+      if (waiting.origin !== "runner") {
+        throw new ConductCheckpointError("waiting spec-approval must originate from the runner");
+      }
+      if (waiting.klass !== 1) {
+        throw new ConductCheckpointError("waiting spec-approval must be class 1");
+      }
+      if (waiting.hashBefore === undefined || waiting.hashAfter === undefined) {
+        throw new ConductCheckpointError(
+          "waiting spec-approval requires hashBefore and hashAfter",
+        );
+      }
+    }
+  }
+  const handledIds = conductor.handledConductorPermissionIds;
+  if (handledIds !== undefined) {
+    if (
+      !Array.isArray(handledIds) ||
+      handledIds.some((id) => typeof id !== "string" || id.length === 0)
+    ) {
+      throw new ConductCheckpointError(
+        "handledConductorPermissionIds must be an array of non-empty strings",
+      );
+    }
+  }
+  const pendingTurn = conductor.pendingTurn;
+  if (pendingTurn !== undefined) {
+    if (
+      !isRecord(pendingTurn) ||
+      typeof pendingTurn.promptId !== "string" ||
+      pendingTurn.promptId.length === 0
+    ) {
+      throw new ConductCheckpointError("pendingTurn must carry a non-empty promptId");
+    }
+    const baseline = pendingTurn.baseline;
+    if (
+      baseline !== undefined &&
+      (!isRecord(baseline) ||
+        typeof baseline.cost !== "number" ||
+        !Number.isFinite(baseline.cost))
+    ) {
+      throw new ConductCheckpointError("pendingTurn.baseline must carry a finite cost");
+    }
+    if (conductor.turnBaseline !== undefined) {
+      throw new ConductCheckpointError("pendingTurn and turnBaseline cannot both be set");
+    }
+    if (conductor.turnInFlight === true) {
+      throw new ConductCheckpointError("pendingTurn and turnInFlight cannot both be set");
+    }
+    const waitingReason =
+      isRecord(waiting) && typeof waiting.reason === "string" ? waiting.reason : undefined;
+    if (waiting !== undefined && waitingReason !== "shell-ask") {
+      throw new ConductCheckpointError("pendingTurn requires a shell-ask waiting (or none)");
+    }
   }
   const hashes = conductor.contractHashes;
   if (hashes !== undefined) {
@@ -1715,11 +2405,14 @@ export async function resumeConductor(
   restoreConductorCounters(conductor);
   // A checkpoint may miss one of the contract hashes (legacy or hand edit):
   // take each missing hash from the current file, never leave a file unguarded.
-  const currentHashes = hashContract(state.workDir);
-  conductor.contractHashes = {
-    spec: conductor.contractHashes?.spec ?? currentHashes.spec,
-    plan: conductor.contractHashes?.plan ?? currentHashes.plan,
-  };
+  // The snapshot is re-staged from the same read, and only while the working
+  // copy still is the accepted version: an unapproved edit must not replace the
+  // last accepted snapshot (contractStop asks the human instead).
+  conductor.contractHashes = syncContractSnapshot(
+    state.workDir,
+    deps.runDir,
+    conductor.contractHashes,
+  );
   fs.mkdirSync(deps.runDir, { recursive: true });
 
   const save = (): void => {
@@ -1812,11 +2505,43 @@ export async function resumeConductor(
   // The conductor session must still exist: a new one is never started
   // silently, and a waiting snapshot is kept for the human instead of being
   // replaced. The loop handles the missing-id case with its own message.
+  let conductorInfo: ConductSessionInfo | undefined;
   if (conductor.sessionID !== undefined) {
-    const info = await deps.runtime.sessionInfo(conductor.sessionID, {
+    conductorInfo = await deps.runtime.sessionInfo(conductor.sessionID, {
       signal: deps.signal,
     });
-    if (info === undefined) {
+  }
+  // An orphan pendingTurn (a crash between clearing the waiting and finishing
+  // its waitTurn) still owns the cost of a suspended turn: price it from the
+  // admission baseline and the session, or record it as unknown (never zero),
+  // then clear every in-flight mark in the same persistence. A shell-ask
+  // waiting keeps its pendingTurn for the answer/expired path.
+  if (conductor.waiting === undefined && conductor.pendingTurn !== undefined) {
+    const orphan = conductor.pendingTurn;
+    if (conductor.sessionID !== undefined) {
+      const known = recordResumedTurn(
+        "conductor",
+        conductor.agent,
+        conductor.model,
+        conductor.sessionID,
+        orphan.baseline,
+        conductorInfo ?? {},
+        conductorInfo?.outcome !== "succeeded",
+        conductorInfo?.lastText?.trim() ?? "",
+      );
+      record(
+        "resume",
+        `orphan conductor turn across restart: cost ${known ? "recovered from session delta" : "unknown"}`,
+      );
+    } else {
+      record("resume", "orphan pendingTurn dropped: the checkpoint has no conductor session");
+    }
+    conductor.pendingTurn = undefined;
+    conductor.turnBaseline = undefined;
+    conductor.turnInFlight = undefined;
+  }
+  if (conductor.sessionID !== undefined) {
+    if (conductorInfo === undefined) {
       state.status = "failed";
       state.error = conductor.waiting
         ? "conductor session is gone: the waiting question is kept but no answer can be delivered"
@@ -1828,16 +2553,23 @@ export async function resumeConductor(
       save();
       return { continue: false };
     }
-    if (conductor.turnInFlight === true || conductor.turnBaseline !== undefined) {
+    // A shell-ask waiting suspends the turn instead of losing it: its cost is
+    // attributed from pendingTurn on the answer/expired path, never as a
+    // finished turn here (that would record a second step from one baseline).
+    if (
+      conductor.pendingTurn === undefined &&
+      conductor.waiting?.reason !== "shell-ask" &&
+      (conductor.turnInFlight === true || conductor.turnBaseline !== undefined)
+    ) {
       const known = recordResumedTurn(
         "conductor",
         conductor.agent,
         conductor.model,
         conductor.sessionID,
         conductor.turnBaseline,
-        info,
-        info.outcome !== "succeeded",
-        info.lastText?.trim() ?? "",
+        conductorInfo,
+        conductorInfo.outcome !== "succeeded",
+        conductorInfo.lastText?.trim() ?? "",
       );
       conductor.turnBaseline = undefined;
       conductor.turnInFlight = undefined;
@@ -2059,17 +2791,19 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
       agent: options.agent,
       model: options.model,
       autonomy: options.autonomy,
-      contractHashes: hashContract(state.workDir),
     });
   state.conductor = conductor;
   if (options.autonomyExplicit === true) conductor.autonomy = options.autonomy;
   if (!options.resume) conductor.model = options.model;
   {
-    const currentHashes = hashContract(state.workDir);
-    conductor.contractHashes = {
-      spec: conductor.contractHashes?.spec ?? currentHashes.spec,
-      plan: conductor.contractHashes?.plan ?? currentHashes.plan,
-    };
+    // Start or resume: one read per contract file backfills a missing hash and
+    // stages the snapshot from exactly those bytes. A file that no longer
+    // matches its accepted hash is not snapshotted (contractStop asks first).
+    conductor.contractHashes = syncContractSnapshot(
+      state.workDir,
+      runDir,
+      conductor.contractHashes,
+    );
   }
   if (conductor.phase === "waiting" && !conductor.waiting) {
     setPhase(conductor, "active", "waiting snapshot is missing", runDir);
@@ -2228,49 +2962,165 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
 
   let pending: { text: string; id?: string } | undefined;
   let answerWaitingId: string | undefined;
+  // A shell-ask answer is handled after the lock and the turn context exist:
+  // it replies to the server once and then settles the suspended turn.
+  let shellAsk:
+    | { waiting: ConductWaiting; hash: string; decision: "once" | "reject"; repeat: boolean }
+    | undefined;
   if (options.resume) {
     if (conductor.waiting && options.answer !== undefined) {
       const waiting = conductor.waiting;
-      const hash = hashAnswer(options.answer);
-      if (waiting.answerHash !== undefined) {
-        if (waiting.answerHash !== hash) {
+      if (waiting.reason === "shell-ask") {
+        const hash = hashAnswer(options.answer);
+        if (waiting.answerHash !== undefined && waiting.answerHash !== hash) {
           return finish(
             "failed",
             `another answer was already delivered for ${waiting.id}`,
             "waiting",
           );
         }
-        // Idempotent repeat: the answer is already delivered, do not send it again.
-        if (waiting.origin === "runner") {
-          conductor.contractHashes = hashContract(state.workDir);
+        shellAsk = {
+          waiting,
+          hash,
+          decision: shellAskDecision(options.answer),
+          repeat: waiting.answerHash !== undefined,
+        };
+      } else if (waiting.reason === "spec-approval") {
+        const hash = hashAnswer(options.answer);
+        if (waiting.answerHash !== undefined && waiting.answerHash !== hash) {
+          return finish(
+            "failed",
+            `another answer was already delivered for ${waiting.id}`,
+            "waiting",
+          );
         }
-        conductor.waiting = undefined;
-        setPhase(conductor, "active", "answer already delivered", runDir);
-        pending = { text: CONDUCT_CONTINUE_PROMPT };
-      } else if (waiting.origin === "runner") {
-        // A runner waiting is a contract question: the human owns the
-        // contract. The answer is journaled and the hashes are re-based to the
-        // current files; the text is never delivered to the conductor.
+        const decision = specApprovalDecision(options.answer);
+        if (decision === undefined) {
+          // Nothing changes: the waiting stays answerable with the two options.
+          return finish(
+            "failed",
+            `unknown answer for ${waiting.id}: options принять | отклонить`,
+            "waiting",
+          );
+        }
+        // A repeat of the same answer re-applies the same idempotent persistence
+        // (snapshot write or restore); its audit events were already written.
+        const repeat = waiting.answerHash !== undefined;
+        const hashBefore = conductor.contractHashes?.spec ?? waiting.hashBefore ?? "absent";
+        if (decision === "accept") {
+          // The human accepts the file as it is now, even if they edited it by
+          // hand while waiting: one read gives both the hash and the snapshot.
+          const hashAfter = stageContractFile(state.workDir, runDir, "SPEC.md");
+          conductor.contractHashes ??= {};
+          conductor.contractHashes.spec = hashAfter;
+          if (!repeat) {
+            const answered = recordConductEvent(conductor, {
+              turn: conductor.turns,
+              kind: "spec-approval-answer",
+              detail: `SPEC.md: принять (${hashBefore} → ${hashAfter})`,
+              decision: "allow",
+              hashBefore,
+              hashAfter,
+              autonomy: conductor.autonomy,
+            });
+            appendConductJournal(runDir, answered);
+            const accepted = recordConductEvent(conductor, {
+              turn: conductor.turns,
+              kind: "contract-edited",
+              detail: "SPEC.md (approval: human)",
+              hashBefore,
+              hashAfter,
+              autonomy: conductor.autonomy,
+            });
+            appendConductJournal(runDir, accepted);
+          }
+        } else {
+          // The snapshot is the only source of the rollback. Without one, deleting
+          // the file is right only when the accepted version was absent: anything
+          // else would destroy the contract, so it is refused (fail-closed).
+          if (
+            hashBefore !== "absent" &&
+            !fs.existsSync(contractSnapshotPath(runDir, "SPEC.md")) &&
+            fs.existsSync(path.join(state.workDir, "SPEC.md"))
+          ) {
+            return finish(
+              "failed",
+              `cannot roll back ${waiting.id}: no contract snapshot for SPEC.md`,
+              "waiting",
+            );
+          }
+          restoreContractSnapshot(runDir, state.workDir, "SPEC.md");
+          if (!repeat) {
+            const answered = recordConductEvent(conductor, {
+              turn: conductor.turns,
+              kind: "spec-approval-answer",
+              detail: "SPEC.md: отклонить; файл восстановлен из снимка",
+              decision: "reject",
+              hashBefore: waiting.hashBefore,
+              hashAfter: waiting.hashAfter,
+              autonomy: conductor.autonomy,
+            });
+            appendConductJournal(runDir, answered);
+            const rejected = recordConductEvent(conductor, {
+              turn: conductor.turns,
+              kind: "contract-edit-rejected",
+              detail: "SPEC.md (approval: rejected)",
+              hashBefore: waiting.hashBefore,
+              hashAfter: waiting.hashAfter,
+              autonomy: conductor.autonomy,
+            });
+            appendConductJournal(runDir, rejected);
+          }
+        }
         waiting.answer = options.answer;
         waiting.answerHash = hash;
         waiting.deliveredAt = new Date().toISOString();
-        conductor.contractHashes = hashContract(state.workDir);
         conductor.waiting = undefined;
-        const event = recordConductEvent(conductor, {
-          turn: conductor.turns,
-          kind: "contract-answer",
-          detail: `human answer: ${options.answer}`,
-        });
-        appendConductJournal(runDir, event);
-        setPhase(conductor, "active", `contract re-based after ${waiting.id}`, runDir);
-        save();
+        setPhase(conductor, "active", `spec-approval answered: ${waiting.id}`, runDir);
         pending = { text: CONDUCT_CONTINUE_PROMPT };
+        save();
       } else {
-        answerWaitingId = waiting.id;
-        pending = {
-          text: options.answer,
-          id: serviceMessageId(`conduct-answer-${state.runId}-${waiting.id}`),
-        };
+        const hash = hashAnswer(options.answer);
+        if (waiting.answerHash !== undefined) {
+          if (waiting.answerHash !== hash) {
+            return finish(
+              "failed",
+              `another answer was already delivered for ${waiting.id}`,
+              "waiting",
+            );
+          }
+          // Idempotent repeat: the answer is already delivered, do not send it again.
+          if (waiting.origin === "runner") {
+            conductor.contractHashes = stageContractSnapshot(state.workDir, runDir);
+          }
+          conductor.waiting = undefined;
+          setPhase(conductor, "active", "answer already delivered", runDir);
+          pending = { text: CONDUCT_CONTINUE_PROMPT };
+        } else if (waiting.origin === "runner") {
+          // A runner waiting is a contract question: the human owns the
+          // contract. The answer is journaled and the hashes are re-based to the
+          // current files; the text is never delivered to the conductor.
+          waiting.answer = options.answer;
+          waiting.answerHash = hash;
+          waiting.deliveredAt = new Date().toISOString();
+          conductor.contractHashes = stageContractSnapshot(state.workDir, runDir);
+          conductor.waiting = undefined;
+          const event = recordConductEvent(conductor, {
+            turn: conductor.turns,
+            kind: "contract-answer",
+            detail: `human answer: ${options.answer}`,
+          });
+          appendConductJournal(runDir, event);
+          setPhase(conductor, "active", `contract re-based after ${waiting.id}`, runDir);
+          save();
+          pending = { text: CONDUCT_CONTINUE_PROMPT };
+        } else {
+          answerWaitingId = waiting.id;
+          pending = {
+            text: options.answer,
+            id: serviceMessageId(`conduct-answer-${state.runId}-${waiting.id}`),
+          };
+        }
       }
     } else {
       pending = { text: CONDUCT_CONTINUE_PROMPT };
@@ -2286,6 +3136,22 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
   }
 
   let toolCalls = 0;
+  // Runtime-only observation of the current turn (never checkpointed): was a
+  // change child non-terminal (starting|running|idle|gating) at any moment of
+  // this turn or at its end? Reset at the start of every turn. A non-terminal
+  // change child, including an idle one left after a finished turn, blocks the
+  // boundary attribution until it is accepted or cancelled (fail-closed).
+  let changeChildDuringTurn = false;
+  const noteChangeChildInTurn = (): void => {
+    if (changeChildDuringTurn) return;
+    if (
+      conductor.children.some(
+        (child) => child.mode === "change" && !isTerminalChildStatus(child.status),
+      )
+    ) {
+      changeChildDuringTurn = true;
+    }
+  };
   const hooks: ConductorTurnHooks = {
     noteToolCall: () => {
       toolCalls++;
@@ -2312,6 +3178,465 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
     if (change === undefined) return undefined;
     await lock(() => suspendConductRun(state, runDir, change));
     return { runDir, state };
+  };
+
+  /**
+   * Boundary attribution of a completed conductor turn: a direct edit of the
+   * contract by the conductor is not an external change any more. PLAN.md is
+   * accepted at every autonomy; SPEC.md is accepted at balanced/auto and goes
+   * to a human approval at strict (its hash is not moved). A change child that
+   * was non-terminal at any moment of the turn (or still is) blocks the
+   * attribution: the existing contract guard asks the human instead. An open
+   * waiting is never overwritten: the next loop boundary re-checks the hashes.
+   */
+  const attributeContractEdits = async (): Promise<ConductorResult | undefined> =>
+    lock((): ConductorResult | undefined => {
+      noteChangeChildInTurn();
+      if (conductor.waiting !== undefined) return undefined;
+      const acceptedSpec = conductor.contractHashes?.spec;
+      const acceptedPlan = conductor.contractHashes?.plan;
+      const current = hashContract(state.workDir);
+      const specChanged = acceptedSpec !== undefined && acceptedSpec !== current.spec;
+      const planChanged = acceptedPlan !== undefined && acceptedPlan !== current.plan;
+      if (!specChanged && !planChanged) return undefined;
+      if (changeChildDuringTurn) return undefined;
+
+      let dirty = false;
+      if (planChanged && acceptedPlan !== undefined) {
+        // The hash is exactly the hash of the staged bytes: one read.
+        const hashAfter = stageContractFile(state.workDir, runDir, "PLAN.md");
+        conductor.contractHashes ??= {};
+        conductor.contractHashes.plan = hashAfter;
+        const event = recordConductEvent(conductor, {
+          turn: conductor.turns,
+          kind: "contract-edited",
+          detail: "PLAN.md (approval: direct)",
+          hashBefore: acceptedPlan,
+          hashAfter,
+          autonomy: conductor.autonomy,
+        });
+        appendConductJournal(runDir, event);
+        dirty = true;
+      }
+      if (specChanged && acceptedSpec !== undefined) {
+        if (conductor.autonomy === "strict") {
+          // The hash stays: the human owns this SPEC until they answer.
+          conductor.waitingSeq += 1;
+          conductor.waiting = {
+            id: `wait-${conductor.waitingSeq}`,
+            question:
+              `SPEC.md изменён дирижёром: принять? (${acceptedSpec} → ${current.spec}). ` +
+              "Внимание: «отклонить» откатит файл к последней принятой версии.",
+            klass: 1,
+            options: ["принять", "отклонить"],
+            origin: "runner",
+            reason: "spec-approval",
+            file: "SPEC.md",
+            hashBefore: acceptedSpec,
+            hashAfter: current.spec,
+            requestedAt: new Date().toISOString(),
+          };
+          const event = recordConductEvent(conductor, {
+            turn: conductor.turns,
+            kind: "spec-edit-pending",
+            detail: "SPEC.md (approval: pending)",
+            hashBefore: acceptedSpec,
+            hashAfter: current.spec,
+            autonomy: conductor.autonomy,
+          });
+          appendConductJournal(runDir, event);
+          setPhase(conductor, "waiting", "spec-approval: SPEC.md", runDir);
+          state.status = "waiting";
+          state.error = undefined;
+          save();
+          return { runDir, state };
+        }
+        const hashAfter = stageContractFile(state.workDir, runDir, "SPEC.md");
+        conductor.contractHashes ??= {};
+        conductor.contractHashes.spec = hashAfter;
+        const event = recordConductEvent(conductor, {
+          turn: conductor.turns,
+          kind: "contract-edited",
+          detail: "SPEC.md (approval: direct)",
+          hashBefore: acceptedSpec,
+          hashAfter,
+          autonomy: conductor.autonomy,
+        });
+        appendConductJournal(runDir, event);
+        dirty = true;
+      }
+      if (dirty) save();
+      return undefined;
+    });
+
+  /**
+   * Persists one answered conductor permission: the bounded id list (restored
+   * on resume so a request is never answered twice) and its audit event. An
+   * allow is persisted silently; a deny and an auto-rejected ask are journaled.
+   */
+  const persistConductorPermission = async (
+    answer: ConductorPermissionAnswer,
+    turn: number,
+  ): Promise<void> => {
+    await lock(() => {
+      const ids = conductor.handledConductorPermissionIds ?? [];
+      if (!ids.includes(answer.requestID)) ids.push(answer.requestID);
+      conductor.handledConductorPermissionIds = ids.slice(-HANDLED_PERMISSION_IDS_MAX);
+      const subject = `${answer.action} ${answer.resources.join(" ")}`.trim();
+      if (answer.decision === "deny") {
+        const event = recordConductEvent(conductor, {
+          turn,
+          kind: "shell-denied",
+          detail: `${subject}: ${answer.reason}`,
+          decision: "reject",
+          autonomy: conductor.autonomy,
+        });
+        appendConductJournal(runDir, event);
+      } else if (answer.decision === "ask") {
+        const event = recordConductEvent(conductor, {
+          turn,
+          kind: "shell-ask-denied",
+          detail:
+            `${subject}: ${answer.reason}; ` +
+            "используй allow-лист read-only git или делегируй работу ребёнку",
+          decision: "reject",
+          autonomy: conductor.autonomy,
+        });
+        appendConductJournal(runDir, event);
+      }
+      save();
+    });
+  };
+
+  /**
+   * The conductor turn's permission gate: the local three-way decision plus
+   * the run's autonomy. An ask stops the turn for a human in strict/balanced
+   * and is rejected at once in auto; it is never auto-allowed.
+   */
+  const conductorGate = (turn: number): ConductorPermissionGate => ({
+    decide: (request) => decideConductorPermission(request, state.workDir),
+    handled: new Set(conductor.handledConductorPermissionIds ?? []),
+    askPolicy: conductor.autonomy === "auto" ? "reject" : "stop",
+    onAnswered: (answer) => persistConductorPermission(answer, turn),
+  });
+
+  /**
+   * Records the step of a suspended conductor turn that will not be observed to
+   * its end (answered, expired, timed out): its cost comes from the admission
+   * baseline and the session, and stays unknown instead of a silent zero.
+   * Called under the lock, in the same persistence that clears pendingTurn.
+   */
+  const pushSuspendedTurnStep = (
+    turn: { cost?: number; tokens?: TokenUsage; costKnown: boolean; costEstimated: boolean },
+    outcome: { status: "succeeded" | "failed"; text: string; error?: string },
+  ): void => {
+    if (conductor.sessionID === undefined) return;
+    const endedAt = new Date().toISOString();
+    const startedMs = Date.parse(state.updatedAt);
+    state.steps.push({
+      stepId: "conductor",
+      agent: conductor.agent,
+      model: conductor.model,
+      sessionID: conductor.sessionID,
+      status: outcome.status,
+      text: outcome.text,
+      transcript: outcome.text,
+      ...(outcome.error === undefined ? {} : { error: outcome.error }),
+      ...(turn.tokens === undefined ? {} : { tokens: turn.tokens }),
+      ...(turn.costKnown && turn.cost !== undefined ? { cost: turn.cost } : {}),
+      costEstimated: turn.costKnown ? turn.costEstimated : false,
+      costKnown: turn.costKnown,
+      startedAt: state.updatedAt,
+      endedAt,
+      durationMs: Number.isFinite(startedMs) ? Math.max(0, Date.parse(endedAt) - startedMs) : 0,
+      permissionDecisions: [],
+    });
+  };
+
+  /**
+   * The permission request no longer exists (answered elsewhere or its session
+   * is gone): never reply again. The suspended turn is priced from its baseline
+   * or recorded as unknown, and waiting + pendingTurn are cleared together with
+   * the step in ONE persistence, so a crash cannot double-account it.
+   */
+  const expireShellAsk = async (waiting: ConductWaiting): Promise<ConductorResult | undefined> => {
+    const pendingTurn = conductor.pendingTurn;
+    let priced: {
+      cost?: number;
+      tokens?: TokenUsage;
+      costKnown: boolean;
+      costEstimated: boolean;
+    } = { costKnown: false, costEstimated: false };
+    if (pendingTurn?.baseline !== undefined && conductor.sessionID !== undefined) {
+      try {
+        const info = await options.runtime.sessionInfo(conductor.sessionID, {
+          signal: options.signal,
+          deadlineAt: Date.now() + options.timeoutMs,
+        });
+        if (info !== undefined) {
+          priced = turnCost(
+            { cost: info.cost, tokens: info.tokens },
+            pendingTurn.baseline,
+            conductor.model,
+          );
+        }
+      } catch {
+        // The step is still recorded: unknown cost, never zero.
+      }
+    }
+    const requestID = waiting.requestId ?? "unknown";
+    await lock(() => {
+      if (pendingTurn !== undefined) {
+        pushSuspendedTurnStep(priced, {
+          status: "failed",
+          text: `shell-ask expired: команда не выполнена (request ${requestID})`,
+          error: `permission request ${requestID} is gone: the command was not run`,
+        });
+      }
+      const event = recordConductEvent(conductor, {
+        turn: conductor.turns,
+        kind: "shell-ask-expired",
+        detail: `${waiting.command ?? ""} (request ${requestID}): the request is gone`,
+        autonomy: conductor.autonomy,
+      });
+      appendConductJournal(runDir, event);
+      conductor.waiting = undefined;
+      conductor.pendingTurn = undefined;
+      setPhase(conductor, "active", "shell-ask expired; команда не выполнена", runDir);
+      state.status = "running";
+      state.error = undefined;
+      save();
+    });
+    pending = {
+      text: `${CONDUCT_CONTINUE_PROMPT}. Пометка: shell-команда не выполнена (permission-запрос ${requestID} исчез).`,
+    };
+    return undefined;
+  };
+
+  /**
+   * Waits for the turn suspended by a shell-ask under a FRESH turn context: a
+   * new signal from the run signal, the same turn number and a new deadline.
+   * A new ask opens a new waiting with the SAME pendingTurn (the turn is not
+   * counted twice); a finished turn records its step and clears pendingTurn in
+   * one persistence.
+   */
+  const settlePendingTurn = async (
+    pendingTurn: PendingConductorTurn,
+  ): Promise<ConductorResult | undefined> => {
+    const sessionID = conductor.sessionID;
+    if (sessionID === undefined) {
+      return finish("failed", "conductor session is missing from the checkpoint", "waiting");
+    }
+    const turnController = new AbortController();
+    const abortTurn = (): void => turnController.abort();
+    if (options.signal?.aborted) abortTurn();
+    else options.signal?.addEventListener("abort", abortTurn, { once: true });
+    const deadlineAt = Date.now() + options.timeoutMs;
+    currentTurn = {
+      number: conductor.turns,
+      hooks,
+      signal: turnController.signal,
+      deadlineAt,
+    };
+    let waited: WaitTurnResult;
+    try {
+      waited = await options.runtime.waitTurn({
+        sessionID,
+        promptId: pendingTurn.promptId,
+        ...(pendingTurn.baseline === undefined ? {} : { baseline: pendingTurn.baseline }),
+        model: conductor.model,
+        deadlineAt,
+        signal: turnController.signal,
+        gate: conductorGate(conductor.turns),
+      });
+    } finally {
+      turnController.abort();
+      options.signal?.removeEventListener("abort", abortTurn);
+      currentTurn = undefined;
+    }
+
+    if (waited.status === "permission-ask" && waited.permission !== undefined) {
+      const request = waited.permission;
+      const command = request.resources.join(" ") || request.action;
+      await lock(() => {
+        conductor.waitingSeq += 1;
+        conductor.waiting = {
+          id: `wait-${conductor.waitingSeq}`,
+          question:
+            `Shell-команда ждёт разрешения: ${command} (request ${request.requestID}). ` +
+            'Ответь --answer "разрешить" или "отклонить".',
+          klass: 2,
+          options: ["разрешить", "отклонить"],
+          origin: "runner",
+          reason: "shell-ask",
+          requestId: request.requestID,
+          command,
+          requestedAt: new Date().toISOString(),
+        };
+        // pendingTurn stays: this is the same suspended turn, already counted.
+        setPhase(conductor, "waiting", `shell-ask: ${command}`, runDir);
+        state.status = "waiting";
+        state.error = undefined;
+        save();
+      });
+      return { runDir, state };
+    }
+
+    if (waited.status === "timeout") {
+      // The old turn must not stay alive and pour its late cost into the next
+      // baseline: interrupt it first, then record the step as unknown, never zero.
+      await options.runtime.interruptSession(sessionID).catch(() => undefined);
+    }
+
+    const priced = {
+      cost: waited.cost,
+      tokens: waited.tokens,
+      costKnown: waited.costKnown,
+      costEstimated: waited.costEstimated,
+    };
+    const succeeded = waited.status === "idle";
+    await lock(() => {
+      pushSuspendedTurnStep(priced, {
+        status: succeeded ? "succeeded" : "failed",
+        text: waited.text ?? "",
+        ...(succeeded
+          ? {}
+          : {
+              error:
+                waited.error ??
+                (waited.status === "timeout"
+                  ? "the deadline passed; the turn was interrupted"
+                  : "conductor turn failed"),
+            }),
+      });
+      conductor.pendingTurn = undefined;
+      save();
+    });
+
+    if (waited.status === "timeout") {
+      pending = { text: CONDUCT_CONTINUE_PROMPT };
+      return undefined;
+    }
+    if (waited.status === "aborted") {
+      if (options.signal?.aborted) return finish("interrupted", "run interrupted");
+      pending = { text: CONDUCT_CONTINUE_PROMPT };
+      return undefined;
+    }
+    if (!succeeded) {
+      const stopped = await contractStop();
+      if (stopped !== undefined) return stopped;
+      return finish("failed", waited.error ?? "conductor turn failed", "failed");
+    }
+    pending = { text: CONDUCT_CONTINUE_PROMPT };
+    return undefined;
+  };
+
+  /**
+   * The human's answer to a shell-ask. The runner replies once (once/reject),
+   * persists the answer, and then settles the suspended turn. A request that
+   * disappeared is expired; a timeout or 5xx keeps the waiting for a safe retry.
+   */
+  const answerShellAsk = async (input: {
+    waiting: ConductWaiting;
+    hash: string;
+    decision: "once" | "reject";
+    repeat: boolean;
+  }): Promise<ConductorResult | undefined> => {
+    const { waiting } = input;
+    const sessionID = conductor.sessionID;
+    if (sessionID === undefined) {
+      return finish("failed", "conductor session is missing from the checkpoint", "waiting");
+    }
+    const requestID = waiting.requestId;
+    if (requestID === undefined) {
+      return finish("failed", `waiting ${waiting.id} has no permission request id`, "waiting");
+    }
+    const handled = conductor.handledConductorPermissionIds ?? [];
+    const alreadyAnswered = input.repeat || handled.includes(requestID);
+    if (!alreadyAnswered) {
+      const deadlineAt = Date.now() + options.timeoutMs;
+      let pendingRequests: ConductorPermissionRequest[];
+      try {
+        pendingRequests = await options.runtime.pendingPermissions(sessionID, {
+          signal: options.signal,
+          deadlineAt,
+        });
+      } catch (error) {
+        if (options.signal?.aborted) return finish("interrupted", "run interrupted");
+        if (isPermissionGoneError(error)) {
+          return expireShellAsk(waiting);
+        }
+        // Not proof that the request is gone: keep the waiting, retry safely.
+        return finish(
+          "failed",
+          `cannot read pending permissions: ${conductErrorText(error)}`,
+          "waiting",
+        );
+      }
+      if (!pendingRequests.some((request) => request.requestID === requestID)) {
+        return expireShellAsk(waiting);
+      }
+      try {
+        await options.runtime.replyPermission(
+          {
+            sessionID,
+            requestID,
+            decision: input.decision,
+            ...(input.decision === "reject"
+              ? {
+                  message:
+                    "человек отклонил shell-команду; используй allow-лист read-only git или делегируй работу ребёнку",
+                }
+              : {}),
+          },
+          { signal: options.signal, deadlineAt },
+        );
+      } catch (error) {
+        if (options.signal?.aborted) return finish("interrupted", "run interrupted");
+        if (isPermissionGoneError(error)) {
+          // Answered in another UI: do not reply a second time.
+          return expireShellAsk(waiting);
+        }
+        return finish(
+          "failed",
+          `cannot answer permission ${requestID}: ${conductErrorText(error)}`,
+          "waiting",
+        );
+      }
+    }
+
+    await lock(() => {
+      const ids = conductor.handledConductorPermissionIds ?? [];
+      if (!ids.includes(requestID)) ids.push(requestID);
+      conductor.handledConductorPermissionIds = ids.slice(-HANDLED_PERMISSION_IDS_MAX);
+      waiting.answer = options.answer;
+      waiting.answerHash = input.hash;
+      waiting.deliveredAt = new Date().toISOString();
+      if (!alreadyAnswered) {
+        const event = recordConductEvent(conductor, {
+          turn: conductor.turns,
+          kind: "shell-answer",
+          detail: `${waiting.command ?? ""} (request ${requestID}): ${
+            input.decision === "once" ? "allow" : "reject"
+          }`,
+          decision: input.decision === "once" ? "allow" : "reject",
+          autonomy: conductor.autonomy,
+        });
+        appendConductJournal(runDir, event);
+      }
+      conductor.waiting = undefined;
+      setPhase(conductor, "active", `shell-ask answered: ${requestID}`, runDir);
+      state.status = "running";
+      state.error = undefined;
+      save();
+    });
+
+    const pendingTurn = conductor.pendingTurn;
+    if (pendingTurn === undefined) {
+      pending = { text: CONDUCT_CONTINUE_PROMPT };
+      return undefined;
+    }
+    return settlePendingTurn(pendingTurn);
   };
 
   const deps: ConductDeps = {
@@ -3101,9 +4426,6 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
     });
   };
 
-  /** Answered permission ids kept per child; the state stays bounded. */
-  const HANDLED_PERMISSION_IDS_MAX = 50;
-
   /**
    * `wait`: follow the current turn of a child to its end, answering its
    * permissions by policy. Waits are serialized per child: a second call
@@ -3627,6 +4949,9 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
         });
         conductor.contractHashes ??= {};
         conductor.contractHashes.plan = result.afterHash;
+        // The snapshot is staged from the bytes plan_update itself wrote: a
+        // second read could see another edit and snapshot it as accepted.
+        writeContractSnapshotFile(runDir, "PLAN.md", result.content);
         save();
         return result;
       });
@@ -3725,33 +5050,41 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
   };
 
   const conductOperation = async (call: ConductCall): Promise<ConductOutcome> => {
-    // A waiting run takes no new work until the human answers; observe is a read.
-    if (conductor.phase === "waiting" && call.tool !== "observe") {
-      return {
-        text: `${call.tool}: the run is waiting for a human answer`,
-        isError: true,
-        status: "refused",
-      };
-    }
-    switch (call.tool) {
-      case "spawn":
-        return spawnChild(call);
-      case "send":
-        return sendChild(call);
-      case "wait":
-        return waitChild(call);
-      case "observe":
-        return observeRun(call);
-      case "result":
-        return resultChild(call);
-      case "cancel":
-        return cancelChild(call);
-      case "needs_person":
-        return needsPerson(call);
-      case "plan_update":
-        return planUpdate(call);
-      default:
-        return conductOperationPlaceholder(call);
+    // Every tool call is a boundary at which a change child may be observed:
+    // before it (the state the handler starts from) and after it (the state it
+    // left). Both count for the turn's attribution, fail-closed.
+    noteChangeChildInTurn();
+    try {
+      // A waiting run takes no new work until the human answers; observe is a read.
+      if (conductor.phase === "waiting" && call.tool !== "observe") {
+        return {
+          text: `${call.tool}: the run is waiting for a human answer`,
+          isError: true,
+          status: "refused",
+        };
+      }
+      switch (call.tool) {
+        case "spawn":
+          return await spawnChild(call);
+        case "send":
+          return await sendChild(call);
+        case "wait":
+          return await waitChild(call);
+        case "observe":
+          return observeRun(call);
+        case "result":
+          return await resultChild(call);
+        case "cancel":
+          return await cancelChild(call);
+        case "needs_person":
+          return await needsPerson(call);
+        case "plan_update":
+          return await planUpdate(call);
+        default:
+          return conductOperationPlaceholder(call);
+      }
+    } finally {
+      noteChangeChildInTurn();
     }
   };
 
@@ -3769,6 +5102,12 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
   }
 
   try {
+    // A shell-ask answer runs the suspended turn before the loop resumes: the
+    // MCP surface is already connected, so the continued turn can call tools.
+    if (shellAsk !== undefined) {
+      const stopped = await answerShellAsk(shellAsk);
+      if (stopped !== undefined) return stopped;
+    }
     while (pending !== undefined) {
       if (options.signal?.aborted) {
         return finish("interrupted", "run interrupted");
@@ -3832,27 +5171,79 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
       await lock(() => {
         conductor.turnBaseline = turnBaseline;
         conductor.turnInFlight = true;
+        // A new turn starts with a clean observation; a change child already
+        // non-terminal (e.g. an idle one after a finished turn) marks it at once.
+        changeChildDuringTurn = false;
+        noteChangeChildInTurn();
         save();
       });
 
-      let result: FollowUpResult;
+      const permissionGate = conductorGate(turn);
+      let result: ConductorTurnResult;
       try {
-        result = await options.runtime.followUp({
-          sessionID: conductor.sessionID,
-          text: prompt.text,
-          id: prompt.id,
-          wait: true,
-          model: conductor.model,
-          signal: turnController.signal,
-          timeoutMs: options.timeoutMs,
-          deadlineAt: turnDeadlineAt,
-        });
+        result = await options.runtime.followUp(
+          {
+            sessionID: conductor.sessionID,
+            text: prompt.text,
+            id: prompt.id,
+            wait: true,
+            model: conductor.model,
+            signal: turnController.signal,
+            timeoutMs: options.timeoutMs,
+            deadlineAt: turnDeadlineAt,
+          },
+          permissionGate,
+        );
       } finally {
         // The turn is over: stop whatever handler is still running.
         turnController.abort();
         options.signal?.removeEventListener("abort", abortTurn);
         currentTurn = undefined;
       }
+
+      if (result.permission !== undefined) {
+        // The gate stopped on an ask: nothing was replied, the request is still
+        // pending on the server and the human owns it. One persistence moves
+        // the turn baseline to pendingTurn, clears the in-flight marks (so a
+        // resume does not record a second step from the same baseline) and
+        // counts the turn once, because a suspended turn is still a turn.
+        const request = result.permission;
+        const command = request.resources.join(" ") || request.action;
+        await lock(() => {
+          conductor.turns = turn;
+          conductor.waitingSeq += 1;
+          conductor.waiting = {
+            id: `wait-${conductor.waitingSeq}`,
+            question:
+              `Shell-команда ждёт разрешения: ${command} (request ${request.requestID}). ` +
+              'Ответь --answer "разрешить" или "отклонить".',
+            klass: 2,
+            options: ["разрешить", "отклонить"],
+            origin: "runner",
+            reason: "shell-ask",
+            requestId: request.requestID,
+            command,
+            requestedAt: new Date().toISOString(),
+          };
+          conductor.pendingTurn = {
+            promptId:
+              result.promptId ??
+              prompt.id ??
+              serviceMessageId(`conduct-turn-${state.runId}-${turn}`),
+            ...(conductor.turnBaseline === undefined
+              ? {}
+              : { baseline: conductor.turnBaseline }),
+          };
+          conductor.turnBaseline = undefined;
+          conductor.turnInFlight = undefined;
+          setPhase(conductor, "waiting", `shell-ask: ${command}`, runDir);
+          state.status = "waiting";
+          state.error = undefined;
+          save();
+        });
+        return { runDir, state };
+      }
+
       conductor.turns = turn;
 
       // The turn is a paid operation: its cost and tokens are recorded under
@@ -3880,6 +5271,10 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
         if (options.signal?.aborted) {
           return finish("interrupted", "run interrupted");
         }
+        // A failed/timed-out turn never owns a contract edit: if the contract
+        // moved, the human decides (A7) instead of finishing as failed.
+        const stopped = await contractStop();
+        if (stopped !== undefined) return stopped;
         // The session vanished under the answer: the waiting snapshot stays,
         // the human decides; a new session is never started silently.
         const gone = answerWaitingId !== undefined && /session not found/i.test(error);
@@ -3905,6 +5300,11 @@ export async function runConductor(options: RunConductorOptions): Promise<Conduc
         setPhase(conductor, "active", `answer delivered for ${waiting.id}`, runDir);
       }
       answerWaitingId = undefined;
+
+      // A completed turn may have edited the contract itself: attribute it
+      // before any guard reads the hashes again.
+      const attributed = await attributeContractEdits();
+      if (attributed !== undefined) return attributed;
 
       if (conductor.waiting) {
         state.status = "waiting";

@@ -1,4 +1,5 @@
 import assert from "node:assert";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,42 +10,64 @@ import {
   CONDUCT_CONTINUE_PROMPT,
   CONTRACT_DENY_RULES,
   appendConductJournal,
+  assertProjectContractForApply,
   conductExitCode,
   conductJournalPath,
   conductorAnswerCommand,
   conductorResumeCommand,
+  ContractChangedError,
+  contractChanges,
   createConductLock,
   decideClosing,
   decideNeedsPerson,
   finalizeConductRun,
   hashAnswer,
+  hashContract,
+  hashContractAtCommit,
+  hashContractBytes,
   interruptSessionStrict,
   isSessionGoneError,
   recordConductEvent,
+  restoreContractSnapshot,
   resumeConductor,
   runConductor,
-  hashContract,
+  stageContractSnapshot,
   validateConductorCheckpoint,
+  contractSnapshotPath,
   type ConductBoard,
   type ConductChild,
+  type ConductEvent,
   type ConductResumeOutcome,
   type ConductSessionInfo,
   type ConductorRuntime,
+  type ConductorResult,
   type ConductorSessionInput,
   type ConductorState,
   type ConductorTurnHooks,
+  type ConductorTurnResult,
+  type ConductWaiting,
   type RunConductorOptions,
 } from "../../v2/conduct.ts";
-import { CONDUCT_TOOL_NAMES } from "../../v2/conduct-tools.ts";
+import {
+  CONDUCT_TOOL_NAMES,
+  buildConductTools,
+  type ConductDeps,
+} from "../../v2/conduct-tools.ts";
+import type { OpenCodeClient } from "../../v2/client.ts";
 import { SESSION_OVERLAY } from "../../v2/executor.ts";
 import { loadRunState } from "../../v2/pipeline.ts";
 import { READ_ONLY_RULES } from "../../v2/pipelines.ts";
 import {
   resolveTaskSession,
   type FollowUpInput,
-  type FollowUpResult,
 } from "../../v2/sessions.ts";
-import type { WaitTurnResult } from "../../v2/session-watch.ts";
+import {
+  waitForSessionTurn,
+  type ConductorPermissionGate,
+  type ConductorPermissionRequest,
+  type WaitTurnOptions,
+  type WaitTurnResult,
+} from "../../v2/session-watch.ts";
 import type { RunState, StepExecution } from "../../v2/types.ts";
 import type { ClientMcpTool, ClientMcpToolResult } from "@opencode/client/mcp";
 
@@ -113,13 +136,37 @@ function runState(dir: string, overrides: Partial<RunState> = {}): RunState {
   };
 }
 
+interface FakePermissionReply {
+  requestID: string;
+  decision: "once" | "reject";
+  message?: string;
+}
+
+/** Per-test knobs for the permission side of the fake runtime. */
+interface FakeRuntimeConfig {
+  /** Requests `pendingPermissions` returns; a function may throw. */
+  pendingPermissions?: ConductorPermissionRequest[] | (() => Promise<ConductorPermissionRequest[]>);
+  /** Error thrown by `replyPermission` on the given 1-based call (undefined = ok). */
+  replyError?: (call: number) => unknown;
+  /** One scripted `waitTurn` outcome per call; the last one repeats. */
+  waitTurns?: Array<Partial<WaitTurnResult>>;
+}
+
 interface FakeRuntime {
   runtime: ConductorRuntime;
   prompts: string[];
   ids: Array<string | undefined>;
+  /** Prompt ids the runtime returned for each conductor turn. */
+  promptIds: string[];
   sessions: string[];
   interrupts: string[];
   baselines: string[];
+  /** Permission replies the runtime made through the gate. */
+  replies: FakePermissionReply[];
+  /** Every `waitTurn` call, in order. */
+  waitInputs: WaitTurnOptions[];
+  /** Session ids `pendingPermissions` was called for. */
+  pendingCalls: string[];
   created: () => number;
 }
 
@@ -127,35 +174,89 @@ function fakeRuntime(
   handler: (
     input: FollowUpInput,
     call: number,
-  ) => Partial<FollowUpResult> | Promise<Partial<FollowUpResult>> = () => ({}),
+  ) => Partial<ConductorTurnResult> | Promise<Partial<ConductorTurnResult>> = () => ({}),
   sessionInfo: (
     sessionID: string,
   ) => ConductSessionInfo | undefined | Promise<ConductSessionInfo | undefined> = () => ({}),
+  /** Pending permission requests listed at the start of each conductor turn (1-based). */
+  permissionsByTurn: ConductorPermissionRequest[][] = [],
+  config: FakeRuntimeConfig = {},
 ): FakeRuntime {
   const prompts: string[] = [];
   const ids: Array<string | undefined> = [];
+  const promptIds: string[] = [];
   const sessions: string[] = [];
   const interrupts: string[] = [];
   const baselines: string[] = [];
+  const replies: FakePermissionReply[] = [];
+  const waitInputs: WaitTurnOptions[] = [];
+  const pendingCalls: string[] = [];
   let created = 0;
+  const replyPermission: ConductorRuntime["replyPermission"] = async (input) => {
+    replies.push({
+      requestID: input.requestID,
+      decision: input.decision,
+      ...(input.message === undefined ? {} : { message: input.message }),
+    });
+    const error = config.replyError?.(replies.length);
+    if (error !== undefined) throw error;
+  };
   return {
     runtime: {
       createSession: async () => {
         created++;
         return { id: "ses-conductor" };
       },
-      followUp: async (input) => {
+      followUp: async (input, gate) => {
         prompts.push(input.text);
         ids.push(input.id);
         sessions.push(input.sessionID);
         const extra = await handler(input, prompts.length);
-        return {
+        // Drives a scripted request through the real conduct gate the way the
+        // watcher does: allow/deny are answered at once, an ask stops the turn
+        // in strict/balanced and is rejected in auto.
+        for (const request of permissionsByTurn[prompts.length - 1] ?? []) {
+          if (gate === undefined || gate.handled.has(request.requestID)) continue;
+          const verdict = gate.decide({
+            action: request.action,
+            resources: request.resources,
+          });
+          if (verdict.decision === "ask" && gate.askPolicy === "stop") {
+            const promptId = extra.promptId ?? input.id ?? `inbox-${prompts.length}`;
+            promptIds.push(promptId);
+            return {
+              sessionID: input.sessionID,
+              status: "completed",
+              text: "",
+              promptId,
+              permission: request,
+            };
+          }
+          await replyPermission({
+            sessionID: input.sessionID,
+            requestID: request.requestID,
+            decision: verdict.decision === "allow" ? "once" : "reject",
+            message:
+              verdict.decision === "ask"
+                ? `${verdict.reason}; используй allow-лист read-only git или делегируй работу ребёнку`
+                : verdict.reason,
+          });
+          gate.handled.add(request.requestID);
+          await gate.onAnswered?.({
+            ...request,
+            decision: verdict.decision,
+            reason: verdict.reason,
+          });
+        }
+        const result = {
           sessionID: input.sessionID,
-          status: "completed",
+          status: "completed" as const,
           text: "ok",
           promptId: input.id ?? `inbox-${prompts.length}`,
           ...extra,
         };
+        if (result.promptId !== undefined) promptIds.push(result.promptId);
+        return result;
       },
       interruptSession: async (sessionID) => {
         interrupts.push(sessionID);
@@ -165,21 +266,38 @@ function fakeRuntime(
         return { cost: 0 };
       },
       sessionInfo: async (sessionID) => sessionInfo(sessionID),
-      waitTurn: async () => ({
-        status: "idle",
-        text: "done",
-        costKnown: true,
-        costEstimated: false,
-        permissionsAnswered: 0,
-        permissions: [],
-        progress: true,
-      }),
+      waitTurn: async (input) => {
+        waitInputs.push(input);
+        const scripted = config.waitTurns?.length
+          ? config.waitTurns[Math.min(waitInputs.length - 1, config.waitTurns.length - 1)]
+          : undefined;
+        return {
+          status: "idle",
+          text: "done",
+          costKnown: true,
+          costEstimated: false,
+          permissionsAnswered: 0,
+          permissions: [],
+          progress: true,
+          ...scripted,
+        };
+      },
+      pendingPermissions: async (sessionID) => {
+        pendingCalls.push(sessionID);
+        const value = config.pendingPermissions ?? [];
+        return typeof value === "function" ? value() : value;
+      },
+      replyPermission,
     },
     prompts,
     ids,
+    promptIds,
     sessions,
     interrupts,
     baselines,
+    replies,
+    waitInputs,
+    pendingCalls,
     created: () => created,
   };
 }
@@ -1518,7 +1636,7 @@ interface WaitHarness {
  */
 function runWaitCall(options: {
   waitTurn?: Partial<WaitTurnResult>;
-  conductor?: Partial<FollowUpResult>;
+  conductor?: Partial<ConductorTurnResult>;
   maxCost?: number;
 }): WaitHarness {
   const dir = tempDir();
@@ -2253,5 +2371,2051 @@ void describe("review fixes: resume cost, partial hashes and gone-session detect
     assert.equal(isSessionGoneError(new Error("HTTP 500 internal error")), false);
     assert.equal(isSessionGoneError({ status: 503 }), false);
     assert.equal(isSessionGoneError(new Error("session not found after timeout")), false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// contract snapshot: the accepted contract version under <runDir>/contract/
+// ---------------------------------------------------------------------------
+
+void describe("contract snapshot", () => {
+  const snapshotList = (runDir: string): string[] =>
+    fs.existsSync(path.join(runDir, "contract"))
+      ? fs.readdirSync(path.join(runDir, "contract")).sort()
+      : [];
+  const noTempFiles = (dir: string): void => {
+    assert.deepEqual(
+      fs.readdirSync(dir).filter((name) => name.endsWith(".tmp")),
+      [],
+      `no temp file survives in ${dir}`,
+    );
+  };
+
+  void it("stages SPEC.md and PLAN.md with the hash of exactly the written bytes", () => {
+    const dir = tempDir();
+    const runDir = path.join(dir, ".deus", "runs", "run-conduct1");
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "spec v1");
+    fs.writeFileSync(path.join(dir, "PLAN.md"), "plan v1");
+
+    const hashes = stageContractSnapshot(dir, runDir);
+
+    assert.deepEqual(hashes, hashContract(dir));
+    assert.deepEqual(snapshotList(runDir), ["PLAN.md", "SPEC.md"]);
+    for (const file of ["SPEC.md", "PLAN.md"] as const) {
+      const bytes = fs.readFileSync(contractSnapshotPath(runDir, file));
+      assert.equal(
+        hashes[file === "SPEC.md" ? "spec" : "plan"],
+        hashContractBytes(bytes),
+        `${file}: the returned hash is the snapshot's hash`,
+      );
+    }
+    noTempFiles(path.join(runDir, "contract"));
+  });
+
+  void it("records absent and removes the snapshot of a missing file", () => {
+    const dir = tempDir();
+    const runDir = path.join(dir, ".deus", "runs", "run-conduct1");
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "spec");
+    fs.writeFileSync(path.join(dir, "PLAN.md"), "plan");
+    stageContractSnapshot(dir, runDir);
+
+    fs.rmSync(path.join(dir, "PLAN.md"));
+    const hashes = stageContractSnapshot(dir, runDir);
+
+    assert.equal(hashes.plan, "absent");
+    assert.equal(hashes.spec, hashContractBytes(Buffer.from("spec")));
+    assert.deepEqual(snapshotList(runDir), ["SPEC.md"]);
+  });
+
+  void it("overwrites the snapshot when a new version is accepted", () => {
+    const dir = tempDir();
+    const runDir = path.join(dir, ".deus", "runs", "run-conduct1");
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "v1");
+    stageContractSnapshot(dir, runDir);
+
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "v2");
+    const hashes = stageContractSnapshot(dir, runDir);
+
+    assert.equal(fs.readFileSync(contractSnapshotPath(runDir, "SPEC.md"), "utf-8"), "v2");
+    assert.equal(hashes.spec, hashContract(dir).spec);
+    noTempFiles(path.join(runDir, "contract"));
+  });
+
+  void it("restores the accepted bytes atomically and is idempotent", () => {
+    const dir = tempDir();
+    const runDir = path.join(dir, ".deus", "runs", "run-conduct1");
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "accepted");
+    stageContractSnapshot(dir, runDir);
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "unapproved");
+
+    restoreContractSnapshot(runDir, dir, "SPEC.md");
+    assert.equal(fs.readFileSync(path.join(dir, "SPEC.md"), "utf-8"), "accepted");
+    restoreContractSnapshot(runDir, dir, "SPEC.md");
+    assert.equal(fs.readFileSync(path.join(dir, "SPEC.md"), "utf-8"), "accepted");
+    noTempFiles(dir);
+    noTempFiles(path.join(runDir, "contract"));
+  });
+
+  void it("restores absent by deleting the working file", () => {
+    const dir = tempDir();
+    const runDir = path.join(dir, ".deus", "runs", "run-conduct1");
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "spec");
+    stageContractSnapshot(dir, runDir);
+    fs.writeFileSync(path.join(dir, "PLAN.md"), "created after the snapshot");
+
+    restoreContractSnapshot(runDir, dir, "PLAN.md");
+    assert.equal(fs.existsSync(path.join(dir, "PLAN.md")), false);
+    restoreContractSnapshot(runDir, dir, "PLAN.md"); // absent stays absent, no throw
+    assert.equal(fs.existsSync(path.join(dir, "PLAN.md")), false);
+  });
+
+  void it("keeps the last accepted version across a re-base and a later edit", () => {
+    const dir = tempDir();
+    const runDir = path.join(dir, ".deus", "runs", "run-conduct1");
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "v1");
+    stageContractSnapshot(dir, runDir);
+
+    // A human re-bases to v2 after contract-changed; v3 is edited later.
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "v2");
+    stageContractSnapshot(dir, runDir);
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "v3");
+
+    restoreContractSnapshot(runDir, dir, "SPEC.md");
+    assert.equal(fs.readFileSync(path.join(dir, "SPEC.md"), "utf-8"), "v2");
+  });
+
+  void it("stages the snapshot at the start of a run", async () => {
+    const dir = tempDir();
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "spec");
+    fs.writeFileSync(path.join(dir, "PLAN.md"), "plan");
+    const fake = fakeRuntime();
+
+    const result = await runConductor(
+      baseOptions(dir, { runtime: fake.runtime, onTurn: turnPlan([0]) }),
+    );
+
+    assert.deepEqual(result.state.conductor?.contractHashes, hashContract(dir));
+    assert.equal(fs.readFileSync(contractSnapshotPath(result.runDir, "SPEC.md"), "utf-8"), "spec");
+    assert.equal(fs.readFileSync(contractSnapshotPath(result.runDir, "PLAN.md"), "utf-8"), "plan");
+  });
+
+  void it("stages no snapshot for an absent contract file at the start", async () => {
+    const dir = tempDir();
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "spec");
+    const fake = fakeRuntime();
+
+    const result = await runConductor(
+      baseOptions(dir, { runtime: fake.runtime, onTurn: turnPlan([0]) }),
+    );
+
+    assert.equal(
+      result.state.conductor?.contractHashes?.spec,
+      hashContractBytes(Buffer.from("spec")),
+    );
+    assert.equal(result.state.conductor?.contractHashes?.plan, "absent");
+    assert.equal(fs.existsSync(contractSnapshotPath(result.runDir, "PLAN.md")), false);
+  });
+
+  void it("re-stages the snapshot on resume when a hash is backfilled", async () => {
+    const dir = tempDir();
+    const runDir = path.join(dir, ".deus", "runs", "run-conduct1");
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "spec");
+    fs.writeFileSync(path.join(dir, "PLAN.md"), "plan");
+    const hashes = hashContract(dir);
+
+    const check = await resumeCheckpoint({
+      dir,
+      conductor: { contractHashes: { spec: hashes.spec } },
+    });
+
+    assert.deepEqual(check.state.conductor?.contractHashes, hashes);
+    assert.equal(fs.readFileSync(contractSnapshotPath(runDir, "SPEC.md"), "utf-8"), "spec");
+    assert.equal(fs.readFileSync(contractSnapshotPath(runDir, "PLAN.md"), "utf-8"), "plan");
+  });
+
+  void it("never snapshots an unapproved edit on resume", async () => {
+    const dir = tempDir();
+    const runDir = path.join(dir, ".deus", "runs", "run-conduct1");
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "accepted");
+    fs.writeFileSync(path.join(dir, "PLAN.md"), "plan");
+    const hashes = hashContract(dir);
+    stageContractSnapshot(dir, runDir);
+
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "unapproved");
+    const check = await resumeCheckpoint({ dir, conductor: { contractHashes: hashes } });
+
+    assert.deepEqual(check.state.conductor?.contractHashes, hashes, "the hash is not re-based");
+    assert.equal(
+      fs.readFileSync(contractSnapshotPath(runDir, "SPEC.md"), "utf-8"),
+      "accepted",
+      "the snapshot keeps the last accepted version",
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// contract attribution: a completed conductor turn owns its contract edit
+// ---------------------------------------------------------------------------
+
+void describe("contract attribution at the turn boundary", () => {
+  const write = (dir: string, file: "SPEC.md" | "PLAN.md", text: string): void => {
+    fs.writeFileSync(path.join(dir, file), text);
+  };
+  const contractEdited = (conductor: ConductorState | undefined): ConductEvent[] =>
+    (conductor?.events ?? []).filter((entry) => entry.kind === "contract-edited");
+
+  void it("accepts a direct PLAN.md edit at strict, balanced and auto", async () => {
+    for (const autonomy of ["strict", "balanced", "auto"] as const) {
+      const dir = tempDir();
+      write(dir, "PLAN.md", "plan v1");
+      const fake = fakeRuntime();
+      const result = await runConductor(
+        baseOptions(dir, {
+          runtime: fake.runtime,
+          autonomy,
+          onTurn: (turn) => {
+            if (turn === 1) write(dir, "PLAN.md", "plan v2");
+          },
+        }),
+      );
+      const conductor = result.state.conductor;
+
+      assert.equal(result.state.status, "succeeded", autonomy);
+      assert.equal(conductor?.waiting, undefined, autonomy);
+      assert.equal(
+        conductor?.contractHashes?.plan,
+        hashContractBytes(Buffer.from("plan v2")),
+        autonomy,
+      );
+      const events = contractEdited(conductor);
+      assert.equal(events.length, 1, autonomy);
+      assert.match(events[0]?.detail ?? "", /PLAN\.md/, autonomy);
+      assert.match(events[0]?.detail ?? "", /approval: direct/, autonomy);
+      assert.equal(events[0]?.hashBefore, hashContractBytes(Buffer.from("plan v1")), autonomy);
+      assert.equal(events[0]?.hashAfter, hashContract(dir).plan, autonomy);
+      assert.equal(events[0]?.autonomy, autonomy);
+      assert.equal(
+        fs.readFileSync(contractSnapshotPath(result.runDir, "PLAN.md"), "utf-8"),
+        "plan v2",
+        `${autonomy}: the snapshot is re-staged from the accepted bytes`,
+      );
+    }
+  });
+
+  void it("accepts a direct SPEC.md edit at balanced and auto", async () => {
+    for (const autonomy of ["balanced", "auto"] as const) {
+      const dir = tempDir();
+      write(dir, "SPEC.md", "spec v1");
+      const fake = fakeRuntime();
+      const result = await runConductor(
+        baseOptions(dir, {
+          runtime: fake.runtime,
+          autonomy,
+          onTurn: (turn) => {
+            if (turn === 1) write(dir, "SPEC.md", "spec v2");
+          },
+        }),
+      );
+      const conductor = result.state.conductor;
+
+      assert.equal(result.state.status, "succeeded", autonomy);
+      assert.equal(conductor?.waiting, undefined, autonomy);
+      assert.equal(
+        conductor?.contractHashes?.spec,
+        hashContractBytes(Buffer.from("spec v2")),
+        autonomy,
+      );
+      const events = contractEdited(conductor);
+      assert.equal(events.length, 1, autonomy);
+      assert.match(events[0]?.detail ?? "", /SPEC\.md/, autonomy);
+      assert.match(events[0]?.detail ?? "", /approval: direct/, autonomy);
+      assert.equal(
+        fs.readFileSync(contractSnapshotPath(result.runDir, "SPEC.md"), "utf-8"),
+        "spec v2",
+        autonomy,
+      );
+    }
+  });
+
+  void it("stops a strict SPEC.md edit in spec-approval without moving the hash", async () => {
+    const dir = tempDir();
+    write(dir, "SPEC.md", "spec v1");
+    write(dir, "PLAN.md", "plan v1");
+    const fake = fakeRuntime();
+    const result = await runConductor(
+      baseOptions(dir, {
+        runtime: fake.runtime,
+        autonomy: "strict",
+        onTurn: (turn) => {
+          if (turn === 1) write(dir, "SPEC.md", "spec v2");
+        },
+      }),
+    );
+    const conductor = result.state.conductor;
+    const waiting = conductor?.waiting;
+
+    assert.equal(result.state.status, "waiting");
+    assert.equal(conductExitCode(result.state), 2);
+    assert.equal(waiting?.reason, "spec-approval");
+    assert.equal(waiting?.origin, "runner");
+    assert.equal(waiting?.klass, 1);
+    assert.equal(waiting?.file, "SPEC.md");
+    assert.deepEqual(waiting?.options, ["принять", "отклонить"]);
+    assert.match(waiting?.question ?? "", /SPEC\.md/);
+    assert.match(waiting?.question ?? "", /откатит файл к последней принятой версии/);
+    assert.equal(waiting?.hashBefore, hashContractBytes(Buffer.from("spec v1")));
+    assert.equal(waiting?.hashAfter, hashContractBytes(Buffer.from("spec v2")));
+    assert.equal(
+      conductor?.contractHashes?.spec,
+      hashContractBytes(Buffer.from("spec v1")),
+      "the pending hash is not applied",
+    );
+    const event = (conductor?.events ?? []).find((entry) => entry.kind === "spec-edit-pending");
+    assert.ok(event, "the pending approval is journaled");
+    assert.equal(event?.hashBefore, waiting?.hashBefore);
+    assert.equal(event?.hashAfter, waiting?.hashAfter);
+    assert.equal(
+      fs.readFileSync(contractSnapshotPath(result.runDir, "SPEC.md"), "utf-8"),
+      "spec v1",
+      "the snapshot keeps the last accepted version",
+    );
+    // The checkpoint round-trips: a bare resume validates it and prints the question.
+    const persisted = loadRunState(dir, "run-conduct1");
+    assert.doesNotThrow(() => validateConductorCheckpoint(persisted));
+    assert.equal(persisted.conductor?.waiting?.reason, "spec-approval");
+  });
+
+  void it("accepts PLAN while a strict SPEC edit waits for approval", async () => {
+    const dir = tempDir();
+    write(dir, "SPEC.md", "spec v1");
+    write(dir, "PLAN.md", "plan v1");
+    const fake = fakeRuntime();
+    const result = await runConductor(
+      baseOptions(dir, {
+        runtime: fake.runtime,
+        autonomy: "strict",
+        onTurn: (turn) => {
+          if (turn !== 1) return;
+          write(dir, "SPEC.md", "spec v2");
+          write(dir, "PLAN.md", "plan v2");
+        },
+      }),
+    );
+    const conductor = result.state.conductor;
+
+    assert.equal(result.state.status, "waiting");
+    assert.equal(conductor?.waiting?.reason, "spec-approval");
+    assert.equal(
+      conductor?.contractHashes?.spec,
+      hashContractBytes(Buffer.from("spec v1")),
+      "SPEC waits for the human",
+    );
+    assert.equal(
+      conductor?.contractHashes?.plan,
+      hashContractBytes(Buffer.from("plan v2")),
+      "PLAN is accepted at every autonomy",
+    );
+    assert.equal(
+      fs.readFileSync(contractSnapshotPath(result.runDir, "PLAN.md"), "utf-8"),
+      "plan v2",
+    );
+    assert.equal(
+      fs.readFileSync(contractSnapshotPath(result.runDir, "SPEC.md"), "utf-8"),
+      "spec v1",
+    );
+  });
+
+  void it("keeps the final PLAN hash when plan_update and a direct edit share a turn", async () => {
+    const dir = tempDir();
+    write(dir, "PLAN.md", "# plan\n");
+    let tools: readonly ClientMcpTool[] = [];
+    let calls = 0;
+    const fake = fakeRuntime(async (input) => {
+      if (input.sessionID !== "ses-conductor") return {};
+      calls += 1;
+      if (calls > 1) return {};
+      const planUpdate = tools.find((tool) => tool.name === "plan_update");
+      assert.ok(planUpdate, "plan_update is served to the conductor");
+      const outcome = await planUpdate.handler(
+        { markdown: "## extra\n", reason: "grow" },
+        { sessionID: "ses-conductor" },
+      );
+      assert.equal(outcome.isError, undefined);
+      write(dir, "PLAN.md", "# final plan\n");
+      return { delivered: true };
+    });
+    const result = await runConductor(
+      baseOptions(dir, {
+        runtime: fake.runtime,
+        mcp: {
+          endpoint: { url: "http://127.0.0.1:1" },
+          connect: (config) => {
+            tools = config.tools;
+            return { close: async () => undefined };
+          },
+        },
+      }),
+    );
+    const conductor = result.state.conductor;
+
+    assert.equal(
+      conductor?.contractHashes?.plan,
+      hashContractBytes(Buffer.from("# final plan\n")),
+      "the last hash follows the file as it is",
+    );
+    const events = contractEdited(conductor);
+    assert.equal(events.length, 1, "plan_update is not mixed into contract-edited");
+    assert.match(events[0]?.detail ?? "", /PLAN\.md/);
+    assert.match(events[0]?.detail ?? "", /approval: direct/);
+    const updates = (conductor?.events ?? []).filter(
+      (entry) => entry.kind === "end" && entry.tool === "plan_update",
+    );
+    assert.equal(updates.length, 1);
+    assert.match(updates[0]?.detail ?? "", /plan_update/);
+    assert.equal(
+      fs.readFileSync(contractSnapshotPath(result.runDir, "PLAN.md"), "utf-8"),
+      "# final plan\n",
+    );
+  });
+
+  void it("does not attribute an edit when a change child was active in the turn", async () => {
+    const dir = tempDir();
+    write(dir, "PLAN.md", "plan v1");
+    const fake = fakeRuntime();
+    const resume = runState(dir, {
+      conductor: conductorState({
+        sessionID: "ses-conductor",
+        contractHashes: hashContract(dir),
+        children: [child("child-1", "running", "change")],
+      }),
+    });
+    const result = await runConductor(
+      baseOptions(dir, {
+        runtime: fake.runtime,
+        resume,
+        onTurn: (turn) => {
+          if (turn === 1) write(dir, "PLAN.md", "plan v2");
+        },
+      }),
+    );
+
+    assert.equal(result.state.status, "waiting");
+    assert.equal(conductExitCode(result.state), 2);
+    assert.equal(result.state.conductor?.waiting?.reason, "contract-changed");
+    assert.equal(contractEdited(result.state.conductor).length, 0);
+    assert.equal(fake.prompts.length, 1, "the next turn never runs against the changed contract");
+  });
+
+  void it("blocks on an idle change child, then re-bases and continues on --answer", async () => {
+    const dir = tempDir();
+    write(dir, "PLAN.md", "plan v1");
+    const resume = runState(dir, {
+      conductor: conductorState({
+        sessionID: "ses-conductor",
+        contractHashes: hashContract(dir),
+        children: [child("child-1", "idle", "change")],
+      }),
+    });
+    const first = fakeRuntime();
+    const stopped = await runConductor(
+      baseOptions(dir, {
+        runtime: first.runtime,
+        resume,
+        onTurn: (turn) => {
+          if (turn === 1) write(dir, "PLAN.md", "plan v2");
+        },
+      }),
+    );
+    assert.equal(stopped.state.conductor?.waiting?.reason, "contract-changed");
+    assert.equal(contractEdited(stopped.state.conductor).length, 0, "an idle change child blocks");
+
+    // The human accepts the new version: the hashes and the snapshot are re-based.
+    const saved = loadRunState(dir, "run-conduct1");
+    const controller = new AbortController();
+    const second = fakeRuntime();
+    const answered = await runConductor(
+      baseOptions(dir, {
+        runtime: second.runtime,
+        resume: saved,
+        answer: "the new plan is the contract",
+        onTurn: (turn) => {
+          if (turn === 2) controller.abort();
+        },
+        signal: controller.signal,
+      }),
+    );
+
+    assert.equal(answered.state.conductor?.waiting, undefined);
+    assert.deepEqual(answered.state.conductor?.contractHashes, hashContract(dir));
+    assert.equal(
+      fs.readFileSync(contractSnapshotPath(answered.runDir, "PLAN.md"), "utf-8"),
+      "plan v2",
+      "the answer re-stages the snapshot",
+    );
+    assert.ok(
+      second.prompts.includes(CONDUCT_CONTINUE_PROMPT),
+      "the loop continues after the answer",
+    );
+    assert.equal(
+      fs.readFileSync(path.join(dir, "PLAN.md"), "utf-8"),
+      "plan v2",
+      "the text is never delivered as a file write",
+    );
+  });
+
+  void it("stops on an edit made between turns before any turn runs", async () => {
+    const dir = tempDir();
+    write(dir, "PLAN.md", "plan v1");
+    const resume = runState(dir, {
+      conductor: conductorState({
+        sessionID: "ses-conductor",
+        contractHashes: hashContract(dir),
+      }),
+    });
+    write(dir, "PLAN.md", "changed between turns");
+    const fake = fakeRuntime();
+    const result = await runConductor(baseOptions(dir, { runtime: fake.runtime, resume }));
+
+    assert.equal(result.state.status, "waiting");
+    assert.equal(result.state.conductor?.waiting?.reason, "contract-changed");
+    assert.equal(fake.prompts.length, 0);
+    assert.equal(contractEdited(result.state.conductor).length, 0);
+  });
+
+  void it("does not attribute an edit when the turn failed or timed out", async () => {
+    for (const error of ["boom", "follow-up timed out after 5s"]) {
+      const dir = tempDir();
+      write(dir, "PLAN.md", "plan v1");
+      const fake = fakeRuntime(() => ({ status: "failed", error }));
+      const result = await runConductor(
+        baseOptions(dir, {
+          runtime: fake.runtime,
+          onTurn: (turn) => {
+            if (turn === 1) write(dir, "PLAN.md", "plan v2");
+          },
+        }),
+      );
+
+      assert.equal(result.state.status, "waiting", error);
+      assert.equal(result.state.conductor?.waiting?.reason, "contract-changed", error);
+      assert.equal(contractEdited(result.state.conductor).length, 0, error);
+      assert.equal(
+        result.state.conductor?.contractHashes?.plan,
+        hashContractBytes(Buffer.from("plan v1")),
+        error,
+      );
+      if (/timed out/.test(error)) {
+        assert.ok(fake.interrupts.includes("ses-conductor"), "the timed-out turn is interrupted");
+      }
+    }
+  });
+
+  void it("does not hash or attribute .context notes", async () => {
+    const dir = tempDir();
+    write(dir, "SPEC.md", "spec");
+    const fake = fakeRuntime();
+    const result = await runConductor(
+      baseOptions(dir, {
+        runtime: fake.runtime,
+        onTurn: (turn) => {
+          if (turn !== 1) return;
+          fs.mkdirSync(path.join(dir, ".context"), { recursive: true });
+          fs.writeFileSync(path.join(dir, ".context", "notes.md"), "note");
+        },
+      }),
+    );
+
+    assert.equal(result.state.status, "succeeded");
+    assert.equal(contractEdited(result.state.conductor).length, 0);
+  });
+
+  void it("keeps .context notes out of the contract hash and the change list", () => {
+    const dir = tempDir();
+    write(dir, "SPEC.md", "spec");
+    write(dir, "PLAN.md", "plan");
+    const state = runState(dir, {
+      conductor: conductorState({ contractHashes: hashContract(dir) }),
+    });
+    fs.mkdirSync(path.join(dir, ".context"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".context", "notes.md"), "note");
+
+    assert.deepEqual(contractChanges(dir, state), []);
+    assert.deepEqual(hashContract(dir), {
+      spec: hashContractBytes(Buffer.from("spec")),
+      plan: hashContractBytes(Buffer.from("plan")),
+    });
+  });
+
+  void it("reads the contract at a commit for a pending merge", () => {
+    const dir = tempDir();
+    const git = (...args: string[]): void => {
+      execFileSync("git", ["-C", dir, ...args], { stdio: "ignore" });
+    };
+    git("init", "-q");
+    git("config", "user.email", "test@example.invalid");
+    git("config", "user.name", "Test");
+    write(dir, "SPEC.md", "spec v1");
+    git("add", "-A");
+    git("commit", "-qm", "base");
+
+    const head = execFileSync("git", ["-C", dir, "rev-parse", "HEAD"], {
+      encoding: "utf-8",
+    }).trim();
+    assert.deepEqual(hashContractAtCommit(dir, head), {
+      spec: hashContractBytes(Buffer.from("spec v1")),
+      plan: "absent",
+    });
+
+    // A worktree edit does not change what the commit holds.
+    write(dir, "SPEC.md", "spec v2");
+    write(dir, "PLAN.md", "plan v1");
+    assert.equal(
+      hashContractAtCommit(dir, head).spec,
+      hashContractBytes(Buffer.from("spec v1")),
+    );
+    assert.equal(hashContractAtCommit(dir, head).plan, "absent");
+    assert.throws(() => hashContractAtCommit(dir, "no-such-commit"));
+  });
+
+  void it("accepts the baseCommit contract in projectDir while the merge is pending", () => {
+    const dir = tempDir();
+    const git = (...args: string[]): void => {
+      execFileSync("git", ["-C", dir, ...args], { stdio: "ignore" });
+    };
+    git("init", "-q");
+    git("config", "user.email", "test@example.invalid");
+    git("config", "user.name", "Test");
+    write(dir, "SPEC.md", "spec v1");
+    write(dir, "PLAN.md", "plan v1");
+    git("add", "-A");
+    git("commit", "-qm", "base");
+    const head = execFileSync("git", ["-C", dir, "rev-parse", "HEAD"], {
+      encoding: "utf-8",
+    }).trim();
+    const base = hashContract(dir);
+
+    // The worktree accepted a new SPEC; the project tree still holds baseCommit.
+    const accepted = { spec: hashContractBytes(Buffer.from("spec v2")), plan: base.plan };
+    const state = runState(dir, {
+      worktree: true,
+      baseCommit: head,
+      conductor: conductorState({ contractHashes: accepted }),
+    });
+    assert.doesNotThrow(() => assertProjectContractForApply(dir, state));
+
+    // The accepted version in the project tree is fine too.
+    const acceptedState = runState(dir, {
+      worktree: true,
+      baseCommit: head,
+      conductor: conductorState({ contractHashes: base }),
+    });
+    assert.doesNotThrow(() => assertProjectContractForApply(dir, acceptedState));
+
+    // A third version is neither accepted nor at baseCommit.
+    write(dir, "SPEC.md", "spec v3");
+    assert.throws(
+      () => assertProjectContractForApply(dir, state),
+      (error: unknown) =>
+        error instanceof ContractChangedError && error.change.path === "SPEC.md",
+    );
+
+    // Without a readable base commit only the accepted hash is allowed.
+    const unreadable = runState(dir, {
+      worktree: true,
+      baseCommit: "no-such-commit",
+      conductor: conductorState({ contractHashes: accepted }),
+    });
+    assert.throws(() => assertProjectContractForApply(dir, unreadable), ContractChangedError);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// spec-approval answers: accept, reject/rollback, absent, idempotency
+// ---------------------------------------------------------------------------
+
+void describe("spec-approval answers", () => {
+  const runDirOf = (dir: string): string => path.join(dir, ".deus", "runs", "run-conduct1");
+
+  /**
+   * A waiting spec-approval checkpoint: the accepted SPEC (undefined = absent)
+   * is staged as the snapshot first, then the pending text is written on disk.
+   */
+  function specApprovalState(
+    dir: string,
+    acceptedText: string | undefined,
+    pendingText: string,
+    overrides: Partial<ConductWaiting> = {},
+  ): RunState {
+    const runDir = runDirOf(dir);
+    if (acceptedText !== undefined) fs.writeFileSync(path.join(dir, "SPEC.md"), acceptedText);
+    const accepted = stageContractSnapshot(dir, runDir).spec;
+    fs.writeFileSync(path.join(dir, "SPEC.md"), pendingText);
+    const pending = hashContract(dir).spec;
+    return runState(dir, {
+      status: "waiting",
+      conductor: conductorState({
+        sessionID: "ses-conductor",
+        phase: "waiting",
+        autonomy: "strict",
+        turns: 1,
+        contractHashes: { spec: accepted },
+        waiting: {
+          id: "wait-1",
+          question:
+            `SPEC.md изменён дирижёром: принять? (${accepted} → ${pending}). ` +
+            "Внимание: «отклонить» откатит файл к последней принятой версии.",
+          klass: 1,
+          options: ["принять", "отклонить"],
+          origin: "runner",
+          reason: "spec-approval",
+          file: "SPEC.md",
+          hashBefore: accepted,
+          hashAfter: pending,
+          requestedAt: "2026-12-20T00:00:00.000Z",
+          ...overrides,
+        },
+      }),
+    });
+  }
+
+  void it("accepts the actual file and re-stages the snapshot in the same persistence", async () => {
+    const dir = tempDir();
+    const resume = specApprovalState(dir, "spec v1", "spec v2");
+    // The human edits the file by hand while the approval waits: the actual
+    // file is what gets accepted, not the hash recorded in the waiting.
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "spec v3");
+    const fake = fakeRuntime();
+
+    const result = await runConductor(
+      baseOptions(dir, { runtime: fake.runtime, resume, answer: "  ПриНять  " }),
+    );
+    const conductor = result.state.conductor;
+    const before = hashContractBytes(Buffer.from("spec v1"));
+    const accepted = hashContractBytes(Buffer.from("spec v3"));
+
+    assert.equal(conductor?.waiting, undefined);
+    assert.ok(
+      (conductor?.events ?? []).some(
+        (entry) =>
+          entry.kind === "phase" && /active: spec-approval answered/.test(entry.detail ?? ""),
+      ),
+      "the waiting phase moves to active",
+    );
+    assert.equal(conductor?.contractHashes?.spec, accepted, "the actual file is accepted");
+    assert.equal(
+      fs.readFileSync(contractSnapshotPath(result.runDir, "SPEC.md"), "utf-8"),
+      "spec v3",
+      "the snapshot is re-staged from the accepted bytes",
+    );
+    const events = conductor?.events ?? [];
+    const answered = events.find((entry) => entry.kind === "spec-approval-answer");
+    assert.equal(answered?.decision, "allow");
+    assert.equal(answered?.hashBefore, before);
+    assert.equal(answered?.hashAfter, accepted);
+    const edited = events.filter((entry) => entry.kind === "contract-edited");
+    assert.equal(edited.length, 1);
+    assert.match(edited[0]?.detail ?? "", /SPEC\.md/);
+    assert.match(edited[0]?.detail ?? "", /approval: human/);
+    assert.equal(edited[0]?.hashBefore, before);
+    assert.equal(edited[0]?.hashAfter, accepted);
+    assert.equal(edited[0]?.autonomy, "strict");
+    assert.ok(fake.prompts.includes(CONDUCT_CONTINUE_PROMPT), "the loop continues");
+    // Hash and snapshot land together in the checkpoint on disk.
+    const saved = loadRunState(dir, "run-conduct1");
+    assert.equal(saved.conductor?.contractHashes?.spec, accepted);
+    assert.equal(saved.conductor?.waiting, undefined);
+    assert.equal(
+      fs.readFileSync(contractSnapshotPath(result.runDir, "SPEC.md"), "utf-8"),
+      "spec v3",
+    );
+  });
+
+  void it("rejects: restores the snapshot, keeps the hash and journals the rejection", async () => {
+    const dir = tempDir();
+    const resume = specApprovalState(dir, "spec v1", "spec v2");
+    const fake = fakeRuntime();
+
+    const result = await runConductor(
+      baseOptions(dir, { runtime: fake.runtime, resume, answer: "Отклонить" }),
+    );
+    const conductor = result.state.conductor;
+    const accepted = hashContractBytes(Buffer.from("spec v1"));
+
+    assert.equal(fs.readFileSync(path.join(dir, "SPEC.md"), "utf-8"), "spec v1");
+    assert.equal(conductor?.contractHashes?.spec, accepted, "the hash does not move");
+    assert.equal(
+      fs.readFileSync(contractSnapshotPath(result.runDir, "SPEC.md"), "utf-8"),
+      "spec v1",
+    );
+    const answered = (conductor?.events ?? []).find(
+      (entry) => entry.kind === "spec-approval-answer",
+    );
+    assert.equal(answered?.decision, "reject");
+    const rejected = (conductor?.events ?? []).find(
+      (entry) => entry.kind === "contract-edit-rejected",
+    );
+    assert.equal(rejected?.hashBefore, accepted);
+    assert.equal(rejected?.hashAfter, hashContractBytes(Buffer.from("spec v2")));
+    assert.equal(conductor?.waiting, undefined);
+    assert.ok(fake.prompts.includes(CONDUCT_CONTINUE_PROMPT));
+  });
+
+  void it("rejects to absent by deleting the created SPEC", async () => {
+    const dir = tempDir();
+    const resume = specApprovalState(dir, undefined, "spec v2");
+    const fake = fakeRuntime();
+
+    const result = await runConductor(
+      baseOptions(dir, { runtime: fake.runtime, resume, answer: "отклонить" }),
+    );
+
+    assert.equal(fs.existsSync(path.join(dir, "SPEC.md")), false, "the created file is removed");
+    assert.equal(result.state.conductor?.contractHashes?.spec, "absent");
+    assert.equal(fs.existsSync(contractSnapshotPath(result.runDir, "SPEC.md")), false);
+    const rejected = (result.state.conductor?.events ?? []).find(
+      (entry) => entry.kind === "contract-edit-rejected",
+    );
+    assert.ok(rejected, "the rejection is journaled");
+  });
+
+  void it("refuses to reject when the snapshot of a non-absent version is gone", async () => {
+    const dir = tempDir();
+    const resume = specApprovalState(dir, "spec v1", "spec v2");
+    // A stale checkpoint whose snapshot is gone: deleting the file would destroy
+    // the accepted contract, so the rejection is refused (fail-closed).
+    fs.rmSync(contractSnapshotPath(runDirOf(dir), "SPEC.md"), { force: true });
+    const fake = fakeRuntime();
+
+    const result = await runConductor(
+      baseOptions(dir, { runtime: fake.runtime, resume, answer: "отклонить" }),
+    );
+
+    assert.equal(result.state.status, "failed");
+    assert.equal(conductExitCode(result.state), 1);
+    assert.match(result.state.error ?? "", /no contract snapshot/);
+    assert.equal(fs.readFileSync(path.join(dir, "SPEC.md"), "utf-8"), "spec v2");
+    assert.equal(result.state.conductor?.waiting?.id, "wait-1");
+    assert.deepEqual(fake.prompts, []);
+  });
+
+  void it("refuses any other answer without changing the waiting or the file", async () => {
+    for (const answer of ["accept", "принять!", "ok"]) {
+      const dir = tempDir();
+      const resume = specApprovalState(dir, "spec v1", "spec v2");
+      const fake = fakeRuntime();
+
+      const result = await runConductor(
+        baseOptions(dir, { runtime: fake.runtime, resume, answer }),
+      );
+      const waiting = result.state.conductor?.waiting;
+
+      assert.equal(result.state.status, "failed", answer);
+      assert.equal(conductExitCode(result.state), 1, answer);
+      assert.match(result.state.error ?? "", /options принять \| отклонить/, answer);
+      assert.equal(waiting?.id, "wait-1", answer);
+      assert.equal(waiting?.answer, undefined, `${answer}: not marked delivered`);
+      assert.equal(waiting?.answerHash, undefined, answer);
+      assert.equal(
+        waiting?.hashAfter,
+        hashContractBytes(Buffer.from("spec v2")),
+        answer,
+      );
+      assert.equal(fs.readFileSync(path.join(dir, "SPEC.md"), "utf-8"), "spec v2", answer);
+      assert.deepEqual(fake.prompts, [], `${answer}: no turn runs`);
+      const persisted = loadRunState(dir, "run-conduct1");
+      assert.equal(persisted.conductor?.waiting?.id, "wait-1", answer);
+    }
+  });
+
+  void it("repeats the accept idempotently: no second hash move, snapshot stays the hash", async () => {
+    const dir = tempDir();
+    const resume = specApprovalState(dir, "spec v1", "spec v2", {
+      answer: "принять",
+      answerHash: hashAnswer("принять"),
+      deliveredAt: "2026-12-20T00:01:00.000Z",
+    });
+    const fake = fakeRuntime();
+
+    const result = await runConductor(
+      baseOptions(dir, { runtime: fake.runtime, resume, answer: "принять" }),
+    );
+    const conductor = result.state.conductor;
+    const accepted = hashContractBytes(Buffer.from("spec v2"));
+
+    assert.equal(conductor?.contractHashes?.spec, accepted);
+    assert.equal(
+      fs.readFileSync(contractSnapshotPath(result.runDir, "SPEC.md"), "utf-8"),
+      "spec v2",
+      "the snapshot equals the accepted hash",
+    );
+    assert.equal(conductor?.waiting, undefined);
+    assert.equal(
+      (conductor?.events ?? []).filter((entry) => entry.kind === "spec-approval-answer")
+        .length,
+      0,
+      "the repeat does not journal a second answer",
+    );
+    assert.ok(fake.prompts.includes(CONDUCT_CONTINUE_PROMPT));
+  });
+
+  void it("repeats the reject idempotently", async () => {
+    const dir = tempDir();
+    const resume = specApprovalState(dir, "spec v1", "spec v2", {
+      answer: "отклонить",
+      answerHash: hashAnswer("отклонить"),
+    });
+    // The first attempt restored the file but crashed before clearing the waiting.
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "spec v1");
+    const fake = fakeRuntime();
+
+    const result = await runConductor(
+      baseOptions(dir, { runtime: fake.runtime, resume, answer: "отклонить" }),
+    );
+
+    assert.equal(fs.readFileSync(path.join(dir, "SPEC.md"), "utf-8"), "spec v1");
+    assert.equal(
+      result.state.conductor?.contractHashes?.spec,
+      hashContractBytes(Buffer.from("spec v1")),
+    );
+    assert.equal(result.state.conductor?.waiting, undefined);
+  });
+
+  void it("refuses a different answer for the same spec-approval waiting", async () => {
+    const dir = tempDir();
+    const resume = specApprovalState(dir, "spec v1", "spec v2", {
+      answer: "принять",
+      answerHash: hashAnswer("принять"),
+    });
+    const fake = fakeRuntime();
+
+    const result = await runConductor(
+      baseOptions(dir, { runtime: fake.runtime, resume, answer: "отклонить" }),
+    );
+
+    assert.equal(result.state.status, "failed");
+    assert.equal(conductExitCode(result.state), 1);
+    assert.match(result.state.error ?? "", /another answer was already delivered for wait-1/);
+    assert.equal(result.state.conductor?.waiting?.id, "wait-1");
+    assert.equal(fs.readFileSync(path.join(dir, "SPEC.md"), "utf-8"), "spec v2");
+    assert.deepEqual(fake.prompts, []);
+  });
+
+  void it("touches no session when resuming a spec-approval without an answer", async () => {
+    const dir = tempDir();
+    const fake = fakeRuntime();
+    const resume = specApprovalState(dir, "spec v1", "spec v2");
+
+    const result = await runConductor(baseOptions(dir, { runtime: fake.runtime, resume }));
+
+    assert.equal(result.state.status, "waiting");
+    assert.equal(conductExitCode(result.state), 2);
+    assert.deepEqual(fake.prompts, []);
+    assert.deepEqual(fake.replies, []);
+    assert.deepEqual(fake.waitInputs, []);
+    assert.deepEqual(fake.pendingCalls, []);
+    assert.equal(result.state.conductor?.waiting?.reason, "spec-approval");
+    assert.equal(
+      result.state.conductor?.waiting?.hashAfter,
+      hashContractBytes(Buffer.from("spec v2")),
+    );
+  });
+
+  void it("rejects to the re-based version, not the one before the re-base", async () => {
+    const dir = tempDir();
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "spec v1");
+    const resume = runState(dir, {
+      conductor: conductorState({
+        sessionID: "ses-conductor",
+        autonomy: "strict",
+        contractHashes: hashContract(dir),
+      }),
+    });
+    // A human edit between turns is not attributed: the run stops on contract-changed.
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "spec v2");
+    const first = fakeRuntime();
+    const stopped = await runConductor(
+      baseOptions(dir, { runtime: first.runtime, resume, autonomy: "strict" }),
+    );
+    assert.equal(stopped.state.conductor?.waiting?.reason, "contract-changed");
+
+    // The human re-bases: the snapshot becomes v2. The next turn edits SPEC to
+    // v3, which strict turns into spec-approval.
+    const saved = loadRunState(dir, "run-conduct1");
+    const second = fakeRuntime();
+    const edited = await runConductor(
+      baseOptions(dir, {
+        runtime: second.runtime,
+        resume: saved,
+        autonomy: "strict",
+        answer: "re-base",
+        onTurn: (turn) => {
+          if (turn === 1) fs.writeFileSync(path.join(dir, "SPEC.md"), "spec v3");
+        },
+      }),
+    );
+    assert.equal(edited.state.conductor?.waiting?.reason, "spec-approval");
+    assert.equal(
+      edited.state.conductor?.waiting?.hashBefore,
+      hashContractBytes(Buffer.from("spec v2")),
+    );
+
+    // Rejecting returns the last accepted version (v2), never v1.
+    const waitingCheckpoint = loadRunState(dir, "run-conduct1");
+    const third = fakeRuntime();
+    const rejected = await runConductor(
+      baseOptions(dir, {
+        runtime: third.runtime,
+        resume: waitingCheckpoint,
+        answer: "отклонить",
+      }),
+    );
+    assert.equal(fs.readFileSync(path.join(dir, "SPEC.md"), "utf-8"), "spec v2");
+    assert.equal(
+      rejected.state.conductor?.contractHashes?.spec,
+      hashContractBytes(Buffer.from("spec v2")),
+    );
+  });
+
+  void it("rejects to the version backfilled and re-staged on resume", async () => {
+    const dir = tempDir();
+    const runDir = runDirOf(dir);
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "spec v1");
+
+    // An old checkpoint without the SPEC hash: resume backfills it and re-stages.
+    const check = await resumeCheckpoint({ dir, conductor: { contractHashes: {} } });
+    const accepted = check.state.conductor?.contractHashes?.spec;
+    assert.equal(accepted, hashContractBytes(Buffer.from("spec v1")));
+    assert.equal(fs.readFileSync(contractSnapshotPath(runDir, "SPEC.md"), "utf-8"), "spec v1");
+
+    // The later strict edit waits; rejecting it returns the backfilled version.
+    fs.writeFileSync(path.join(dir, "SPEC.md"), "spec v2");
+    const fake = fakeRuntime();
+    const result = await runConductor(
+      baseOptions(dir, {
+        runtime: fake.runtime,
+        resume: runState(dir, {
+          status: "waiting",
+          conductor: conductorState({
+            sessionID: "ses-conductor",
+            phase: "waiting",
+            autonomy: "strict",
+            turns: 1,
+            contractHashes: { spec: accepted },
+            waiting: {
+              id: "wait-1",
+              question: "SPEC.md changed: accept?",
+              klass: 1,
+              options: ["принять", "отклонить"],
+              origin: "runner",
+              reason: "spec-approval",
+              file: "SPEC.md",
+              hashBefore: accepted,
+              hashAfter: hashContract(dir).spec,
+              requestedAt: "2026-12-20T00:00:00.000Z",
+            },
+          }),
+        }),
+        answer: "отклонить",
+      }),
+    );
+    assert.equal(fs.readFileSync(path.join(dir, "SPEC.md"), "utf-8"), "spec v1");
+    assert.equal(result.state.conductor?.contractHashes?.spec, accepted);
+  });
+
+  void it("validates a spec-approval checkpoint", () => {
+    const dir = tempDir();
+    const valid = (overrides: Partial<ConductWaiting> = {}): RunState =>
+      runState(dir, {
+        status: "waiting",
+        conductor: conductorState({
+          phase: "waiting",
+          waiting: {
+            id: "wait-1",
+            question: "SPEC.md changed: accept?",
+            klass: 1,
+            options: ["принять", "отклонить"],
+            origin: "runner",
+            reason: "spec-approval",
+            file: "SPEC.md",
+            hashBefore: "hash-a",
+            hashAfter: "hash-b",
+            requestedAt: "2026-12-20T00:00:00.000Z",
+            ...overrides,
+          },
+        }),
+      });
+
+    assert.doesNotThrow(() => validateConductorCheckpoint(valid()));
+    const cases: Array<[Partial<ConductWaiting>, RegExp]> = [
+      [{ hashBefore: undefined }, /hashBefore and hashAfter/],
+      [{ hashAfter: undefined }, /hashBefore and hashAfter/],
+      [{ hashAfter: "" }, /hashAfter must be a non-empty string/],
+      [{ file: "PLAN.md" }, /requires file SPEC\.md/],
+      [{ file: undefined }, /requires file SPEC\.md/],
+      [{ origin: "conductor" }, /must originate from the runner/],
+      [{ klass: 2 }, /must be class 1/],
+      [{ reason: "spec-approvalx" as never }, /unknown waiting reason/],
+    ];
+    for (const [overrides, pattern] of cases) {
+      assert.throws(
+        () => validateConductorCheckpoint(valid(overrides)),
+        pattern,
+        JSON.stringify(overrides),
+      );
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// permission loop: shell-ask waiting, auto reject, allow/deny, handled ids
+// ---------------------------------------------------------------------------
+
+function permissionRequest(
+  requestID: string,
+  action: string,
+  resources: string[],
+): ConductorPermissionRequest {
+  return { requestID, action, resources };
+}
+
+void describe("conductor permission loop", () => {
+  void it("stops a strict/balanced turn on an ask with a shell-ask waiting", async () => {
+    for (const autonomy of ["strict", "balanced"] as const) {
+      const dir = tempDir();
+      const request = permissionRequest(`perm-${autonomy}`, "shell", ["npm test"]);
+      const fake = fakeRuntime(undefined, undefined, [[request]]);
+      const result = await runConductor(
+        baseOptions(dir, { runtime: fake.runtime, autonomy }),
+      );
+      const conductor = result.state.conductor;
+      const waiting = conductor?.waiting;
+
+      assert.equal(result.state.status, "waiting", autonomy);
+      assert.equal(conductExitCode(result.state), 2, autonomy);
+      assert.equal(fake.replies.length, 0, `${autonomy}: no reply before the human answers`);
+      assert.equal(waiting?.reason, "shell-ask", autonomy);
+      assert.equal(waiting?.requestId, request.requestID, autonomy);
+      assert.equal(waiting?.command, "npm test", autonomy);
+      assert.deepEqual(waiting?.options, ["разрешить", "отклонить"], autonomy);
+      assert.equal(waiting?.klass, 2, autonomy);
+      assert.equal(waiting?.origin, "runner", autonomy);
+      assert.equal(waiting?.answer, undefined, autonomy);
+      assert.equal(conductor?.pendingTurn?.promptId, fake.promptIds[0], autonomy);
+      assert.deepEqual(conductor?.pendingTurn?.baseline, { cost: 0 }, autonomy);
+      assert.equal(conductor?.turnBaseline, undefined, `${autonomy}: the baseline moved`);
+      assert.equal(conductor?.turnInFlight, undefined, `${autonomy}: no turn is marked in flight`);
+      assert.equal(conductor?.turns, 1, `${autonomy}: the suspended turn is counted once`);
+      assert.equal(result.state.steps.length, 0, `${autonomy}: no completed step is claimed`);
+
+      const persisted = loadRunState(dir, "run-conduct1");
+      assert.equal(persisted.status, "waiting", autonomy);
+      assert.equal(persisted.conductor?.waiting?.requestId, request.requestID, autonomy);
+      assert.equal(persisted.conductor?.pendingTurn?.promptId, fake.promptIds[0], autonomy);
+    }
+  });
+
+  void it("rejects an ask at once at auto and journals shell-ask-denied", async () => {
+    const dir = tempDir();
+    const request = permissionRequest("perm-auto", "shell", ["npm test"]);
+    const fake = fakeRuntime(undefined, undefined, [[request]]);
+    const result = await runConductor(
+      baseOptions(dir, { runtime: fake.runtime, autonomy: "auto", onTurn: turnPlan([0]) }),
+    );
+
+    assert.deepEqual(
+      fake.replies.map((reply) => [reply.requestID, reply.decision]),
+      [["perm-auto", "reject"]],
+    );
+    assert.match(fake.replies[0]?.message ?? "", /allow-лист read-only git/);
+    assert.equal(result.state.conductor?.waiting, undefined, "auto never creates a waiting");
+    assert.deepEqual(result.state.conductor?.handledConductorPermissionIds, ["perm-auto"]);
+    assert.equal(result.state.conductor?.turns, 1);
+    assert.equal(result.state.status, "succeeded", "the turn continues after the rejection");
+
+    const event = (result.state.conductor?.events ?? []).find(
+      (entry) => entry.kind === "shell-ask-denied",
+    );
+    assert.ok(event, "the auto rejection is journaled");
+    assert.equal(event?.decision, "reject");
+    assert.equal(event?.autonomy, "auto");
+    assert.match(event?.detail ?? "", /shell npm test/);
+  });
+
+  void it("answers an allow-listed shell request once and persists the handled id", async () => {
+    const dir = tempDir();
+    const request = permissionRequest("perm-allow", "shell", ["git status"]);
+    const fake = fakeRuntime(undefined, undefined, [[request]]);
+    const result = await runConductor(
+      baseOptions(dir, { runtime: fake.runtime, autonomy: "strict", onTurn: turnPlan([0]) }),
+    );
+
+    assert.deepEqual(
+      fake.replies.map((reply) => [reply.requestID, reply.decision]),
+      [["perm-allow", "once"]],
+    );
+    const events = result.state.conductor?.events ?? [];
+    assert.equal(
+      events.some((entry) => entry.kind === "shell-denied" || entry.kind === "shell-ask-denied"),
+      false,
+      "an allow is persisted silently",
+    );
+    assert.deepEqual(result.state.conductor?.handledConductorPermissionIds, ["perm-allow"]);
+    assert.equal(
+      loadRunState(dir, "run-conduct1").conductor?.handledConductorPermissionIds?.[0],
+      "perm-allow",
+      "the handled id survives in run.json",
+    );
+    assert.equal(result.state.conductor?.waiting, undefined);
+    assert.equal(result.state.status, "succeeded");
+  });
+
+  void it("rejects a denied shell request and journals shell-denied", async () => {
+    const dir = tempDir();
+    const request = permissionRequest("perm-deny", "shell", ["rm -rf x"]);
+    const fake = fakeRuntime(undefined, undefined, [[request]]);
+    const result = await runConductor(
+      baseOptions(dir, { runtime: fake.runtime, autonomy: "strict", onTurn: turnPlan([0]) }),
+    );
+
+    assert.deepEqual(
+      fake.replies.map((reply) => [reply.requestID, reply.decision]),
+      [["perm-deny", "reject"]],
+    );
+    assert.equal(result.state.conductor?.waiting, undefined);
+    const event = (result.state.conductor?.events ?? []).find(
+      (entry) => entry.kind === "shell-denied",
+    );
+    assert.ok(event, "the deny is journaled");
+    assert.equal(event?.decision, "reject");
+    assert.match(event?.detail ?? "", /shell rm -rf x: rm is destructive/);
+  });
+
+  void it("does not answer the same permission id twice", async () => {
+    const dir = tempDir();
+    const request = permissionRequest("perm-repeat", "shell", ["git status"]);
+    const fake = fakeRuntime(undefined, undefined, [[request], [request]]);
+    const result = await runConductor(
+      baseOptions(dir, { runtime: fake.runtime, autonomy: "strict", onTurn: turnPlan([1, 0]) }),
+    );
+
+    assert.equal(fake.prompts.length, 2, "the second turn really ran");
+    assert.deepEqual(
+      fake.replies.map((reply) => reply.requestID),
+      ["perm-repeat"],
+      "one id is answered once even when it is listed again",
+    );
+    assert.deepEqual(result.state.conductor?.handledConductorPermissionIds, ["perm-repeat"]);
+    assert.equal(result.state.conductor?.turns, 2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// shell-ask answers: reply once/reject, idempotency, expired, resume
+// ---------------------------------------------------------------------------
+
+void describe("shell-ask answers", () => {
+  const request = permissionRequest("perm-1", "shell", ["npm test"]);
+
+  function shellAskState(
+    dir: string,
+    conductor: Partial<ConductorState> = {},
+    waiting: Partial<ConductWaiting> = {},
+  ): RunState {
+    return runState(dir, {
+      status: "waiting",
+      conductor: conductorState({
+        sessionID: "ses-conductor",
+        phase: "waiting",
+        autonomy: "strict",
+        turns: 1,
+        pendingTurn: { promptId: "msg-turn-1", baseline: { cost: 0 } },
+        waiting: {
+          id: "wait-1",
+          question: "Shell-команда ждёт разрешения: npm test (request perm-1)",
+          klass: 2,
+          origin: "runner",
+          reason: "shell-ask",
+          requestId: "perm-1",
+          command: "npm test",
+          requestedAt: "2026-12-20T00:00:00.000Z",
+          ...waiting,
+        },
+        ...conductor,
+      }),
+    });
+  }
+
+  function conductorStep(result: ConductorResult): StepExecution | undefined {
+    return result.state.steps.find((step) => step.stepId === "conductor");
+  }
+
+  void it("replies once for an allow answer, settles the turn and continues", async () => {
+    const dir = tempDir();
+    const fake = fakeRuntime(undefined, () => ({ cost: 0.4 }), [], {
+      pendingPermissions: [request],
+      waitTurns: [{ status: "idle", text: "done", cost: 0.25, costKnown: true }],
+    });
+
+    const result = await runConductor(
+      baseOptions(dir, {
+        runtime: fake.runtime,
+        resume: shellAskState(dir),
+        answer: "  Разрешить  ",
+      }),
+    );
+
+    assert.deepEqual(
+      fake.replies.map((reply) => [reply.requestID, reply.decision]),
+      [["perm-1", "once"]],
+    );
+    assert.deepEqual(fake.pendingCalls, ["ses-conductor"]);
+    assert.equal(fake.waitInputs.length, 1);
+    assert.equal(fake.waitInputs[0]?.promptId, "msg-turn-1");
+    assert.deepEqual(fake.waitInputs[0]?.baseline, { cost: 0 });
+    const conductor = result.state.conductor;
+    assert.equal(conductor?.waiting, undefined);
+    assert.equal(conductor?.pendingTurn, undefined);
+    assert.deepEqual(conductor?.handledConductorPermissionIds, ["perm-1"]);
+    assert.equal(conductor?.turns, 2, "one suspended turn + one continuation, each counted once");
+    const step = conductorStep(result);
+    assert.equal(step?.cost, 0.25);
+    assert.equal(step?.costKnown, true);
+    const event = conductor?.events.find((entry) => entry.kind === "shell-answer");
+    assert.equal(event?.decision, "allow");
+    assert.match(event?.detail ?? "", /npm test/);
+    assert.ok(fake.prompts.includes(CONDUCT_CONTINUE_PROMPT), "the loop continues");
+  });
+
+  void it("rejects on отклонить and on any other text", async () => {
+    for (const answer of ["отклонить", "нет", "maybe later"]) {
+      const dir = tempDir();
+      const fake = fakeRuntime(undefined, undefined, [], { pendingPermissions: [request] });
+      const result = await runConductor(
+        baseOptions(dir, { runtime: fake.runtime, resume: shellAskState(dir), answer }),
+      );
+      assert.deepEqual(
+        fake.replies.map((reply) => [reply.requestID, reply.decision]),
+        [["perm-1", "reject"]],
+        answer,
+      );
+      assert.match(fake.replies[0]?.message ?? "", /allow-лист read-only git/, answer);
+      assert.equal(result.state.conductor?.waiting, undefined, answer);
+      assert.equal(result.state.conductor?.pendingTurn, undefined, answer);
+    }
+  });
+
+  void it("repeats the same answer without a second reply and refuses another", async () => {
+    const dir = tempDir();
+    const fake = fakeRuntime(undefined, () => ({ cost: 0.4 }));
+    const result = await runConductor(
+      baseOptions(dir, {
+        runtime: fake.runtime,
+        resume: shellAskState(
+          dir,
+          {},
+          {
+            answer: "разрешить",
+            answerHash: hashAnswer("разрешить"),
+            deliveredAt: "2026-12-20T00:01:00.000Z",
+          },
+        ),
+        answer: "разрешить",
+      }),
+    );
+
+    assert.deepEqual(fake.replies, [], "the permission is not answered twice");
+    assert.deepEqual(fake.pendingCalls, [], "an answered request is not re-read");
+    assert.equal(fake.waitInputs.length, 1, "pendingTurn is still settled");
+    assert.equal(result.state.conductor?.pendingTurn, undefined);
+    assert.equal(result.state.conductor?.waiting, undefined);
+
+    const otherDir = tempDir();
+    const other = fakeRuntime();
+    const refused = await runConductor(
+      baseOptions(otherDir, {
+        runtime: other.runtime,
+        resume: shellAskState(
+          otherDir,
+          {},
+          { answer: "разрешить", answerHash: hashAnswer("разрешить") },
+        ),
+        answer: "отклонить",
+      }),
+    );
+    assert.equal(refused.state.status, "failed");
+    assert.equal(conductExitCode(refused.state), 1);
+    assert.match(refused.state.error ?? "", /another answer was already delivered for wait-1/);
+    assert.deepEqual(other.replies, []);
+    assert.equal(refused.state.conductor?.waiting?.requestId, "perm-1");
+  });
+
+  void it("expires a request that is no longer pending: event, unknown step, continuation", async () => {
+    const dir = tempDir();
+    const fake = fakeRuntime(undefined, () => ({}), [], { pendingPermissions: [] });
+
+    const result = await runConductor(
+      baseOptions(dir, { runtime: fake.runtime, resume: shellAskState(dir), answer: "разрешить" }),
+    );
+
+    assert.deepEqual(fake.replies, [], "nothing is replied to a gone request");
+    assert.equal(fake.waitInputs.length, 0);
+    const conductor = result.state.conductor;
+    assert.equal(conductor?.waiting, undefined);
+    assert.equal(conductor?.pendingTurn, undefined);
+    const expired = (conductor?.events ?? []).filter(
+      (entry) => entry.kind === "shell-ask-expired",
+    );
+    assert.equal(expired.length, 1);
+    const step = conductorStep(result);
+    assert.ok(step, "the suspended turn is recorded");
+    assert.equal(step?.costKnown, false);
+    assert.equal(step?.cost, undefined, "unknown is not zero");
+    assert.match(fake.prompts[0] ?? "", /команда не выполнена/);
+    // The persisted checkpoint carries the step and the cleanup together.
+    const persisted = loadRunState(dir, "run-conduct1");
+    assert.equal(persisted.conductor?.waiting, undefined);
+    assert.equal(persisted.conductor?.pendingTurn, undefined);
+    const expiredStep = persisted.steps.find(
+      (entry) => entry.stepId === "conductor" && /shell-ask expired/.test(entry.text),
+    );
+    assert.ok(expiredStep, "the expired step is persisted with the cleanup");
+    assert.equal(expiredStep?.costKnown, false);
+  });
+
+  void it("prices the expired turn from its baseline when the session reports a cost", async () => {
+    const dir = tempDir();
+    const fake = fakeRuntime(undefined, () => ({ cost: 0.5 }), [], { pendingPermissions: [] });
+
+    const result = await runConductor(
+      baseOptions(dir, { runtime: fake.runtime, resume: shellAskState(dir), answer: "разрешить" }),
+    );
+
+    const step = conductorStep(result);
+    assert.equal(step?.cost, 0.5);
+    assert.equal(step?.costKnown, true);
+  });
+
+  void it("keeps the waiting on a timeout or 5xx of the permission list", async () => {
+    for (const error of [
+      new Error("permission.list timed out after 100ms"),
+      Object.assign(new Error("service unavailable"), { status: 503 }),
+    ]) {
+      const dir = tempDir();
+      const fake = fakeRuntime(undefined, undefined, [], {
+        pendingPermissions: () => Promise.reject(error),
+      });
+      const result = await runConductor(
+        baseOptions(dir, { runtime: fake.runtime, resume: shellAskState(dir), answer: "разрешить" }),
+      );
+      assert.equal(result.state.status, "failed", error.message);
+      assert.equal(conductExitCode(result.state), 1, error.message);
+      assert.equal(result.state.conductor?.waiting?.requestId, "perm-1", error.message);
+      assert.equal(result.state.conductor?.pendingTurn?.promptId, "msg-turn-1", error.message);
+      assert.equal(
+        (result.state.conductor?.events ?? []).some(
+          (entry) => entry.kind === "shell-ask-expired",
+        ),
+        false,
+        error.message,
+      );
+      assert.deepEqual(fake.replies, [], error.message);
+      const persisted = loadRunState(dir, "run-conduct1");
+      assert.equal(persisted.conductor?.waiting?.requestId, "perm-1", error.message);
+      assert.equal(persisted.conductor?.pendingTurn?.promptId, "msg-turn-1", error.message);
+    }
+  });
+
+  void it("keeps the waiting when the reply times out", async () => {
+    const dir = tempDir();
+    const fake = fakeRuntime(undefined, undefined, [], {
+      pendingPermissions: [request],
+      replyError: () => new Error("permission.reply timed out after 100ms"),
+    });
+
+    const result = await runConductor(
+      baseOptions(dir, { runtime: fake.runtime, resume: shellAskState(dir), answer: "разрешить" }),
+    );
+
+    assert.equal(result.state.status, "failed");
+    assert.equal(conductExitCode(result.state), 1);
+    assert.equal(result.state.conductor?.waiting?.requestId, "perm-1");
+    assert.equal(result.state.conductor?.pendingTurn?.promptId, "msg-turn-1");
+    assert.equal(
+      (result.state.conductor?.events ?? []).some((entry) => entry.kind === "shell-ask-expired"),
+      false,
+    );
+    assert.equal(fake.replies.length, 1, "one attempt, no second reply");
+  });
+
+  void it("expires without a second reply when the server says it was already answered", async () => {
+    const dir = tempDir();
+    const fake = fakeRuntime(undefined, () => ({}), [], {
+      pendingPermissions: [request],
+      replyError: () => ({
+        _tag: "PermissionNotFoundError",
+        requestID: "perm-1",
+        message: "Permission not found",
+      }),
+    });
+
+    const result = await runConductor(
+      baseOptions(dir, { runtime: fake.runtime, resume: shellAskState(dir), answer: "разрешить" }),
+    );
+
+    assert.deepEqual(
+      fake.replies.map((reply) => reply.requestID),
+      ["perm-1"],
+      "exactly one reply attempt",
+    );
+    assert.equal(
+      (result.state.conductor?.events ?? []).filter(
+        (entry) => entry.kind === "shell-ask-expired",
+      ).length,
+      1,
+    );
+    assert.equal(result.state.conductor?.waiting, undefined);
+    assert.equal(result.state.conductor?.pendingTurn, undefined);
+    assert.ok(conductorStep(result), "the suspended turn is recorded");
+  });
+
+  void it("waits for the answered turn under a fresh deadline and signal", async () => {
+    const dir = tempDir();
+    const controller = new AbortController();
+    const fake = fakeRuntime(undefined, () => ({ cost: 0.4 }), [], { pendingPermissions: [request] });
+
+    const result = await runConductor(
+      baseOptions(dir, {
+        runtime: fake.runtime,
+        resume: shellAskState(dir),
+        answer: "разрешить",
+        timeoutMs: 30_000,
+        signal: controller.signal,
+      }),
+    );
+
+    const waited = fake.waitInputs[0];
+    assert.ok(waited);
+    assert.equal(waited.promptId, "msg-turn-1");
+    assert.ok(waited.deadlineAt > Date.now(), "the deadline is fresh, not the old expired one");
+    assert.ok(waited.deadlineAt >= Date.now() + 30_000 - 1_000);
+    assert.ok(waited.signal, "the wait gets its own turn signal");
+    assert.notEqual(waited.signal, controller.signal, "linked to, not the run signal itself");
+    assert.equal(result.state.status, "succeeded");
+  });
+
+  void it("interrupts the turn and records an unknown step when the post-answer wait times out", async () => {
+    const dir = tempDir();
+    const fake = fakeRuntime(undefined, () => ({ cost: 0.4 }), [], {
+      pendingPermissions: [request],
+      waitTurns: [{ status: "timeout", costKnown: false, error: "the deadline passed" }],
+    });
+
+    const result = await runConductor(
+      baseOptions(dir, { runtime: fake.runtime, resume: shellAskState(dir), answer: "разрешить" }),
+    );
+
+    assert.deepEqual(fake.interrupts, ["ses-conductor"]);
+    assert.equal(result.state.conductor?.pendingTurn, undefined);
+    const step = conductorStep(result);
+    assert.equal(step?.costKnown, false);
+    assert.equal(step?.cost, undefined, "unknown is not zero");
+    assert.ok(fake.prompts.includes(CONDUCT_CONTINUE_PROMPT));
+  });
+
+  void it("opens a new waiting for another ask in the same turn without counting it twice", async () => {
+    const dir = tempDir();
+    const second = permissionRequest("perm-2", "shell", ["npm run build"]);
+    const fake = fakeRuntime(undefined, () => ({ cost: 0.4 }), [], {
+      pendingPermissions: [request],
+      waitTurns: [{ status: "permission-ask", permission: second }],
+    });
+
+    const result = await runConductor(
+      baseOptions(dir, { runtime: fake.runtime, resume: shellAskState(dir), answer: "разрешить" }),
+    );
+
+    assert.equal(result.state.status, "waiting");
+    assert.equal(conductExitCode(result.state), 2);
+    assert.equal(result.state.conductor?.turns, 1, "the turn is counted once");
+    assert.equal(result.state.conductor?.waiting?.requestId, "perm-2");
+    assert.equal(result.state.conductor?.pendingTurn?.promptId, "msg-turn-1");
+    assert.deepEqual(
+      fake.replies.map((reply) => reply.requestID),
+      ["perm-1"],
+      "no reply for the still-unanswered ask",
+    );
+  });
+
+  void it("touches no session when resuming a shell-ask without an answer", async () => {
+    const dir = tempDir();
+    const fake = fakeRuntime();
+
+    const result = await runConductor(
+      baseOptions(dir, { runtime: fake.runtime, resume: shellAskState(dir) }),
+    );
+
+    assert.equal(result.state.status, "waiting");
+    assert.equal(conductExitCode(result.state), 2);
+    assert.deepEqual(fake.prompts, []);
+    assert.deepEqual(fake.replies, []);
+    assert.deepEqual(fake.waitInputs, []);
+    assert.deepEqual(fake.pendingCalls, []);
+    assert.equal(result.state.conductor?.waiting?.requestId, "perm-1");
+    assert.equal(result.state.conductor?.pendingTurn?.promptId, "msg-turn-1");
+  });
+
+  void it("does not reply to an id restored as handled", async () => {
+    const dir = tempDir();
+    const fake = fakeRuntime(undefined, () => ({ cost: 0.4 }), [], { pendingPermissions: [request] });
+
+    const result = await runConductor(
+      baseOptions(dir, {
+        runtime: fake.runtime,
+        resume: shellAskState(dir, { handledConductorPermissionIds: ["perm-1"] }),
+        answer: "разрешить",
+      }),
+    );
+
+    assert.deepEqual(fake.replies, []);
+    assert.deepEqual(fake.pendingCalls, []);
+    assert.equal(fake.waitInputs.length, 1, "the suspended turn is settled");
+    assert.equal(result.state.conductor?.waiting, undefined);
+    assert.deepEqual(result.state.conductor?.handledConductorPermissionIds, ["perm-1"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// resume: pendingTurn lifecycle (orphan, double-account)
+// ---------------------------------------------------------------------------
+
+void describe("resume: pendingTurn lifecycle", () => {
+  const conductorSteps = (state: RunState): StepExecution[] =>
+    state.steps.filter((step) => step.stepId === "conductor");
+
+  void it("settles an orphan pendingTurn once and records no second step", async () => {
+    const dir = tempDir();
+    const check = await resumeCheckpoint({
+      dir,
+      conductor: { pendingTurn: { promptId: "msg-turn-1", baseline: { cost: 0.1 } } },
+      sessionInfo: (sessionID) =>
+        sessionID === "ses-conductor" ? { outcome: "succeeded", cost: 0.5 } : {},
+    });
+
+    const conductor = check.state.conductor;
+    assert.equal(conductor?.pendingTurn, undefined);
+    assert.equal(conductor?.turnBaseline, undefined);
+    assert.equal(conductor?.turnInFlight, undefined);
+    const steps = conductorSteps(check.state);
+    assert.equal(steps.length, 1, "the suspended turn is recorded exactly once");
+    assert.equal(steps[0]?.costKnown, true);
+    assert.ok(steps[0]?.cost !== undefined && Math.abs(steps[0].cost - 0.4) < 1e-9);
+    assert.equal(loadRunState(dir, "run-conduct1").conductor?.pendingTurn, undefined);
+
+    await resumeConductor(check.state, {
+      runDir: path.join(dir, ".deus", "runs", "run-conduct1"),
+      runtime: check.fake.runtime,
+      board: check.board,
+    });
+    assert.equal(conductorSteps(check.state).length, 1, "a second resume adds no second step");
+  });
+
+  void it("records an unknown cost for an orphan pendingTurn instead of zero", async () => {
+    const dir = tempDir();
+    const check = await resumeCheckpoint({
+      dir,
+      conductor: { pendingTurn: { promptId: "msg-turn-1" } },
+      sessionInfo: () => ({}),
+    });
+
+    const steps = conductorSteps(check.state);
+    assert.equal(steps.length, 1);
+    assert.equal(steps[0]?.costKnown, false);
+    assert.equal(steps[0]?.cost, undefined, "unknown is not zero");
+    assert.equal(check.state.conductor?.pendingTurn, undefined);
+  });
+
+  void it("keeps a shell-ask pendingTurn without recording its step", async () => {
+    const dir = tempDir();
+    const check = await resumeCheckpoint({
+      dir,
+      conductor: {
+        phase: "waiting",
+        waiting: {
+          id: "wait-1",
+          question: "Shell-команда ждёт разрешения: npm test (request perm-1)",
+          klass: 2,
+          origin: "runner",
+          reason: "shell-ask",
+          requestId: "perm-1",
+          command: "npm test",
+          requestedAt: "2026-12-20T00:00:00.000Z",
+        },
+        pendingTurn: { promptId: "msg-turn-1", baseline: { cost: 0.1 } },
+      },
+      sessionInfo: (sessionID) =>
+        sessionID === "ses-conductor" ? { outcome: "succeeded", cost: 0.5 } : {},
+    });
+
+    assert.equal(conductorSteps(check.state).length, 0, "the answer/expired path owns the step");
+    assert.equal(check.state.conductor?.pendingTurn?.promptId, "msg-turn-1");
+    assert.equal(check.state.conductor?.waiting?.requestId, "perm-1");
+  });
+});
+
+void describe("permission wait: timeout and abort are never an allow", () => {
+  function hangingClient(): {
+    client: OpenCodeClient;
+    replies: Array<{ requestID: string; decision: string }>;
+  } {
+    const replies: Array<{ requestID: string; decision: string }> = [];
+    const client = {
+      permission: {
+        // Never settles: the wait deadline has to win.
+        list: () => new Promise<never>(() => {}),
+        reply: async (input: { requestID: string; decision: string }) => {
+          replies.push({ requestID: input.requestID, decision: input.decision });
+        },
+      },
+      message: { list: async () => ({ data: [] }) },
+      session: { get: async () => ({ cost: 0 }) },
+    } as unknown as OpenCodeClient;
+    return { client, replies };
+  }
+
+  function askGate(askPolicy: "stop" | "reject"): ConductorPermissionGate {
+    return {
+      decide: () => ({ decision: "ask", reason: "a shell command needs a human" }),
+      handled: new Set(),
+      askPolicy,
+    };
+  }
+
+  void it("does not answer a pending permission when the wait times out", async () => {
+    const { client, replies } = hangingClient();
+    const gate = askGate("stop");
+
+    const result = await waitForSessionTurn(client, {
+      sessionID: "ses-conductor",
+      promptId: "msg-1",
+      deadlineAt: Date.now() + 100,
+      gate,
+    });
+
+    assert.equal(result.status, "timeout");
+    assert.deepEqual(replies, [], "a timeout is not an allow");
+    assert.equal(gate.handled.size, 0);
+  });
+
+  void it("does not answer a pending permission when the wait is aborted", async () => {
+    const { client, replies } = hangingClient();
+    const gate = askGate("stop");
+    const controller = new AbortController();
+
+    const pending = waitForSessionTurn(client, {
+      sessionID: "ses-conductor",
+      promptId: "msg-1",
+      deadlineAt: Date.now() + 10_000,
+      signal: controller.signal,
+      gate,
+    });
+    controller.abort();
+    const result = await pending;
+
+    assert.equal(result.status, "aborted");
+    assert.deepEqual(replies, [], "an abort is not an allow");
+    assert.equal(gate.handled.size, 0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// checkpoint validation: permission fields
+// ---------------------------------------------------------------------------
+
+void describe("checkpoint validation: permission fields", () => {
+  const requestedAt = "2026-12-20T00:00:00.000Z";
+  const shellAsk = (overrides: Partial<ConductWaiting> = {}): ConductWaiting => ({
+    id: "wait-1",
+    question: "Shell-команда ждёт разрешения: npm test (request perm-1)",
+    klass: 2,
+    origin: "runner",
+    reason: "shell-ask",
+    requestId: "perm-1",
+    command: "npm test",
+    requestedAt,
+    ...overrides,
+  });
+
+  void it("rejects a shell-ask waiting without a request id", () => {
+    const dir = tempDir();
+    assert.throws(
+      () =>
+        validateConductorCheckpoint(
+          runState(dir, {
+            conductor: conductorState({
+              phase: "waiting",
+              waiting: shellAsk({ requestId: undefined }),
+            }),
+          }),
+        ),
+      /shell-ask must carry a requestId/,
+    );
+    assert.throws(
+      () =>
+        validateConductorCheckpoint(
+          runState(dir, {
+            conductor: conductorState({
+              phase: "waiting",
+              waiting: shellAsk({ requestId: "" }),
+            }),
+          }),
+        ),
+      /requestId must be a non-empty string/,
+    );
+  });
+
+  void it("rejects a shell-ask waiting without a command or with a foreign origin/class", () => {
+    const dir = tempDir();
+    const cases: Array<[Partial<ConductWaiting>, RegExp]> = [
+      [{ command: undefined }, /shell-ask must carry a command/],
+      [{ command: "" }, /shell-ask must carry a command/],
+      [{ origin: "conductor" }, /shell-ask must originate from the runner/],
+      [{ klass: 1 }, /shell-ask must be class 2/],
+    ];
+    for (const [overrides, pattern] of cases) {
+      assert.throws(
+        () =>
+          validateConductorCheckpoint(
+            runState(dir, {
+              conductor: conductorState({
+                phase: "waiting",
+                waiting: shellAsk(overrides),
+              }),
+            }),
+          ),
+        pattern,
+        JSON.stringify(overrides),
+      );
+    }
+  });
+
+  void it("rejects pendingTurn together with turnBaseline or turnInFlight", () => {
+    const dir = tempDir();
+    for (const extra of [{ turnBaseline: { cost: 1 } }, { turnInFlight: true }] as const) {
+      assert.throws(
+        () =>
+          validateConductorCheckpoint(
+            runState(dir, {
+              conductor: conductorState({ pendingTurn: { promptId: "msg-1" }, ...extra }),
+            }),
+          ),
+        /pendingTurn and turn(Baseline|InFlight) cannot both be set/,
+        JSON.stringify(extra),
+      );
+    }
+  });
+
+  void it("rejects pendingTurn under a waiting that is not a shell-ask", () => {
+    const dir = tempDir();
+    assert.throws(
+      () =>
+        validateConductorCheckpoint(
+          runState(dir, {
+            conductor: conductorState({
+              phase: "waiting",
+              waiting: {
+                id: "wait-1",
+                question: "contract changed?",
+                klass: 1,
+                origin: "runner",
+                reason: "contract-changed",
+                requestedAt,
+              },
+              pendingTurn: { promptId: "msg-1" },
+            }),
+          }),
+        ),
+      /pendingTurn requires a shell-ask waiting/,
+    );
+  });
+
+  void it("rejects a malformed handled permission list", () => {
+    const dir = tempDir();
+    assert.throws(
+      () =>
+        validateConductorCheckpoint(
+          runState(dir, {
+            conductor: conductorState({ handledConductorPermissionIds: [""] }),
+          }),
+        ),
+      /handledConductorPermissionIds must be an array of non-empty strings/,
+    );
+    assert.throws(
+      () =>
+        validateConductorCheckpoint(
+          runState(dir, {
+            conductor: conductorState({
+              handledConductorPermissionIds: "perm-1" as never,
+            }),
+          }),
+        ),
+      /handledConductorPermissionIds must be an array of non-empty strings/,
+    );
+  });
+
+  void it("rejects a pendingTurn without a prompt id", () => {
+    const dir = tempDir();
+    for (const pendingTurn of [{ promptId: "" }, {}] as never[]) {
+      assert.throws(
+        () =>
+          validateConductorCheckpoint(
+            runState(dir, { conductor: conductorState({ pendingTurn }) }),
+          ),
+        /pendingTurn must carry a non-empty promptId/,
+        JSON.stringify(pendingTurn),
+      );
+    }
+  });
+
+  void it("accepts a shell-ask checkpoint with a request id and pendingTurn", () => {
+    const dir = tempDir();
+    assert.doesNotThrow(() =>
+      validateConductorCheckpoint(
+        runState(dir, {
+          status: "waiting",
+          conductor: conductorState({
+            phase: "waiting",
+            waiting: shellAsk(),
+            pendingTurn: { promptId: "msg-1", baseline: { cost: 0 } },
+            handledConductorPermissionIds: ["perm-0"],
+          }),
+        }),
+      ),
+    );
+  });
+
+  void it("reads an old checkpoint without the new permission fields", () => {
+    const dir = tempDir();
+    assert.doesNotThrow(() =>
+      validateConductorCheckpoint(
+        runState(dir, {
+          status: "waiting",
+          conductor: conductorState({
+            sessionID: "ses-conductor",
+            phase: "waiting",
+            waiting: {
+              id: "wait-1",
+              question: "Which database?",
+              klass: 1,
+              origin: "conductor",
+              requestedAt,
+            },
+          }),
+        }),
+      ),
+    );
+    assert.doesNotThrow(() =>
+      validateConductorCheckpoint(
+        runState(dir, {
+          status: "waiting",
+          conductor: conductorState({
+            sessionID: "ses-conductor",
+            phase: "waiting",
+            waiting: {
+              id: "wait-1",
+              question: "contract changed?",
+              klass: 1,
+              origin: "runner",
+              reason: "contract-changed",
+              requestedAt,
+            },
+          }),
+        }),
+      ),
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// tool surface while a shell-ask waiting is open
+// ---------------------------------------------------------------------------
+
+function waitingToolSurface(waiting: boolean): {
+  tools: Map<string, ClientMcpTool>;
+  executed: string[];
+} {
+  const dir = tempDir();
+  const executed: string[] = [];
+  const deps: ConductDeps = {
+    conductorSessionID: () => "ses-conductor",
+    withLock: async (run) => run(),
+    turnSignal: () => undefined,
+    turnDeadlineAt: () => undefined,
+    noteToolCall: () => {},
+    recordEvent: () => {},
+    checkpoint: () => {},
+    toolState: () => ({
+      waiting,
+      children: [],
+      agents: [{ id: "build", model: "test/model" }],
+      workspaceFor: () => ({ kind: "inherit" }),
+      workDir: dir,
+      turns: 0,
+      maxTurns: 60,
+      maxActiveChildren: 8,
+      maxChildrenTotal: 32,
+      spentCost: 0,
+      costKnown: true,
+    }),
+    execute: async (call) => {
+      executed.push(call.tool);
+      return { text: "ok" };
+    },
+  };
+  return {
+    tools: new Map(buildConductTools(deps).map((tool) => [tool.name, tool])),
+    executed,
+  };
+}
+
+void describe("tool surface while waiting", () => {
+  void it("refuses every tool but observe while a shell-ask waiting is open", async () => {
+    const h = waitingToolSurface(true);
+    const args: Record<string, Record<string, unknown>> = {
+      spawn: { title: "t", goal: "g", agent: "build" },
+      send: { child: "child-1", text: "go" },
+      wait: { child: "child-1" },
+      result: { child: "child-1" },
+      cancel: { child: "child-1", reason: "stop" },
+      needs_person: { question: "q?", class: 2 },
+      plan_update: { markdown: "note", reason: "why" },
+    };
+
+    for (const name of CONDUCT_TOOL_NAMES) {
+      if (name === "observe") continue;
+      const tool = h.tools.get(name);
+      assert.ok(tool, `${name} is served`);
+      const result = await tool.handler(args[name] ?? {}, { sessionID: "ses-conductor" });
+      assert.equal(result.isError, true, `${name} is refused while waiting`);
+      assert.match(textOf(result), /waiting for a human answer/, name);
+    }
+
+    const observe = h.tools.get("observe");
+    assert.ok(observe);
+    const observed = await observe.handler({}, { sessionID: "ses-conductor" });
+    assert.equal(observed.isError, undefined, textOf(observed));
+    assert.deepEqual(h.executed, ["observe"], "observe is the only tool that reaches the body");
+  });
+
+  void it("keeps eight tools and authorizes by the conductor session id", async () => {
+    assert.equal(CONDUCT_TOOL_NAMES.length, 8);
+    assert.equal(new Set(CONDUCT_TOOL_NAMES).size, 8, "no duplicate tool names");
+    const h = waitingToolSurface(false);
+    const observe = h.tools.get("observe");
+    assert.ok(observe);
+
+    const foreign = await observe.handler({}, { sessionID: "ses-intruder" });
+    assert.equal(foreign.isError, true);
+    assert.equal(textOf(foreign), "not authorized");
+    assert.deepEqual(h.executed, [], "an unauthorized call reaches no operation body");
   });
 });

@@ -26,12 +26,25 @@ sessions.
 | `workspace.ts` | Резолв cwd сессии: `realpath`, вложенность в `workDir`, предикат read-only шага |
 | `team.ts` / `board.ts` | Board-driven coding team, worktree и serialized merge |
 | `team-state.ts` | Team checkpoint `.deus/runs/<runId>/team.json` для resume и audit |
-| `conduct.ts` | Conduct-режим: фазовая машина прогона, waiting/answer/resume, доска прогона, мьютекс состояния, цикл ходов дирижёра, закрывающий и финальный gate |
+| `conduct.ts` | Conduct-режим: фазовая машина прогона, waiting/answer/resume (`shell-ask`, `spec-approval`), hash-атрибуция правки контракта на границе хода, снимок принятого контракта `<runDir>/contract/`, `pendingTurn`, доска прогона, мьютекс состояния, цикл ходов дирижёра, закрывающий и финальный gate |
 | `conduct-tools.ts` | Граница доверия conduct: JSON-схемы восьми тулов, авторизация по `sessionID`, валидация аргументов, таблица переходов ребёнка, `ConductDeps` |
-| `session-watch.ts` | Наблюдение за живой сессией: ответ на permission по политике и ожидание завершения хода (общий для executor и conduct) |
+| `session-watch.ts` | Наблюдение за живой сессией: ответ на permission по политике или трёхзначному conduct-gate (`allow`/`deny`/`ask`: ask → waiting для дирижёра или reject) и ожидание завершения хода (общий для executor и conduct) |
 | `swarm.ts` | Bounded read-only swarm: allowlist, handoffs, лимиты, отчёт и git fingerprint |
 | `fanout.ts` | Mode A: раскладка read-only узлов `plan_review`/`verify`, манифест и слоты, детерминированный code fan-in, рендер `## Fan-out` |
 | `plan-fanout.ts` | Mode B: best-of-N кандидаты `planning`, манифест волны/судьи, rubric scores и выбор winner кодом, рендер `## Plan fan-out` |
+
+Conduct-прогон перед первой сессией готовит `<workDir>/.context` (`worktree.ts`):
+реальный каталог (symlink и не-каталог отвергаются), а в worktree он исключается
+per-worktree git exclude, поэтому заметки дирижёра не попадают в `git status`,
+commit, apply или merge; tracked `.context` в worktree останавливает прогон, в
+in-place даёт предупреждение.
+
+Контракт (`SPEC.md`/`PLAN.md`) больше не только human-owned: правку дирижёра на
+границе завершённого хода без активного change-ребёнка принимает раннер (PLAN
+всегда, SPEC в `balanced`/`auto`; в `strict` SPEC подтверждает человек через
+`spec-approval` со снимком и откатом), а внешняя или детская правка по-прежнему
+уводит прогон в `contract-changed` waiting. Решение:
+[ADR 0002](docs/adr/0002-conductor-contract-edit.md).
 
 Stack pipeline выполняет одну карточку за раз: implementer меняет файлы, runner
 запускает gate, verifier получает SPEC/PLAN/diff/gate evidence и возвращает strict

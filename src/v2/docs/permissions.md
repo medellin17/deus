@@ -39,6 +39,44 @@
 Широкое правило вида `{"match":".*","decision":"allow"}` перекрывает встроенные
 запреты: policy-файл доверенный, но это стоит помнить.
 
+## Conduct-профиль дирижёра
+
+У сессии дирижёра (`--conduct`) свой трёхзначный профиль поверх общего
+permission-механизма: серверный оверлей `CONDUCTOR_SESSION_PERMISSIONS` плюс
+локальная `decideConductorPermission` как второй рубеж. `PermissionPolicy` deus
+(`allow|deny`) для детей и executor не меняется: трёхзначность живёт на границе
+conduct.
+
+- **read** — `allow`, кроме секретов: `.env*` (кроме `.env.example`),
+  `id_rsa`, `id_ed25519`, `*.pem`, `*.key`, `*.p12`, `*.pfx`,
+  `.ssh/.aws/.gnupg` → `deny`.
+- **edit** — только три цели: `SPEC.md`, `PLAN.md` в корне workDir и
+  `.context/**` под реальным `<workDir>/.context/`. Остальное (`plan.json`,
+  `src/**`, `docs/**`, `deus.json`, тесты, конфиги) → `deny`. Локальное решение
+  нормализует путь: `..`-traversal, абсолютный путь вне workDir, symlink и
+  выход за корень → `deny`; `.context` должен быть реальным каталогом.
+- **shell** — `ask` по умолчанию. `allow` только одиночная read-only git
+  команда без метасимволов `; & | $ \` ( ) < > \n` и без опасных git-опций
+  (`--output`, `-O`/`--open-files-in-pager`, `--no-index`, `--ext-diff`,
+  `--textconv`, `--exec-path`, `--upload-pack`, `-c`, `--config`,
+  `--config-env`). `deny` — разрушительные команды (`rm`, `mv`, `sed -i`,
+  `tee`, `git commit/push/reset/checkout`), секреты и `env`/`set`/`printenv`.
+  Составная команда (`&&`, `;`, `$(...)`, backticks, пайп, редирект) не
+  обходится через allow: deny-лист проверяется по всей строке и побеждает.
+- **deny > allow > ask** — precedence локального решения: deny-эффект
+  проверяется по всей строке и не может быть перебит allow.
+- **subagent**, сеть (`webfetch`/`websearch`), `skill`, `external_directory`,
+  `execute`, `automation` → `deny`; собственные MCP-тулы `deus-conductor_*`
+  разрешаются по имени (сервер присылает их действиями `<server>_<tool>`, не
+  `execute`).
+- **default** сервера по C0 — `ask`; локальное решение fail-closed:
+  неописанное действие → `deny` (для `shell` с `*` — `ask`), allow по
+  умолчанию нет.
+
+Профиль ограничивает поверхность, но это не граница изоляции: истинная защита
+контракта — hash-guard (сравнение с принятым хэшем), кода — change-ребёнок и
+gate. Обход через shell-обёртки не ловится, как и в общей политике ниже.
+
 ## Это не песочница
 
 Политика — набор предохранителей, а не граница изоляции. Проверено чтением кода и

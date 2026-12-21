@@ -37,6 +37,7 @@ import { STACK_STEP_MODELS_IDS } from "./card-stack.ts";
 import { loadConfig, resolveChecks, type DeusConfig } from "./config.ts";
 import {
   assertContractsUnchanged,
+  assertProjectContractForApply,
   CONDUCT_AGENT,
   CONDUCT_DEFAULT_MODEL,
   conductExitCode,
@@ -134,7 +135,7 @@ import {
   type PruneCandidate,
   type PruneSnapshot,
 } from "./prune.ts";
-import { prepareWorkdir, removeWorkdir } from "./worktree.ts";
+import { prepareConductContext, prepareWorkdir, removeWorkdir } from "./worktree.ts";
 
 const DEFAULT_MODEL = "opencode-go/hy4-flash-free#high";
 const DEFAULT_TIMEOUT_SECONDS = 15 * 60;
@@ -3401,6 +3402,14 @@ async function main(): Promise<void> {
     ensureDeusDir(workDir);
   }
 
+  // The conductor writes notes to <workDir>/.context. The runner creates the
+  // directory before the first session and keeps it out of the worktree's git
+  // view; in-place notes stay untracked because the runner never commits there.
+  // Other pipelines do not use it.
+  if (pipelineName === "conduct") {
+    prepareConductContext(workDir, { inPlace: !worktreeUsed, onLog: log });
+  }
+
   let steps: PipelineStepDef[];
   let initialPlan: PlanStep[] | undefined;
   if (staticSteps !== undefined) {
@@ -3559,6 +3568,40 @@ async function main(): Promise<void> {
       }
     },
     waitTurn: (input) => waitForSessionTurn(client, input),
+    pendingPermissions: async (sessionID, input) => {
+      const deadlineAt = input?.deadlineAt ?? Date.now() + DEFAULT_HTTP_TIMEOUT_MS;
+      const requests = await withRequestDeadline(
+        input?.signal,
+        deadlineAt,
+        DEFAULT_HTTP_TIMEOUT_MS,
+        "permission.list",
+        (signal) => client.permission.list({ sessionID }, { signal }),
+      );
+      return requests.map((request) => ({
+        requestID: request.id,
+        action: request.action,
+        resources: request.resources,
+      }));
+    },
+    replyPermission: async (input, replyOptions) => {
+      const deadlineAt = replyOptions?.deadlineAt ?? Date.now() + DEFAULT_HTTP_TIMEOUT_MS;
+      await withRequestDeadline(
+        replyOptions?.signal,
+        deadlineAt,
+        DEFAULT_HTTP_TIMEOUT_MS,
+        "permission.reply",
+        (signal) =>
+          client.permission.reply(
+            {
+              sessionID: input.sessionID,
+              requestID: input.requestID,
+              decision: input.decision,
+              message: input.message,
+            },
+            { signal },
+          ),
+      );
+    },
   };
 
   const conductBoard = pipelineName === "conduct" ? openBoard(projectDir) : undefined;
@@ -3644,6 +3687,8 @@ async function main(): Promise<void> {
 
   // The contract may move between the closing pass and apply: re-check before
   // anything lands in the project, and stop for the human instead of merging.
+  // The worktree must hold the accepted contract; the project tree may still
+  // hold the version from baseCommit because the merge is pending.
   if (pipelineName === "conduct" && result.state.status === "succeeded") {
     try {
       assertContractsUnchanged(result.state.workDir, result.state);
@@ -3651,7 +3696,7 @@ async function main(): Promise<void> {
         result.state.worktree &&
         path.resolve(projectDir) !== path.resolve(result.state.workDir)
       ) {
-        assertContractsUnchanged(projectDir, result.state);
+        assertProjectContractForApply(projectDir, result.state);
       }
     } catch (error) {
       if (!(error instanceof ContractChangedError)) throw error;

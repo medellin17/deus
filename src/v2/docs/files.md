@@ -21,9 +21,9 @@
 | `src/v2/stack-card.ts` | Чистые helpers mini-stack: fingerprint/diff worktree, роутинг и модель карточки, артефакты |
 | `src/v2/team.ts` | Coding team: claim, worktree, gate, serialized merge, auto-lead, stack-маршрут и recovery |
 | `src/v2/team-state.ts` | Team checkpoint `.deus/runs/<runId>/team.json`: resume и audit |
-| `src/v2/conduct.ts` | Conduct-режим (`--conduct`): цикл дирижёра, checkpoint, resume, защита контракта, финальный gate и exit-коды |
+| `src/v2/conduct.ts` | Conduct-режим (`--conduct`): цикл дирижёра, checkpoint, resume, оверлей прав и решение `allow/deny/ask`, waiting `shell-ask`/`spec-approval`, снимок и защита контракта, атрибуция правок, финальный gate и exit-коды |
 | `src/v2/conduct-tools.ts` | Восемь тулов дирижёра: схемы, валидация аргументов, жизненный цикл детей |
-| `src/v2/session-watch.ts` | Ожидание хода живой сессии и ответы на permission по политике (общий для executor и conductor) |
+| `src/v2/session-watch.ts` | Ожидание хода живой сессии и ответы на permission по политике или по трёхзначному gate дирижёра (общий для executor и conductor) |
 | `src/v2/swarm.ts` | Bounded read-only swarm: handoffs, лимиты, loop detection, отчёт |
 | `src/v2/fanout.ts` | Mode A: раскладка пула, манифест и слоты чекпоинта, детерминированный code fan-in, progress и блок `## Fan-out` в `run.md` |
 | `src/v2/plan-fanout.ts` | Mode B: чистые функции — акценты кандидатов, судейская схема/rubric, детерминированный выбор, assert'ы манифеста, progress/рендер `## Plan fan-out` |
@@ -34,7 +34,7 @@
 | `src/v2/wake.ts` | Outbox пробуждений: dedup, аренда, волна, потолки, kill-switch |
 | `src/v2/sessions.ts` | Адрес сессии, follow-up, резолв задачи доски в сессию |
 | `src/v2/pricing.ts` | Оценка стоимости по токенам |
-| `src/v2/worktree.ts` | Создание/удаление worktree и линк `node_modules` |
+| `src/v2/worktree.ts` | Создание/удаление worktree, линк `node_modules` и подготовка `<workDir>/.context` conduct-прогона (создание раннером, `lstat`, per-worktree exclude) |
 | `src/v2/prune.ts` | `--prune`: чистый селектор кандидатов, перечисление снимка (worktree/ветки `deus/*`, живость по доске readonly), удаление только перечисленных по токену dry-run worktree и смерженных в `master` веток (`branch -d`) |
 | `src/v2/stack.ts` | Stack-пайплайн: роли architect→verifier, SPEC/PLAN, gate, стоимость |
 | `src/v2/stack-plan.ts` | `PLAN.md`/`plan.json`: разбор и валидация карточек, лимит карточек |

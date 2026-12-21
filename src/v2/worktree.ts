@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import { pruneWorktrees } from "./gitflow.ts";
@@ -144,6 +145,171 @@ export function prepareWorkdir(
   onLog?.(`worktree: ${workDir} (base ${baseCommit.slice(0, 7)})`);
   linkNodeModules(projectDir, workDir, onLog);
   return { workDir, worktree: true, repoRoot, baseCommit, baseBranch };
+}
+
+export interface ConductContextOptions {
+  /** In-place run: workDir is the project itself and the runner never commits there. */
+  inPlace: boolean;
+  onLog?: (message: string) => void;
+}
+
+/** Worktree-local excludes file, kept next to the worktree's own git dir. */
+const CONDUCT_EXCLUDES_FILE = "deus-exclude";
+/** One entry excludes the whole notes directory. */
+const CONDUCT_EXCLUDES_ENTRY = ".context/";
+
+function gitValue(cwd: string, args: string[]): string | undefined {
+  try {
+    return git(cwd, args);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Creates `<workDir>/.context` and proves it is a real directory.
+ *
+ * The runner owns creation: the model must not depend on `edit` creating
+ * parent directories, and in `auto` a shell fallback is always rejected. A
+ * symlink (or a file) is refused before any session: notes written through a
+ * link would escape the allowed root. The check runs before `mkdir` too, so an
+ * existing link is never followed.
+ */
+function ensureRealContextDir(workDir: string): void {
+  const contextDir = path.join(workDir, ".context");
+  const assertReal = (stat: fs.Stats): void => {
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error(
+        `.context must be a real directory, not a symlink or file: ${contextDir}`,
+      );
+    }
+  };
+
+  let existing: fs.Stats | undefined;
+  try {
+    existing = fs.lstatSync(contextDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  if (existing !== undefined) {
+    assertReal(existing);
+    return;
+  }
+
+  fs.mkdirSync(contextDir, { recursive: true });
+  // A link created between lstat and mkdir is caught here, not trusted.
+  assertReal(fs.lstatSync(contextDir));
+}
+
+function trackedContextFiles(
+  workDir: string,
+): { files: string[] } | { error: string } {
+  try {
+    const output = git(workDir, ["ls-files", "--", ".context"]);
+    return { files: output === "" ? [] : output.split("\n") };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** `extensions.worktreeConfig` exists since git 2.20. */
+function supportsWorktreeConfig(cwd: string): boolean {
+  const match = /git version (\d+)\.(\d+)/.exec(gitValue(cwd, ["version"]) ?? "");
+  if (match === null) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major > 2 || (major === 2 && minor >= 20);
+}
+
+function resolveExcludePath(value: string, workDir: string): string {
+  if (value === "~") return os.homedir();
+  if (value.startsWith("~/")) return path.join(os.homedir(), value.slice(2));
+  return path.isAbsolute(value) ? value : path.resolve(workDir, value);
+}
+
+function readExcludeEntries(file: string): string[] {
+  try {
+    return fs
+      .readFileSync(file, "utf-8")
+      .split(/\r?\n/)
+      .filter((line) => line.trim().length > 0);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Per-worktree exclude: `extensions.worktreeConfig` in the common config plus a
+ * worktree-local `core.excludesFile`. The shared `.git/info/exclude` is not
+ * touched, so the main worktree and other worktrees keep their behaviour. An
+ * existing excludes file is merged, never overwritten. Idempotent.
+ */
+function configureWorktreeExcludes(workDir: string): void {
+  if (!supportsWorktreeConfig(workDir)) {
+    throw new Error(
+      "per-worktree exclude is not supported by this git version; .context cannot be isolated",
+    );
+  }
+  // With the extension enabled, core.bare/core.worktree may only live in the
+  // worktree config; a repository that sets them commonly would break.
+  for (const key of ["core.bare", "core.worktree"]) {
+    const value = gitValue(workDir, ["config", "--get", key]);
+    if (value !== undefined && value !== "" && value !== "false") {
+      throw new Error(`cannot enable per-worktree config: ${key}=${value} is set`);
+    }
+  }
+  git(workDir, ["config", "extensions.worktreeConfig", "true"]);
+
+  const gitDir = git(workDir, ["rev-parse", "--absolute-git-dir"]);
+  const excludeFile = path.join(gitDir, CONDUCT_EXCLUDES_FILE);
+  const configured = gitValue(workDir, ["config", "--get", "core.excludesFile"]);
+  const existing =
+    configured === undefined
+      ? []
+      : readExcludeEntries(resolveExcludePath(configured, workDir));
+  // Dedupe keeps the file stable across repeated preparations.
+  const entries = [...new Set([...existing, CONDUCT_EXCLUDES_ENTRY])];
+  fs.writeFileSync(excludeFile, `${entries.join("\n")}\n`, "utf-8");
+  git(workDir, ["config", "--worktree", "core.excludesFile", excludeFile]);
+}
+
+/**
+ * Prepares `<workDir>/.context` for the conductor before its first session.
+ *
+ * The directory is created by the runner and must be a real directory (see
+ * `ensureRealContextDir`). In a worktree it is excluded per worktree so notes
+ * never reach `git status`, `git add -A`, commit, apply or merge; a project
+ * that tracks `.context` cannot be isolated that way and fails closed. In place
+ * the runner never commits, so tracked notes only produce a warning and no
+ * exclude is configured. Other pipelines never call this.
+ */
+export function prepareConductContext(
+  workDir: string,
+  options: ConductContextOptions,
+): void {
+  ensureRealContextDir(workDir);
+
+  const tracked = trackedContextFiles(workDir);
+  if (options.inPlace) {
+    if ("error" in tracked) {
+      options.onLog?.(
+        `warning: cannot check .context tracking (${tracked.error}); notes stay untracked`,
+      );
+    } else if (tracked.files.length > 0) {
+      options.onLog?.(
+        `warning: project tracks .context (${tracked.files.length} file(s)); conductor notes there are tracked by git (the runner does not commit in-place)`,
+      );
+    }
+    return;
+  }
+
+  if ("error" in tracked) {
+    throw new Error(`cannot check .context tracking in the worktree: ${tracked.error}`);
+  }
+  if (tracked.files.length > 0) {
+    throw new Error("project tracks .context; conductor notes cannot be isolated");
+  }
+  configureWorktreeExcludes(workDir);
 }
 
 export function removeWorkdir(projectDir: string, workDir: string): void {

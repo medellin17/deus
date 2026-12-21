@@ -148,6 +148,177 @@ void describe("conduct CLI flags", () => {
     assert.equal(saved.conductor?.autonomy, "strict", "the explicit override is persisted");
   });
 
+  void it("prints a shell-ask question on resume without an answer and keeps the waiting", () => {
+    const dir = tempDir();
+    writeRun(
+      dir,
+      runState(dir, {
+        conductor: conductState({
+          waiting: {
+            id: "wait-1",
+            question:
+              'Shell-команда ждёт разрешения: npm test (request perm-1). Ответь --answer "разрешить" или "отклонить".',
+            klass: 2,
+            origin: "runner",
+            reason: "shell-ask",
+            requestId: "perm-1",
+            command: "npm test",
+            options: ["разрешить", "отклонить"],
+            requestedAt: "2026-12-20T00:00:00.000Z",
+          },
+          pendingTurn: { promptId: "msg-turn-1", baseline: { cost: 0 } },
+        }),
+      }),
+    );
+
+    const result = cli(["--cwd", dir, "--resume", "run-conduct1"]);
+
+    assert.equal(result.code, 2);
+    assert.match(result.stderr, /npm test/);
+    assert.match(result.stderr, /options:\s*разрешить \| отклонить/);
+    assert.match(result.stderr, /answer:.*--answer/);
+    assertNoService(result.stderr);
+    const saved = JSON.parse(
+      fs.readFileSync(path.join(dir, ".deus", "runs", "run-conduct1", "run.json"), "utf-8"),
+    ) as RunState;
+    assert.equal(saved.conductor?.waiting?.requestId, "perm-1");
+    assert.deepEqual(saved.conductor?.pendingTurn, {
+      promptId: "msg-turn-1",
+      baseline: { cost: 0 },
+    });
+  });
+
+  void it("prints a spec-approval question on resume without an answer and keeps the waiting", () => {
+    const dir = tempDir();
+    writeRun(
+      dir,
+      runState(dir, {
+        conductor: conductState({
+          waiting: {
+            id: "wait-1",
+            question:
+              "SPEC.md изменён дирижёром: принять? (hash-a → hash-b). " +
+              "Внимание: «отклонить» откатит файл к последней принятой версии.",
+            klass: 1,
+            options: ["принять", "отклонить"],
+            origin: "runner",
+            reason: "spec-approval",
+            file: "SPEC.md",
+            hashBefore: "hash-a",
+            hashAfter: "hash-b",
+            requestedAt: "2026-12-20T00:00:00.000Z",
+          },
+        }),
+      }),
+    );
+
+    const result = cli(["--cwd", dir, "--resume", "run-conduct1"]);
+
+    assert.equal(result.code, 2);
+    assert.match(result.stderr, /SPEC\.md изменён дирижёром/);
+    assert.match(result.stderr, /options:\s*принять \| отклонить/);
+    assert.match(result.stderr, /answer:.*--answer/);
+    assertNoService(result.stderr);
+    const saved = JSON.parse(
+      fs.readFileSync(path.join(dir, ".deus", "runs", "run-conduct1", "run.json"), "utf-8"),
+    ) as RunState;
+    assert.equal(saved.conductor?.waiting?.id, "wait-1");
+    assert.equal(saved.conductor?.waiting?.hashAfter, "hash-b");
+  });
+
+  void it("refuses --answer after the spec-approval waiting was cleared", () => {
+    const dir = tempDir();
+    writeRun(
+      dir,
+      runState(dir, {
+        status: "running",
+        conductor: conductState({
+          phase: "active",
+          waiting: undefined,
+          contractHashes: { spec: "hash-b", plan: "absent" },
+        }),
+      }),
+    );
+
+    const result = cli(["--cwd", dir, "--answer", "принять", "--run", "run-conduct1"]);
+
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /run run-conduct1 is not waiting for an answer/);
+    assertNoService(result.stderr);
+  });
+
+  void it("refuses a spec-approval checkpoint without hashes before the service", () => {
+    const dir = tempDir();
+    writeRun(
+      dir,
+      runState(dir, {
+        conductor: conductState({
+          waiting: {
+            id: "wait-1",
+            question: "SPEC.md changed: accept?",
+            klass: 1,
+            options: ["принять", "отклонить"],
+            origin: "runner",
+            reason: "spec-approval",
+            file: "SPEC.md",
+            requestedAt: "2026-12-20T00:00:00.000Z",
+          },
+        }),
+      }),
+    );
+
+    const result = cli(["--cwd", dir, "--conduct", "--resume", "run-conduct1"]);
+
+    assert.equal(result.code, 1);
+    assert.match(
+      result.stderr,
+      /invalid_checkpoint: waiting spec-approval requires hashBefore and hashAfter/,
+    );
+    assertNoService(result.stderr);
+  });
+
+  void it("refuses a shell-ask checkpoint without a command before the service", () => {
+    const dir = tempDir();
+    writeRun(
+      dir,
+      runState(dir, {
+        conductor: conductState({
+          waiting: {
+            id: "wait-1",
+            question: "Shell-команда ждёт разрешения: npm test (request perm-1)",
+            klass: 2,
+            origin: "runner",
+            reason: "shell-ask",
+            requestId: "perm-1",
+            requestedAt: "2026-12-20T00:00:00.000Z",
+          },
+        }),
+      }),
+    );
+
+    const result = cli(["--cwd", dir, "--conduct", "--resume", "run-conduct1"]);
+
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /invalid_checkpoint: waiting shell-ask must carry a command/);
+    assertNoService(result.stderr);
+  });
+
+  void it("refuses a pendingTurn without a prompt id before the service", () => {
+    const dir = tempDir();
+    writeRun(
+      dir,
+      runState(dir, {
+        conductor: conductState({ pendingTurn: { promptId: "" } }),
+      }),
+    );
+
+    const result = cli(["--cwd", dir, "--conduct", "--resume", "run-conduct1"]);
+
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /invalid_checkpoint: pendingTurn must carry a non-empty promptId/);
+    assertNoService(result.stderr);
+  });
+
   void it("treats --run as the --resume alias", () => {
     const dir = tempDir();
     writeRun(dir, runState(dir));

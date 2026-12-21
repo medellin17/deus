@@ -13,6 +13,7 @@ import type {
 
 import {
   CONDUCT_CHILD_SUMMARY_MAX_CHARS,
+  CONDUCT_MCP_NAME,
   CONDUCT_PLAN_MAX_BYTES,
   CONDUCT_TOOL_NAMES,
   buildConductTools,
@@ -29,7 +30,9 @@ import {
 import {
   assertContractsUnchanged,
   childPermissionPolicy,
+  childSessionPermissions,
   CONDUCT_CONTINUE_PROMPT,
+  CONDUCTOR_SESSION_PERMISSIONS,
   CONTRACT_DENY_MATCHERS,
   CONTRACT_DENY_RULES,
   ContractChangedError,
@@ -44,7 +47,9 @@ import {
   type ConductorSessionInput,
   type ConductorState,
 } from "../../v2/conduct.ts";
+import { SESSION_OVERLAY } from "../../v2/executor.ts";
 import { DEFAULT_POLICY, decidePermission } from "../../v2/permissions.ts";
+import { READ_ONLY_RULES } from "../../v2/pipelines.ts";
 import type { RunGateOptions } from "../../v2/gate.ts";
 import type { FollowUpInput, FollowUpResult, SessionBaseline } from "../../v2/sessions.ts";
 import type { WaitTurnOptions, WaitTurnResult } from "../../v2/session-watch.ts";
@@ -893,6 +898,8 @@ function runOps(options: OpsOptions): OpsRun {
         ...extra,
       };
     },
+    pendingPermissions: async () => [],
+    replyPermission: async () => {},
   };
 
   const done = runConductor({
@@ -2136,8 +2143,11 @@ void describe("contract protection", () => {
   void it("refuses closing -> done when the contract changed during the last turn", async () => {
     const h = runOps({
       script: [],
-      onConductorTurn: (turn) => {
-        if (turn === 1) fs.writeFileSync(path.join(h.dir, "PLAN.md"), "rewritten mid-turn");
+      // The edit lands after the turn's boundary attribution (in the closing
+      // gate), so only the closing guard can catch it.
+      gate: () => {
+        fs.writeFileSync(path.join(h.dir, "PLAN.md"), "rewritten mid-turn");
+        return {};
       },
       resume: (dir) => {
         fs.writeFileSync(path.join(dir, "SPEC.md"), "the spec");
@@ -2153,6 +2163,35 @@ void describe("contract protection", () => {
     assert.equal(result.state.status, "waiting", "the closing pass is not accepted");
     assert.equal(result.state.conductor?.phase, "waiting");
     assert.equal(result.state.conductor?.waiting?.origin, "runner");
+  });
+
+  void it("stops the run when a change child edits the contract during its turn", async () => {
+    const h = runOps({
+      script: [{ tool: "wait", args: { child: "child-1" } }],
+      waitTurn: () => {
+        // The child's own shell/edit writes the contract while it is running.
+        fs.writeFileSync(path.join(h.dir, "PLAN.md"), "edited by the child");
+        return { status: "idle" };
+      },
+      resume: (dir) => {
+        fs.writeFileSync(path.join(dir, "SPEC.md"), "the spec");
+        fs.writeFileSync(path.join(dir, "PLAN.md"), "# plan");
+        return conductRunState(dir, {
+          sessionID: "ses-conductor",
+          contractHashes: hashContract(dir),
+          children: [conductChild("child-1", "running", "change", { sessionID: "ses-child-1", lastPromptId: "msg-child-1" })],
+        });
+      },
+    });
+    const result = await h.done;
+
+    assert.equal(result.state.status, "waiting");
+    assert.equal(result.state.conductor?.waiting?.reason, "contract-changed");
+    assert.equal(
+      (result.state.conductor?.events ?? []).some((event) => event.kind === "contract-edited"),
+      false,
+      "the child edit is never attributed to the conductor",
+    );
   });
 
   void it("refuses plan_update when PLAN.md moved outside the tool and stops the run", async () => {
@@ -2380,5 +2419,105 @@ void describe("review fixes: waiting, budget, containment and aborted gates", ()
       false,
       "nothing is submitted to the board",
     );
+  });
+});
+
+void describe("conductor permission overlay", () => {
+  void it("orders broad rules first and exceptions last (the server keeps the last match)", () => {
+    const rules = CONDUCTOR_SESSION_PERMISSIONS.map(
+      (rule) => `${rule.action} ${rule.resource} ${rule.effect}`,
+    );
+
+    assert.equal(rules[0], "read * allow");
+    assert.ok(rules.indexOf("read *.env deny") > 0, "secret deny comes after the broad read allow");
+
+    const edit = rules.filter((rule) => rule.startsWith("edit "));
+    assert.equal(edit[0], "edit * deny");
+    assert.deepEqual(
+      edit.filter((rule) => rule.endsWith(" allow")),
+      ["edit SPEC.md allow", "edit PLAN.md allow", "edit .context/* allow"],
+    );
+    for (const hazard of ["edit *..* deny", "edit /* deny", "edit */.context/* deny"]) {
+      assert.ok(edit.indexOf(hazard) > edit.indexOf("edit .context/* allow"), hazard);
+    }
+
+    const shell = rules.filter((rule) => rule.startsWith("shell "));
+    assert.equal(shell[0], "shell * ask");
+    assert.deepEqual(
+      shell.filter((rule) => rule.endsWith(" allow")),
+      [
+        "shell git status * allow",
+        "shell git diff * allow",
+        "shell git log * allow",
+        "shell git show * allow",
+      ],
+    );
+    assert.deepEqual(
+      shell.filter((rule) => rule.endsWith(" deny")),
+      [
+        "shell rm * deny",
+        "shell mv * deny",
+        "shell sed -i* deny",
+        "shell tee * deny",
+        "shell git commit* deny",
+        "shell git push* deny",
+        "shell git reset* deny",
+        "shell git checkout* deny",
+        "shell *--output* deny",
+        "shell * -O * deny",
+        "shell *--open-files-in-pager* deny",
+        "shell *--no-index* deny",
+        "shell *--ext-diff* deny",
+        "shell *--textconv* deny",
+        "shell *--exec-path* deny",
+        "shell *--upload-pack* deny",
+        "shell * -c * deny",
+        "shell *--config* deny",
+      ],
+    );
+  });
+
+  void it("keeps the conductor's own MCP tools and no allow for the off-limits actions", () => {
+    assert.equal(CONDUCT_TOOL_NAMES.length, 8, "eight tools, no accept/steer");
+    assert.deepEqual(
+      CONDUCTOR_SESSION_PERMISSIONS.filter(
+        (rule) => rule.action.startsWith(`${CONDUCT_MCP_NAME}_`) && rule.effect === "allow",
+      )
+        .map((rule) => rule.action)
+        .sort(),
+      CONDUCT_TOOL_NAMES.map((tool) => `${CONDUCT_MCP_NAME}_${tool}`).sort(),
+    );
+    for (const action of [
+      "subagent",
+      "webfetch",
+      "websearch",
+      "external_directory",
+      "skill",
+      "execute",
+      "automation",
+    ]) {
+      assert.equal(
+        CONDUCTOR_SESSION_PERMISSIONS.some(
+          (rule) => rule.action === action && rule.effect === "allow",
+        ),
+        false,
+        `${action} has no allow`,
+      );
+      assert.equal(
+        CONDUCTOR_SESSION_PERMISSIONS.some(
+          (rule) => rule.action === action && rule.effect === "deny",
+        ),
+        true,
+        `${action} is denied`,
+      );
+    }
+  });
+
+  void it("keeps the child overlays unchanged", () => {
+    assert.deepEqual(childSessionPermissions("read"), [...READ_ONLY_RULES]);
+    assert.deepEqual(childSessionPermissions("change"), [
+      ...SESSION_OVERLAY,
+      ...CONTRACT_DENY_RULES,
+    ]);
   });
 });

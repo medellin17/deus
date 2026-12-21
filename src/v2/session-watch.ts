@@ -12,9 +12,11 @@ import {
   assistantText,
   classifyTurn,
   findBoundaryById,
+  followUp,
   listSessionMessages,
   readSessionBaseline,
   turnCost,
+  type FollowUpInput,
   type MessageLike,
   type SessionBaseline,
   type SessionRequestOptions,
@@ -34,10 +36,46 @@ const MAX_CONSECUTIVE_LIST_ERRORS = 5;
 const DEFAULT_MAX_REPLY_ATTEMPTS = 5;
 const PROGRESS_CHECK_MS = 1_000;
 
+/** One pending permission request of a conductor session. */
+export interface ConductorPermissionRequest {
+  requestID: string;
+  action: string;
+  resources: string[];
+}
+
+/** What a conduct gate did with one request; "ask" here means a rejected ask. */
+export interface ConductorPermissionAnswer extends ConductorPermissionRequest {
+  decision: "allow" | "deny" | "ask";
+  reason: string;
+}
+
+/**
+ * Three-way permission gate of a conductor turn. It is optional: without it the
+ * watcher keeps answering children and the executor exactly as before. With it,
+ * allow/deny are answered at once and an ask either stops the turn (the request
+ * stays pending for a human) or is rejected (autonomous runs).
+ */
+export interface ConductorPermissionGate {
+  decide(request: {
+    action: string;
+    resources: string[];
+  }): { decision: "allow" | "deny" | "ask"; reason: string };
+  /** Ids already answered (restored on resume); every answer is added here. */
+  handled: Set<string>;
+  /** "stop" leaves an ask for the human; "reject" refuses it in place. */
+  askPolicy: "stop" | "reject";
+  /** Awaited for every answered request, so the caller can persist the id. */
+  onAnswered?: (answer: ConductorPermissionAnswer) => void | Promise<void>;
+}
+
 export interface AnswerPermissionsOptions {
   sessionID: string;
-  /** Decides allow/deny for every pending request. */
-  policy: PermissionPolicy;
+  /** Decides allow/deny for every pending request; unused with a gate. */
+  policy?: PermissionPolicy;
+  /** Three-way conduct gate; when set it decides instead of `policy`. */
+  gate?: ConductorPermissionGate;
+  /** Receives a request a "stop" gate left unanswered. */
+  onAsk?: (request: ConductorPermissionRequest) => void;
   /** Ids already answered (restored on resume); every answer is added here. */
   handled: Set<string>;
   /** Per-request reply attempts, kept across polls; cleared after a success. */
@@ -60,6 +98,10 @@ export async function answerPendingPermissions(
   options: AnswerPermissionsOptions,
 ): Promise<PermissionDecision[]> {
   const log = options.log ?? ((): void => {});
+  const gate = options.gate;
+  if (gate === undefined && options.policy === undefined) {
+    throw new Error("answerPendingPermissions: a policy or a gate is required");
+  }
   const attempts = options.replyAttempts ?? new Map<string, number>();
   const maxAttempts = options.maxReplyAttempts ?? DEFAULT_MAX_REPLY_ATTEMPTS;
   const httpTimeoutMs = options.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
@@ -86,6 +128,20 @@ export async function answerPendingPermissions(
   for (const request of requests) {
     if (options.handled.has(request.id)) continue;
 
+    const gateVerdict =
+      gate === undefined
+        ? undefined
+        : gate.decide({ action: request.action, resources: request.resources });
+    if (gateVerdict?.decision === "ask" && gate?.askPolicy === "stop") {
+      // The human owns this request: no reply is made and the pass stops here.
+      options.onAsk?.({
+        requestID: request.id,
+        action: request.action,
+        resources: request.resources,
+      });
+      return answered;
+    }
+
     const tried = attempts.get(request.id) ?? 0;
     if (tried >= maxAttempts) {
       options.handled.add(request.id);
@@ -96,10 +152,37 @@ export async function answerPendingPermissions(
     }
     attempts.set(request.id, tried + 1);
 
-    const verdict = decidePermission(options.policy, {
-      action: request.action,
-      resources: request.resources,
-    });
+    let replyDecision: "once" | "reject";
+    let replyMessage: string | undefined;
+    let record: PermissionDecision;
+    if (gateVerdict !== undefined) {
+      replyDecision = gateVerdict.decision === "allow" ? "once" : "reject";
+      replyMessage =
+        gateVerdict.decision === "ask"
+          ? `${gateVerdict.reason}; используй allow-лист read-only git или делегируй работу ребёнку`
+          : gateVerdict.reason;
+      record = {
+        requestID: request.id,
+        action: request.action,
+        resources: request.resources,
+        decision: gateVerdict.decision === "allow" ? "allow" : "deny",
+        reason: gateVerdict.reason,
+      };
+    } else {
+      const verdict = decidePermission(options.policy as PermissionPolicy, {
+        action: request.action,
+        resources: request.resources,
+      });
+      replyDecision = verdict.decision === "allow" ? "once" : "reject";
+      replyMessage = verdict.reason;
+      record = {
+        requestID: request.id,
+        action: request.action,
+        resources: request.resources,
+        decision: verdict.decision,
+        reason: verdict.reason,
+      };
+    }
 
     try {
       await withRequestDeadline(
@@ -112,8 +195,8 @@ export async function answerPendingPermissions(
             {
               sessionID: options.sessionID,
               requestID: request.id,
-              decision: verdict.decision === "allow" ? "once" : "reject",
-              message: verdict.reason,
+              decision: replyDecision,
+              message: replyMessage,
             },
             { signal },
           ),
@@ -127,16 +210,28 @@ export async function answerPendingPermissions(
 
     attempts.delete(request.id);
     options.handled.add(request.id);
-    answered.push({
-      requestID: request.id,
-      action: request.action,
-      resources: request.resources,
-      decision: verdict.decision,
-      reason: verdict.reason,
-    });
+    answered.push(record);
     log(
-      `permission ${verdict.decision}: ${request.action} ${request.resources.join(" ")} (${verdict.reason})`,
+      `permission ${record.decision}: ${request.action} ${request.resources.join(" ")} (${record.reason})`,
     );
+
+    if (gateVerdict !== undefined) {
+      try {
+        await gate?.onAnswered?.({
+          requestID: request.id,
+          action: request.action,
+          resources: request.resources,
+          decision: gateVerdict.decision,
+          reason: gateVerdict.reason,
+        });
+      } catch (error) {
+        log(
+          `permission persist failed for ${request.id}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
   }
 
   return answered;
@@ -154,8 +249,10 @@ export interface WaitTurnOptions {
   deadlineAt: number;
   signal?: AbortSignal;
   httpTimeoutMs?: number;
-  /** How a pending permission request is answered. */
-  policy: PermissionPolicy;
+  /** How a pending permission request is answered; unused with a gate. */
+  policy?: PermissionPolicy;
+  /** Three-way conduct gate; when set it answers instead of `policy`. */
+  gate?: ConductorPermissionGate;
   /** Ids already answered; newly answered ids are added. */
   handled?: Set<string>;
   /** Awaited for every answered request, so the caller can persist the id. */
@@ -164,7 +261,7 @@ export interface WaitTurnOptions {
 }
 
 export interface WaitTurnResult {
-  status: "idle" | "failed" | "timeout" | "aborted";
+  status: "idle" | "failed" | "timeout" | "aborted" | "permission-ask";
   /** Tail of the answer (idle) or the partial output (failed). */
   text?: string;
   cost?: number;
@@ -174,6 +271,8 @@ export interface WaitTurnResult {
   /** Permission requests answered during this wait. */
   permissionsAnswered: number;
   permissions: PermissionDecision[];
+  /** Set with status "permission-ask": the request was left unanswered. */
+  permission?: ConductorPermissionRequest;
   /** The session disappeared; the caller marks the child lost, not failed. */
   sessionLost?: boolean;
   error?: string;
@@ -192,7 +291,7 @@ export async function waitForSessionTurn(
   options: WaitTurnOptions,
 ): Promise<WaitTurnResult> {
   const log = options.log ?? ((): void => {});
-  const handled = options.handled ?? new Set<string>();
+  const handled = options.gate?.handled ?? options.handled ?? new Set<string>();
   const replyAttempts = new Map<string, number>();
   const permissions: PermissionDecision[] = [];
   const context: SessionRequestOptions = {
@@ -250,9 +349,14 @@ export async function waitForSessionTurn(
   while (Date.now() < options.deadlineAt) {
     if (options.signal?.aborted) return result("aborted", { error: "aborted" });
 
+    let ask: ConductorPermissionRequest | undefined;
     const answered = await answerPendingPermissions(client, {
       sessionID: options.sessionID,
       policy: options.policy,
+      gate: options.gate,
+      onAsk: (request) => {
+        ask = request;
+      },
       handled,
       replyAttempts,
       signal: options.signal,
@@ -263,6 +367,8 @@ export async function waitForSessionTurn(
     for (const decision of answered) {
       permissions.push(decision);
       progress = true;
+      // A gate persists its own answers; only the child policy uses this hook.
+      if (options.gate !== undefined) continue;
       try {
         await options.onAnswered?.(decision);
       } catch (error) {
@@ -272,6 +378,13 @@ export async function waitForSessionTurn(
           }`,
         );
       }
+    }
+    if (ask !== undefined) {
+      // The request is still pending on the server: no reply, no turn end.
+      return result("permission-ask", {
+        permission: ask,
+        error: "a shell permission request needs a human answer",
+      });
     }
 
     let messages: MessageLike[];
@@ -393,4 +506,99 @@ export async function waitForSessionTurn(
   }
 
   return result("timeout", { error: "the deadline passed; the turn may still be running" });
+}
+
+/** A conductor prompt plus what the wait after it needs. */
+export interface ConductorFollowUpInput extends FollowUpInput {
+  /** Absolute deadline of the wait. */
+  deadlineAt: number;
+  /** Cost/token snapshot at prompt admission; the wait returns the delta from it. */
+  baseline?: SessionBaseline;
+}
+
+/** The delivery and the waited turn of one conductor prompt. */
+export interface ConductorFollowUpResult {
+  status: "permission-ask" | "completed" | "failed" | "timeout" | "aborted";
+  text?: string;
+  cost?: number;
+  tokens?: TokenUsage;
+  costKnown: boolean;
+  costEstimated: boolean;
+  permissions: PermissionDecision[];
+  /** Set with status "permission-ask": the unanswered request. */
+  permission?: ConductorPermissionRequest;
+  error?: string;
+  promptId?: string;
+  delivered: boolean;
+  deliveryUnknown?: boolean;
+  sessionLost?: boolean;
+  progress: boolean;
+}
+
+/**
+ * Delivers one conductor prompt without waiting for the answer, then waits for
+ * that exact turn with the conduct gate: the gate answers allow/deny, stops on
+ * an ask (status "permission-ask") or rejects it. The delivery keeps the stable
+ * id, so a retry is idempotent.
+ */
+export async function followUpWithConductorPermissions(
+  client: OpenCodeClient,
+  input: ConductorFollowUpInput,
+  gate: ConductorPermissionGate,
+): Promise<ConductorFollowUpResult> {
+  const delivered = await followUp(client, { ...input, wait: false });
+  const deliveryUnknown = delivered.deliveryUnknown === true;
+  if (delivered.status === "failed" && !deliveryUnknown) {
+    return {
+      status: "failed",
+      costKnown: false,
+      costEstimated: false,
+      permissions: [],
+      progress: false,
+      delivered: false,
+      error: delivered.error ?? "the prompt was not delivered",
+      ...(delivered.promptId === undefined ? {} : { promptId: delivered.promptId }),
+    };
+  }
+  const promptId = delivered.promptId ?? input.id;
+  if (promptId === undefined) {
+    return {
+      status: "failed",
+      costKnown: false,
+      costEstimated: false,
+      permissions: [],
+      progress: false,
+      delivered: delivered.delivered === true,
+      ...(deliveryUnknown ? { deliveryUnknown: true } : {}),
+      error: "the delivered prompt has no id: the turn cannot be attributed",
+    };
+  }
+
+  const watched = await waitForSessionTurn(client, {
+    sessionID: input.sessionID,
+    promptId,
+    baseline: input.baseline,
+    model: input.model,
+    deadlineAt: input.deadlineAt,
+    signal: input.signal,
+    httpTimeoutMs: input.httpTimeoutMs,
+    gate,
+  });
+
+  return {
+    status: watched.status === "idle" ? "completed" : watched.status,
+    costKnown: watched.costKnown,
+    costEstimated: watched.costEstimated,
+    permissions: watched.permissions,
+    progress: watched.progress,
+    promptId,
+    delivered: delivered.delivered === true || delivered.status === "queued",
+    ...(deliveryUnknown ? { deliveryUnknown: true } : {}),
+    ...(watched.text === undefined ? {} : { text: watched.text }),
+    ...(watched.cost === undefined ? {} : { cost: watched.cost }),
+    ...(watched.tokens === undefined ? {} : { tokens: watched.tokens }),
+    ...(watched.permission === undefined ? {} : { permission: watched.permission }),
+    ...(watched.error === undefined ? {} : { error: watched.error }),
+    ...(watched.sessionLost === true ? { sessionLost: true } : {}),
+  };
 }

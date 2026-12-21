@@ -25,6 +25,7 @@
   - **Контракт у человека:** `SPEC.md` не пишется агентом; `PLAN.md` меняется
     только `plan_update`; hash-guard останавливает прогон в waiting при
     расхождении.
+    **Amended by [0002](0002-conductor-contract-edit.md).**
   - **Авторизация по сессии:** каждый handler проверяет
     `ctx.sessionID === conductor.sessionID`, потому что тул-поверхность каталога
     видна всем его сессиям.
