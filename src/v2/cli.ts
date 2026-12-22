@@ -74,7 +74,8 @@ import {
   validateRunId,
   type PipelineProgress,
 } from "./pipeline.ts";
-import { generatePlan, planToSteps, validatePlan, type PlanAgent } from "./planner.ts";
+import { parsePlanDocument, validateDagPlan } from "./pipeline-dag.ts";
+import { generatePlan, planToSteps, type PlanAgent } from "./planner.ts";
 import {
   applyPipelineAgents,
   assertPipelineAgentsAvailable,
@@ -124,7 +125,7 @@ import {
   resolveMissionPath,
   type MissionContract,
 } from "./mission.ts";
-import type { ApplyResult, PipelineStepDef, PlanStep, RunState } from "./types.ts";
+import type { ApplyResult, DagPlan, PipelineStepDef, PlanStep, RunState } from "./types.ts";
 import { acquireProjectLock, RunBusyError } from "./lock.ts";
 import {
   buildPruneSnapshot,
@@ -201,6 +202,7 @@ export interface CliOptions {
   teamLead?: string;
   teamRun: boolean;
   teamParallel?: number;
+  dagParallel?: number;
   teamMaxAttempts?: number;
   teamAutoLead: boolean;
   teamMaxRounds?: number;
@@ -265,6 +267,7 @@ Options:
   --approve-mission    Approve the current mission contract and resume an auto run
   --plan-only          Ask the planner for a plan and exit
   --from-plan <file>   Run a plan produced by --plan-only
+  --dag-parallel <n>   Nodes at once for a DAG --from-plan plan (default: 3, max 5)
   --board-from-plan <file>
                         Create the --team-name team's board tasks from a stack plan and exit
   --board              Print the task board and exit (read-only)
@@ -586,6 +589,16 @@ function parseArgs(argv: string[]): CliOptions {
         options.teamParallel = Number(next());
         if (!Number.isInteger(options.teamParallel) || options.teamParallel < 1) {
           throw new CliInputError("--team-parallel must be a positive integer");
+        }
+        break;
+      case "--dag-parallel":
+        options.dagParallel = Number(next());
+        if (
+          !Number.isInteger(options.dagParallel) ||
+          options.dagParallel < 1 ||
+          options.dagParallel > 5
+        ) {
+          throw new CliInputError("--dag-parallel must be an integer between 1 and 5");
         }
         break;
       case "--team-tasks":
@@ -1061,6 +1074,18 @@ function parseArgs(argv: string[]): CliOptions {
     ];
     for (const [present, flag] of together) {
       if (present) throw new CliInputError(`--pipeline stack cannot be combined with ${flag}`);
+    }
+  }
+  // --dag-parallel only applies to a DAG --from-plan run (SPEC D5): a resumed
+  // DAG run keeps the parallel recorded in its checkpoint.
+  if (options.dagParallel !== undefined) {
+    if (options.resume !== undefined) {
+      throw new CliInputError(
+        "--dag-parallel is not valid with --resume (a DAG resume keeps its parallel)",
+      );
+    }
+    if (options.fromPlan === undefined) {
+      throw new CliInputError("--dag-parallel requires --from-plan with a DAG plan");
     }
   }
   return options;
@@ -3337,6 +3362,23 @@ async function main(): Promise<void> {
     );
   }
 
+  // Structural DAG preflight (SPEC A8): a DAG file is validated before the
+  // service is touched, so an invalid graph or a steps+nodes mix costs no
+  // session. A linear plan file passes through untouched and is validated
+  // later against the live agent list.
+  if (options.fromPlan !== undefined) {
+    const raw = readPlanFile(options.fromPlan);
+    if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
+      const doc = raw as { steps?: unknown; nodes?: unknown };
+      if (doc.nodes !== undefined) {
+        if (doc.steps !== undefined) {
+          throw new CliInputError("plan must contain either steps or nodes, not both");
+        }
+        validateDagPlan(raw);
+      }
+    }
+  }
+
   // Service discovery/ensure is bounded and happens before the project lock,
   // so a silent local service cannot leave a live runner holding that lock.
   const openCodeRuntime = await createOpenCodeRuntime(controller.signal);
@@ -3412,9 +3454,12 @@ async function main(): Promise<void> {
 
   let steps: PipelineStepDef[];
   let initialPlan: PlanStep[] | undefined;
+  let dag: DagPlan | undefined;
   if (staticSteps !== undefined) {
     steps = staticSteps;
-  } else if (state?.plan?.length) {
+  } else if (state?.dag === undefined && state?.plan?.length) {
+    // A DAG checkpoint carries its plan under `dag`; runPipeline derives the
+    // steps from `state.dag` itself, so no steps are rebuilt here.
     steps = planToSteps(state.plan);
   } else {
     steps = [];
@@ -3480,15 +3525,34 @@ async function main(): Promise<void> {
 
   if (options.fromPlan) {
     const agents = await loadAgents(client, workDir, { signal: controller.signal });
-    const plan = validatePlan(readPlanFile(options.fromPlan), agents);
-    steps = planToSteps(plan.steps);
-    initialPlan = plan.steps;
-    if (!task) task = plan.goal;
-    preflightCostCap(
-      maxCost,
-      modelExplicit ? [model] : steps.map(modelFor),
-      "from-plan steps",
-    );
+    const document = parsePlanDocument(readPlanFile(options.fromPlan), agents);
+    if (document.kind === "steps") {
+      if (options.dagParallel !== undefined) {
+        throw new CliInputError("--dag-parallel requires a DAG plan (--from-plan with nodes)");
+      }
+      const plan = document.plan;
+      steps = planToSteps(plan.steps);
+      initialPlan = plan.steps;
+      if (!task) task = plan.goal;
+      preflightCostCap(
+        maxCost,
+        modelExplicit ? [model] : steps.map(modelFor),
+        "from-plan steps",
+      );
+    } else {
+      dag = document.plan;
+      steps = [];
+      if (!task) task = dag.goal;
+      preflightCostCap(
+        maxCost,
+        modelExplicit
+          ? [model]
+          : dag.nodes
+              .filter((node) => node.agent !== undefined)
+              .map((node) => modelFor({ id: node.id, agent: node.agent ?? "", task: "" })),
+        "from-plan nodes",
+      );
+    }
   }
 
   const planner =
@@ -3499,6 +3563,7 @@ async function main(): Promise<void> {
   if (
     !state &&
     steps.length === 0 &&
+    !dag &&
     !planner &&
     pipelineName !== "stack" &&
     pipelineName !== "conduct"
@@ -3663,6 +3728,9 @@ async function main(): Promise<void> {
       : await runPipeline({
           steps,
           plan: initialPlan,
+          dag: dag
+            ? { goal: dag.goal, nodes: dag.nodes, parallel: options.dagParallel ?? 3 }
+            : undefined,
           pipeline: pipelineName,
           task,
           runId,

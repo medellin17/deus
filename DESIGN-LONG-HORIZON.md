@@ -438,7 +438,7 @@ Steward — советник **без инструментов**, как авт�
 
 | Слой | Что параллелим | Изоляция | Где живёт | Когда |
 |---|---|---|---|---|
-| **Pipeline DAG** | read-only: recon, options, audit, review | один worktree, только чтение | `plan.json` + `pipeline.ts` | кирпич 2 |
+| **Pipeline DAG** | read-only: recon, options, audit, review | один worktree, только чтение | `plan.json` + `pipeline.ts` | кирпич 2 — закрыт 2026-12-23 (`tasks/2026-12-23-pipeline-dag/`, C25) |
 | **Board DAG** | change-задачи | свой worktree на задачу, serial merge | `board.db` + `team.ts` | кирпич 3 |
 
 Почему не один слой: параллельные change-шаги в одном worktree — это не параллелизм, а генератор конфликтов. Два агента, правящих один файл, всё равно требуют интерфейса, который надо зафиксировать до старта. Такой интерфейс — уже отдельный milestone, а не DAG-узел.
@@ -602,7 +602,7 @@ performance follow-up.
 
 **Риск:** контракт разрастётся до документа на 10 страниц. Лечение: лимит на размер и шаблон.
 
-### 10.3. Кирпич 2. Parallel analyze DAG
+### 10.3. Кирпич 2. Parallel analyze DAG — ЗАКРЫТ 2026-12-23: `tasks/2026-12-23-pipeline-dag/`, инвариант C25
 
 **DoD:**
 

@@ -4,6 +4,14 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { renderFanoutRunSummary } from "./fanout.ts";
+import {
+  dagIsTerminal,
+  dagParentsContext,
+  dagPropagateBlocked,
+  dagSelectWave,
+  planNodeToStep,
+  type DagStatuses,
+} from "./pipeline-dag.ts";
 import { renderPlanFanoutRunSummary } from "./plan-fanout.ts";
 import { applyBaseline, runGate } from "./gate.ts";
 import { isCostKnown, isStepCostKnown, preflightCostCap } from "./pricing.ts";
@@ -20,9 +28,11 @@ import { formatVerdict } from "./verdict.ts";
 import { isWriteStep } from "./workspace.ts";
 import type {
   CheckCommand,
+  DagPlan,
   Executor,
   GateResult,
   PipelineStepDef,
+  PlanNode,
   PlanStep,
   RunState,
   StepExecution,
@@ -32,6 +42,8 @@ export interface RunPipelineOptions {
   steps: PipelineStepDef[];
   /** Plan for a from-plan run; persisted so the run can be resumed. */
   plan?: PlanStep[];
+  /** DAG plan of a parallel fan-out run; `steps` stays empty for it. */
+  dag?: { goal: string; nodes: PlanNode[]; parallel?: number };
   pipeline: string;
   task: string;
   runId: string;
@@ -204,8 +216,9 @@ function formatDuration(ms: number): string {
 }
 
 export function totalCost(state: RunState): number {
+  // A resumed DAG checkpoint stores null in the slots of nodes that never ran.
   const steps = state.steps.reduce(
-    (sum, step) => sum + (step.cost ?? 0) + (step.priorCost ?? 0),
+    (sum, step) => sum + (step?.cost ?? 0) + (step?.priorCost ?? 0),
     0,
   );
   const planner = (state.planner?.cost ?? 0) + (state.planner?.priorCost ?? 0);
@@ -218,7 +231,7 @@ export function isRunCostKnown(state: RunState): boolean {
   // not erase it. New checkpoints still have to prove every component.
   if (state.costKnown === false) return false;
   return (
-    state.steps.every(isStepCostKnown) &&
+    state.steps.every((step) => step == null || isStepCostKnown(step)) &&
     (state.planner === undefined || isStepCostKnown(state.planner)) &&
     (state.apply?.resolution === undefined || isCostKnown(state.apply.resolution))
   );
@@ -256,8 +269,9 @@ export function writeStepArtifact(
   step: PipelineStepDef,
   result: StepExecution,
   suffix = "",
+  baseName = stepFileName(index, step.id).replace(/\.md$/, ""),
 ): void {
-  const base = stepFileName(index, step.id).replace(/\.md$/, "");
+  const base = baseName;
   const name = `${base}${suffix}.md`;
 
   // The unsuffixed file always holds the latest attempt. Before attempt N
@@ -359,7 +373,9 @@ function writePlannerArtifact(runDir: string, result: StepExecution): void {
 }
 
 export function writeRunSummary(runDir: string, state: RunState): void {
-  const latestVerdict = [...state.steps].reverse().find((step) => step.verdict !== undefined);
+  // state.steps is sparse for DAG runs (blocked nodes have no slot), so the
+  // search must skip empty entries.
+  const latestVerdict = [...state.steps].reverse().find((step) => step?.verdict !== undefined);
   const lines: Array<string | undefined> = [
     `# Deus V2 run ${state.runId}`,
     "",
@@ -470,17 +486,34 @@ export function writeRunSummary(runDir: string, state: RunState): void {
   const planFanoutLines = renderPlanFanoutRunSummary(state.stack?.planFanout, state.stack?.lastPlanFanout);
   if (planFanoutLines.length > 0) lines.push("", ...planFanoutLines);
 
-  lines.push(
-    "",
-    "## Steps",
-    "",
-    "| # | Step | Agent | Model | Checks | Verdict | Status | Duration |",
-    "|---|---|---|---|---|---|---|---|",
-    ...state.steps.map(
-      (step, index) =>
-        `| ${index} | [${step.stepId}](${stepFileName(index, step.stepId)}) | ${step.agent} | ${step.model ?? "unknown"} | ${step.gate?.status ?? "—"} | ${step.verdict?.verdict ?? "—"} | ${step.status} | ${formatDuration(step.durationMs)} |`,
-    ),
-  );
+  if (state.dag) {
+    // A DAG run lists every node: id, status, cost and artifact name (SPEC D9).
+    lines.push(
+      "",
+      "## Nodes",
+      "",
+      "| Node | Status | Cost | Artifact |",
+      "|---|---|---|---|",
+      ...state.dag.nodes.map((node) => {
+        const execution = state.steps.find((step) => step?.stepId === node.id);
+        const status = state.nodeStatus?.[node.id] ?? "pending";
+        const cost = execution === undefined ? "—" : formatExecutionCost(execution);
+        return `| ${node.id} | ${status} | ${cost} | \`step-${node.id}.md\` |`;
+      }),
+    );
+  } else {
+    lines.push(
+      "",
+      "## Steps",
+      "",
+      "| # | Step | Agent | Model | Checks | Verdict | Status | Duration |",
+      "|---|---|---|---|---|---|---|---|",
+      ...state.steps.map(
+        (step, index) =>
+          `| ${index} | [${step.stepId}](${stepFileName(index, step.stepId)}) | ${step.agent} | ${step.model ?? "unknown"} | ${step.gate?.status ?? "—"} | ${step.verdict?.verdict ?? "—"} | ${step.status} | ${formatDuration(step.durationMs)} |`,
+      ),
+    );
+  }
 
   fs.writeFileSync(
     path.join(runDir, "run.md"),
@@ -491,7 +524,8 @@ export function writeRunSummary(runDir: string, state: RunState): void {
 
 function validateResume(state: RunState, steps: PipelineStepDef[]): void {
   for (let i = 0; i < state.steps.length; i++) {
-    if (state.steps[i].status !== "succeeded") continue;
+    // DAG checkpoints are sparse (and JSON turns holes into null).
+    if (state.steps[i]?.status !== "succeeded") continue;
     if (steps[i]?.id !== state.steps[i].stepId) {
       throw new Error(
         `cannot resume: pipeline step ${i} changed from "${state.steps[i].stepId}" to "${steps[i]?.id ?? "missing"}"`,
@@ -523,6 +557,19 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
     }
   }
 
+  // A DAG run keeps its plan under `dag`; the linear path never sees it.
+  const dagSource = options.dag ?? options.resume?.dag;
+  if (dagSource) {
+    const planFile = path.join(runDir, "plan.json");
+    if (!fs.existsSync(planFile)) {
+      fs.writeFileSync(
+        planFile,
+        `${JSON.stringify({ goal: dagSource.goal, nodes: dagSource.nodes }, null, 2)}\n`,
+        "utf-8",
+      );
+    }
+  }
+
   const now = new Date().toISOString();
   const state: RunState = options.resume
     ? { ...options.resume, status: "running", error: undefined }
@@ -548,6 +595,14 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
   if (options.resume) {
     state.model = options.model;
     if (options.modelExplicit === true) state.modelExplicit = true;
+  }
+
+  if (dagSource) {
+    state.dag = {
+      goal: dagSource.goal,
+      nodes: dagSource.nodes,
+      parallel: dagSource.parallel ?? 3,
+    };
   }
 
   const finish = (status: RunState["status"], error?: string): PipelineResult => {    state.status = status;
@@ -696,7 +751,11 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
     }
   }
 
-  const steps = state.plan?.length ? planToSteps(state.plan) : options.steps;
+  const steps = state.dag
+    ? state.dag.nodes.map(planNodeToStep)
+    : state.plan?.length
+      ? planToSteps(state.plan)
+      : options.steps;
   if (steps.length === 0) {
     throw new Error("no pipeline steps to run");
   }
@@ -745,7 +804,8 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
 
   let previous = state.planner?.text ?? "";
   for (const step of state.steps) {
-    if (step.status === "succeeded") previous = step.text;
+    // DAG checkpoints are sparse; the iterator yields null for empty slots.
+    if (step?.status === "succeeded") previous = step.text;
   }
 
   saveRunState(runDir, state);
@@ -757,6 +817,8 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
     initialFeedback: string,
     initialPriorCost: number,
     initialPriorCostKnown: boolean,
+    nodeBudget = true,
+    artifactBase = stepFileName(index, step.id).replace(/\.md$/, ""),
   ): Promise<StepExecution> => {
     const gated = step.gate === true && checks.length > 0;
     const maxAttempts = gated ? Math.max(1, options.maxAttempts ?? 2) : 1;
@@ -769,8 +831,9 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
       return totalCost(state) - storedCost + priorCost + (cost ?? 0);
     };
 
+    // `!= null` also covers the null holes of a resumed DAG checkpoint.
     const preExisting =
-      state.steps[index] !== undefined &&
+      state.steps[index] != null &&
       hasWorktreeChanges(state.workDir, state.baseCommit);
     const beforeFingerprint = worktreeFingerprint(state.workDir);
 
@@ -799,7 +862,8 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
         result.error = "run interrupted";
         return result;
       }
-      if (options.maxCost !== undefined) {
+      // A DAG node checks the cap between waves, not inside the node (SPEC D10).
+      if (nodeBudget && options.maxCost !== undefined) {
         const spent = spentWith(result.cost);
         if (!isStepCostKnown(result)) {
           result.status = "failed";
@@ -846,16 +910,18 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
       }
       if (gate.status !== "failed") return result;
 
-      const spent = spentWith(result.cost);
-      if (options.maxCost !== undefined && spent > options.maxCost) {
-        result.status = "failed";
-        result.error = `cost limit exceeded: ~$${spent.toFixed(4)} > $${options.maxCost.toFixed(4)}`;
-        return result;
-      }
-      if (options.maxCost !== undefined && spent >= options.maxCost) {
-        result.status = "failed";
-        result.error = `cost cap reached; not retrying: ~$${spent.toFixed(4)} >= $${options.maxCost.toFixed(4)}`;
-        return result;
+      if (nodeBudget && options.maxCost !== undefined) {
+        const spent = spentWith(result.cost);
+        if (spent > options.maxCost) {
+          result.status = "failed";
+          result.error = `cost limit exceeded: ~$${spent.toFixed(4)} > $${options.maxCost.toFixed(4)}`;
+          return result;
+        }
+        if (spent >= options.maxCost) {
+          result.status = "failed";
+          result.error = `cost cap reached; not retrying: ~$${spent.toFixed(4)} >= $${options.maxCost.toFixed(4)}`;
+          return result;
+        }
       }
 
       if (attempt === maxAttempts) {
@@ -865,7 +931,7 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
       }
 
       state.steps[index] = result;
-      writeStepArtifact(runDir, index, step, result, `-attempt-${attempt}`);
+      writeStepArtifact(runDir, index, step, result, `-attempt-${attempt}`, artifactBase);
       saveRunState(runDir, state);
       priorCost += result.cost ?? 0;
       priorCostKnown = priorCostKnown && result.costKnown === true;
@@ -875,6 +941,172 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
 
     throw new Error("unreachable: step loop ended without a result");
   };
+
+  /**
+   * DAG branch (SPEC D2-D10): waves of parallel analyze nodes up to the cap,
+   * change nodes alone, code joins, fail-closed blocking, resume by node id
+   * and the cost cap between waves. The linear path below stays untouched.
+   */
+  const runDag = async (): Promise<PipelineResult> => {
+    const dag = state.dag;
+    if (!dag) throw new Error("unreachable: dag branch without a dag plan");
+    const plan: DagPlan = { goal: dag.goal, nodes: dag.nodes };
+    const indexOfNode = (id: string): number => dag.nodes.findIndex((node) => node.id === id);
+    const executionOf = (id: string): StepExecution | undefined =>
+      // state.steps is sparse (blocked nodes have no slot) and JSON turns
+      // holes into null, so the lookup must skip empty entries.
+      state.steps.find((step) => step?.stepId === id);
+    const parentTextOf = (node: PlanNode): string =>
+      dagParentsContext(plan, node, (id) => executionOf(id)?.text ?? "");
+
+    let statuses: DagStatuses = { ...(state.nodeStatus ?? {}) };
+    // Resume recomputes everything that is not succeeded: failed and
+    // interrupted run again, blocked is re-derived from the parents (A6).
+    if (options.resume) {
+      for (const node of dag.nodes) {
+        const status = statuses[node.id];
+        if (status !== undefined && status !== "succeeded") delete statuses[node.id];
+      }
+    }
+    state.nodeStatus = statuses;
+
+    for (const node of dag.nodes) {
+      if (statuses[node.id] === "succeeded" && executionOf(node.id)?.status === "succeeded") {
+        const index = indexOfNode(node.id);
+        options.onProgress?.({ type: "step-skip", index, step: steps[index] });
+      }
+    }
+
+    type NodeOutcome = { kind: "done" } | { kind: "waiting"; message: string };
+
+    const runNode = async (node: PlanNode): Promise<NodeOutcome> => {
+      const index = indexOfNode(node.id);
+      const step = steps[index];
+
+      // join:"concat" is a deterministic code node: no session, cost 0 (D2).
+      if (node.join === "concat") {
+        const now = new Date().toISOString();
+        const result: StepExecution = {
+          stepId: node.id,
+          agent: "join",
+          sessionID: "",
+          status: "succeeded",
+          text: parentTextOf(node),
+          transcript: "",
+          cost: 0,
+          costKnown: true,
+          startedAt: now,
+          endedAt: now,
+          durationMs: 0,
+          permissionDecisions: [],
+        };
+        options.onProgress?.({ type: "step-start", index, step });
+        state.steps[index] = result;
+        statuses[node.id] = "succeeded";
+        state.nodeStatus = statuses;
+        writeStepArtifact(runDir, index, step, result, "", `step-${node.id}`);
+        saveRunState(runDir, state);
+        options.onProgress?.({ type: "step-end", index, step, result });
+        return { kind: "done" };
+      }
+
+      // Mission gate before a change node, same check as the linear loop.
+      if (node.mode === "change" && options.mission) {
+        const blockers = findLoadBearingBlockers(options.mission.contract);
+        if (blockers.length > 0) {
+          return {
+            kind: "waiting",
+            message: `mission gate: load-bearing assumptions unverified: ${blockers.join(", ")} (checkpoint before_first_change); сначала правьте статус допущения в mission.json, затем resume с --approve-mission`,
+          };
+        }
+      }
+
+      const existing = executionOf(node.id);
+      const prompt = compileTemplate(step.task, {
+        task: options.task,
+        prev: node.dependsOn.length > 0 ? parentTextOf(node) : (state.planner?.text ?? ""),
+        diff: collectDiff(state.workDir),
+      });
+      const initialFeedback =
+        existing?.status === "failed" && existing.gate?.status === "failed"
+          ? formatGateFeedback(existing.gate)
+          : "";
+      const carriedCost = existing ? (existing.cost ?? 0) + (existing.priorCost ?? 0) : 0;
+      const carriedCostKnown = existing ? isStepCostKnown(existing) : true;
+
+      options.onProgress?.({ type: "step-start", index, step });
+      const result = await runStep(
+        index,
+        step,
+        prompt,
+        initialFeedback,
+        carriedCost,
+        carriedCostKnown,
+        false,
+        `step-${node.id}`,
+      );
+
+      state.steps[index] = result;
+      statuses[node.id] = result.error === "run interrupted" ? "interrupted" : result.status;
+      state.nodeStatus = statuses;
+      options.onProgress?.({ type: "step-end", index, step, result });
+      writeStepArtifact(runDir, index, step, result, "", `step-${node.id}`);
+      saveRunState(runDir, state);
+      return { kind: "done" };
+    };
+
+    for (;;) {
+      if (options.signal?.aborted) return finish("interrupted", "run interrupted");
+      statuses = dagPropagateBlocked(plan, statuses);
+      state.nodeStatus = statuses;
+      if (dagIsTerminal(plan, statuses)) break;
+      const wave = dagSelectWave(plan, statuses, dag.parallel);
+      if (wave.length === 0) break;
+      const outcomes = await Promise.all(wave.map((node) => runNode(node)));
+      saveRunState(runDir, state);
+
+      for (const outcome of outcomes) {
+        if (outcome.kind === "waiting") return finish("waiting", outcome.message);
+      }
+
+      // The cap is enforced between waves, on the finished wave total (D10).
+      if (options.maxCost !== undefined) {
+        if (!isRunCostKnown(state)) {
+          return finish("failed", "cost is unknown; --max-cost cannot be enforced safely");
+        }
+        if (totalCost(state) >= options.maxCost) {
+          return finish(
+            "failed",
+            `cost cap reached after wave: ~$${totalCost(state).toFixed(4)} >= $${options.maxCost.toFixed(4)}`,
+          );
+        }
+      }
+    }
+
+    if (dag.nodes.some((node) => statuses[node.id] === "interrupted")) {
+      return finish("interrupted", "run interrupted");
+    }
+    const failed = dag.nodes
+      .filter((node) => statuses[node.id] === "failed")
+      .map((node) => node.id);
+    const blocked = dag.nodes
+      .filter((node) => statuses[node.id] === "blocked")
+      .map((node) => node.id);
+    if (failed.length > 0 || blocked.length > 0) {
+      const detail = [
+        failed.length > 0 ? `failed: ${failed.join(", ")}` : "",
+        blocked.length > 0 ? `blocked: ${blocked.join(", ")}` : "",
+      ]
+        .filter(Boolean)
+        .join("; ");
+      return finish("failed", `dag nodes — ${detail}`);
+    }
+    return finish("succeeded");
+  };
+
+  if (state.dag) {
+    return runDag();
+  }
 
   for (let index = 0; index < steps.length; index++) {
     const step = steps[index];

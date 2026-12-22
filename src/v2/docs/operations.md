@@ -109,7 +109,7 @@ cap-гейту. `appliedUsageKeys` optional: отсутствие = `[]`; `inval
 ## Ограничения текущего среза
 
 - Планировщик недетерминирован: два запуска на одну задачу дадут разные планы.
-- Нет параллельных шагов и DAG: шаги идут строго по очереди.
+- Параллельные шаги есть только у stack/team-режимов, fan-out и DAG `--from-plan` (read-only fan-out с join — см. [pipelines.md](pipelines.md)); линейные шаги пайплайна идут строго по очереди.
 - Stack-карточка проходит implementing/verifying/closing и внешний
   commit/merge/post-gate/submit/accept; `done` только после passed-гейта.
   Cost идёт через pending/complete ledger и агрегатный cap: жёсткий потолок

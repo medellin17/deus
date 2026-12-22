@@ -123,6 +123,30 @@ export interface PlanStep {
   task: string;
 }
 
+export type DagJoin = "concat" | "synthesize";
+
+export interface PlanNode {
+  /** Stable node id, unique within the plan; used in artifacts and state. */
+  id: string;
+  /** OpenCode agent id. Optional for join:"concat" — that node is code-only. */
+  agent?: string;
+  /** analyze is read-only, change allows edits and commands. */
+  mode: "analyze" | "change";
+  /** Prompt task. Optional for join:"concat"; otherwise non-empty and <=4000 chars. */
+  task?: string;
+  /** Ids of parent nodes; order defines the parent context order. */
+  dependsOn: string[];
+  /** Required when dependsOn has >=2 entries, forbidden when fewer. */
+  join?: DagJoin;
+}
+
+export interface DagPlan {
+  goal: string;
+  nodes: PlanNode[];
+}
+
+export type DagNodeStatus = "pending" | "succeeded" | "failed" | "blocked" | "interrupted";
+
 export type ApplyStatus = "merged" | "branch" | "no-changes" | "skipped";
 
 export interface ApplyResult {
@@ -167,6 +191,10 @@ export interface RunState {
   baseline?: GateResult;
   /** Plan produced by the planner; also used to rebuild steps on resume. */
   plan?: PlanStep[];
+  /** DAG plan of a parallel fan-out run; node ids are the unit of state. */
+  dag?: { goal: string; nodes: PlanNode[]; parallel: number };
+  /** Per-node status keyed by node id; a missing key means pending. */
+  nodeStatus?: Record<string, DagNodeStatus>;
   planner?: StepExecution;
   apply?: ApplyResult;
   createdAt: string;
