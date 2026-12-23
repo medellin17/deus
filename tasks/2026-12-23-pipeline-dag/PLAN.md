@@ -421,3 +421,11 @@ ready analyze; terminal; dagParentsContext порядок/пропуск пус�
   сессия) → C5 → финальный gate/`verifier` по docs → отчёт владельцу.
 - Один писатель в дереве; на карточку — не больше двух попыток (первая + один rework).
 - Коммит/пуш — только по явной команде владельца.
+
+## C8–C11. Follow-up после ревью 2026-12-23 (Status: done)
+
+- C8 (mechanical, done): `src/v2/pipeline.ts`, `src/__tests__/v2/pipeline-dag-run.test.ts` — abort приоритетнее `--max-cost`; равенство cap на финальной волне не валит завершённый прогон; 3 теста.
+- C9 (mechanical, done): `src/v2/pipeline-dag.ts`, `src/__tests__/v2/pipeline-dag.test.ts` — лимит `task ≤ 4000` для `join:"concat"`; 1 тест.
+- C10 (mechanical, done): `src/__tests__/v2/pipeline-dag-run.test.ts` — unit-тест mission-gate в DAG-ветке.
+- C11 (mechanical, done): `SPEC.md` (D5), `STATUS.md`, `BACKLOG.md`, `PLAN.md` — синхронизация после ревью.
+- Проверки: `npm run typecheck` → 0; `npm test` → 0, 2038/2038; `card-gate` C8/C9/C10 PASS.

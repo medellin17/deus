@@ -1069,16 +1069,29 @@ export async function runPipeline(options: RunPipelineOptions): Promise<Pipeline
         if (outcome.kind === "waiting") return finish("waiting", outcome.message);
       }
 
+      if (options.signal?.aborted) return finish("interrupted", "run interrupted");
+
       // The cap is enforced between waves, on the finished wave total (D10).
       if (options.maxCost !== undefined) {
         if (!isRunCostKnown(state)) {
           return finish("failed", "cost is unknown; --max-cost cannot be enforced safely");
         }
-        if (totalCost(state) >= options.maxCost) {
+        const spent = totalCost(state);
+        if (spent > options.maxCost) {
           return finish(
             "failed",
-            `cost cap reached after wave: ~$${totalCost(state).toFixed(4)} >= $${options.maxCost.toFixed(4)}`,
+            `cost cap reached after wave: ~$${spent.toFixed(4)} > $${options.maxCost.toFixed(4)}`,
           );
+        }
+        if (spent >= options.maxCost) {
+          statuses = dagPropagateBlocked(plan, statuses);
+          state.nodeStatus = statuses;
+          if (!dagIsTerminal(plan, statuses)) {
+            return finish(
+              "failed",
+              `cost cap reached after wave: ~$${spent.toFixed(4)} >= $${options.maxCost.toFixed(4)}`,
+            );
+          }
         }
       }
     }

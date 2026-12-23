@@ -318,6 +318,24 @@ void describe("validateDagPlan", () => {
     assert.throws(() => validateDagPlan(doc, AGENTS), /at most 4000 characters/);
   });
 
+  void it("rejects a concat task longer than 4000 chars", () => {
+    const doc = {
+      goal: "concat long task",
+      nodes: [
+        { id: "a", agent: "plan", mode: "analyze", task: "A", dependsOn: [] },
+        { id: "b", agent: "plan", mode: "analyze", task: "B", dependsOn: [] },
+        {
+          id: "merged",
+          mode: "analyze",
+          task: "x".repeat(4001),
+          dependsOn: ["a", "b"],
+          join: "concat",
+        },
+      ],
+    };
+    assert.throws(() => validateDagPlan(doc, AGENTS), /at most 4000 characters/);
+  });
+
   void it("requires a task on a non-concat node", () => {
     const doc = validDagDoc();
     delete doc.nodes[0].task;

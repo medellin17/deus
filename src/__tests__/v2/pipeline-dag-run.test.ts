@@ -13,6 +13,7 @@ import {
   type RunPipelineOptions,
 } from "../../v2/pipeline.ts";
 import { printHumanResult } from "../../v2/cli.ts";
+import { loadMissionContract } from "../../v2/mission.ts";
 import type {
   Executor,
   ExecutorInput,
@@ -142,6 +143,42 @@ const ROOTS_ABCD: PlanNode[] = [
   { id: "c", agent: "c", mode: "analyze", task: "C", dependsOn: ["b"] },
   { id: "d", agent: "d", mode: "analyze", task: "D", dependsOn: [] },
 ];
+
+function missionObj(assumptions: unknown[] = []): Record<string, unknown> {
+  return {
+    schemaVersion: 1,
+    id: "m1",
+    title: "Mission title",
+    goal: "Goal",
+    non_goals: [],
+    invariants: ["invariant one"],
+    acceptance: [{ id: "A1", check: "npm test", evidence: "exit 0" }],
+    assumptions,
+    budgets: { max_cost_usd: 1, max_hours: 1, max_attempts_per_task: 1, max_tasks: 1, max_waves: 1 },
+    decision_rights: { human: ["goal"], agent: ["implementation"] },
+    deviation_policy: { D1: "continue_and_log", D2: "continue_and_log_and_recheck", D3: "checkpoint", D4: "stop" },
+    checkpoints: ["before_first_change"],
+    protected_surfaces: [".git"],
+    workspace: { allow: ["src/**"] },
+  };
+}
+
+function setupMission(dir: string, assumptions: unknown[]) {
+  const missionDir = path.join(dir, ".deus", "missions", "m1");
+  fs.mkdirSync(missionDir, { recursive: true });
+  const filePath = path.join(missionDir, "mission.json");
+  const approvalPath = path.join(missionDir, "mission.approval.json");
+  fs.writeFileSync(filePath, `${JSON.stringify(missionObj(assumptions), null, 2)}\n`, "utf-8");
+  const loaded = loadMissionContract(filePath);
+  const option: NonNullable<RunPipelineOptions["mission"]> = {
+    contract: loaded.contract,
+    hash: loaded.hash,
+    filePath,
+    approvalPath,
+    approve: true,
+  };
+  return { option };
+}
 
 void describe("runPipeline DAG branch", () => {
   void it("runs analyze branches in parallel waves and synthesizes parents", async () => {
@@ -500,5 +537,81 @@ void describe("runPipeline DAG branch", () => {
     );
     assert.equal(capped.state.status, "failed");
     assert.match(capped.state.error ?? "", /cost is unknown/);
+  });
+
+  void it("aborts as interrupted even when max cost is reached", async () => {
+    const nodes: PlanNode[] = [
+      { id: "slow", agent: "a", mode: "analyze", task: "A", dependsOn: [] },
+    ];
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20);
+    const executor = new TrackingExecutor(async (input) => {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      return ok(input, "done", 0.2);
+    });
+    const options = dagOptions(nodes, executor, { maxCost: 0.1, signal: controller.signal });
+
+    try {
+      const result = await runPipeline(options);
+
+      assert.equal(result.state.status, "interrupted");
+      assert.equal(result.state.error, "run interrupted");
+      assert.equal(result.state.nodeStatus?.slow, "interrupted");
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  void it("keeps a finished run successful when cost equals the cap", async () => {
+    const nodes: PlanNode[] = [
+      { id: "a", agent: "a", mode: "analyze", task: "A", dependsOn: [] },
+    ];
+    const executor = new TrackingExecutor((input) => ok(input, "done", 0.5));
+    const options = dagOptions(nodes, executor, { maxCost: 0.5 });
+
+    const result = await runPipeline(options);
+
+    assert.equal(result.state.status, "succeeded");
+    assert.equal(result.state.cost, 0.5);
+  });
+
+  void it("stops before the next wave when cost equals the cap", async () => {
+    const nodes: PlanNode[] = [
+      { id: "a", agent: "a", mode: "analyze", task: "A", dependsOn: [] },
+      { id: "b", agent: "b", mode: "analyze", task: "B", dependsOn: ["a"] },
+    ];
+    const executor = new TrackingExecutor((input) => ok(input, "done", 0.5));
+    const options = dagOptions(nodes, executor, { maxCost: 0.5 });
+
+    const result = await runPipeline(options);
+
+    assert.equal(result.state.status, "failed");
+    assert.match(result.state.error ?? "", /cost cap reached after wave/);
+    assert.deepEqual(executor.calls, ["a"]);
+  });
+
+  void it("waits on the mission gate before a DAG change node after analyze", async () => {
+    const nodes: PlanNode[] = [
+      { id: "recon", agent: "a", mode: "analyze", task: "look", dependsOn: [] },
+      { id: "fix", agent: "f", mode: "change", task: "change code", dependsOn: ["recon"] },
+      { id: "review", agent: "v", mode: "analyze", task: "review", dependsOn: ["fix"] },
+    ];
+    const executor = new TrackingExecutor((input) => {
+      if (input.step.id === "fix") fs.writeFileSync(path.join(input.workDir, "changed.txt"), "1");
+      return ok(input, `out-${input.step.id}`);
+    });
+    const base = dagOptions(nodes, executor);
+    const mission = setupMission(base.projectDir, [
+      { id: "S1", text: "t", status: "unverified", load_bearing: true, evidence: null },
+    ]);
+    const result = await runPipeline({ ...base, mission: mission.option });
+
+    assert.equal(result.state.status, "waiting");
+    assert.deepEqual(executor.calls, ["recon"]);
+    assert.match(result.state.error ?? "", /S1/);
+    assert.match(result.state.error ?? "", /before_first_change/);
+    assert.equal(result.state.nodeStatus?.recon, "succeeded");
+    assert.notEqual(result.state.nodeStatus?.fix, "succeeded");
+    assert.equal(fs.existsSync(path.join(base.projectDir, "changed.txt")), false);
   });
 });

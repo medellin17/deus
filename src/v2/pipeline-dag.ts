@@ -195,13 +195,11 @@ export function validateDagPlan(value: unknown, agents?: PlanAgent[]): DagPlan {
       if (typeof raw.task !== "string") {
         throw new Error(`${where}.task must be a string`);
       }
-      if (join !== "concat") {
-        if (raw.task.trim().length === 0) {
-          throw new Error(`${where}.task must be a non-empty string`);
-        }
-        if (raw.task.length > MAX_TASK_CHARS) {
-          throw new Error(`${where}.task must be at most ${MAX_TASK_CHARS} characters`);
-        }
+      if (raw.task.length > MAX_TASK_CHARS) {
+        throw new Error(`${where}.task must be at most ${MAX_TASK_CHARS} characters`);
+      }
+      if (join !== "concat" && raw.task.trim().length === 0) {
+        throw new Error(`${where}.task must be a non-empty string`);
       }
       task = raw.task.trim();
     } else if (join !== "concat") {
