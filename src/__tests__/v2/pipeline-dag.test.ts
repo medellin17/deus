@@ -181,6 +181,18 @@ void describe("validateDagPlan", () => {
     assert.throws(() => validateDagPlan(doc, AGENTS), /must not contain the node itself/);
   });
 
+  void it("rejects duplicate ids in dependsOn", () => {
+    const doc = {
+      goal: "duplicate deps",
+      nodes: [
+        { id: "a", agent: "plan", mode: "analyze", task: "a", dependsOn: [] },
+        { id: "b", agent: "plan", mode: "analyze", task: "b", dependsOn: [] },
+        { id: "c", agent: "plan", mode: "analyze", task: "c", dependsOn: ["a", "a"] },
+      ],
+    };
+    assert.throws(() => validateDagPlan(doc, AGENTS), /dependsOn must not contain duplicate ids/);
+  });
+
   void it("rejects a dependency cycle", () => {
     const doc = {
       goal: "cycle",
@@ -240,6 +252,29 @@ void describe("validateDagPlan", () => {
       ],
     };
     assert.throws(() => validateDagPlan(doc, AGENTS), /only allowed for mode "analyze"/);
+  });
+
+  void it("rejects synthesize join on a change node", () => {
+    const doc = {
+      goal: "synthesize on change",
+      nodes: [
+        { id: "a", agent: "plan", mode: "analyze", task: "a", dependsOn: [] },
+        { id: "b", agent: "plan", mode: "analyze", task: "b", dependsOn: [] },
+        {
+          id: "c",
+          agent: "build",
+          mode: "change",
+          task: "c",
+          dependsOn: ["a", "b"],
+          join: "synthesize",
+        },
+        { id: "review", agent: "Reviewer", mode: "analyze", task: "review", dependsOn: ["c"] },
+      ],
+    };
+    assert.throws(
+      () => validateDagPlan(doc, AGENTS),
+      /join "synthesize" is only allowed for mode "analyze"/,
+    );
   });
 
   void it("rejects more than 16 nodes", () => {

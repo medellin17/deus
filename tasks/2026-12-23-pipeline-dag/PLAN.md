@@ -95,7 +95,8 @@ Fail-closed контракт DAG-плана до любых сессий (A1, A8
      (Kahn или DFS; ошибка называет узел);
    - `join`: если есть — только `concat|synthesize`; `dependsOn.length >= 2` без `join` →
      ошибка «multi-parent node needs join»; `join` при `dependsOn.length < 2` → ошибка;
-     `join:"concat"` допускается только при `mode:"analyze"`;
+     `join` (и `concat`, и `synthesize`) допускается только при `mode:"analyze"`;
+   - `dependsOn` без повторяющихся id (дубль → ошибка валидации);
    - `agent`: для `join:"concat"` необязателен (если задан — строка); для остальных
      обязателен (непустая строка); если `agents` передан — имя ищется без учёта регистра
      (как в `validatePlan`) и нормализуется к каноническому, иначе ошибка со списком
@@ -305,7 +306,7 @@ ready analyze; terminal; dagParentsContext порядок/пропуск пус�
 
 - Type: mechanical
 - Status: done
-- Files: invariants/pipelines.md, src/v2/docs/pipelines.md, DESIGN-LONG-HORIZON.md, INDEX.md, BACKLOG.md, STATUS.md, tasks/2026-12-23-pipeline-dag/, knowledge/patterns.md (если урок уместен)
+- Files: invariants/pipelines.md, src/v2/docs/pipelines.md, src/v2/docs/operations.md, DESIGN-LONG-HORIZON.md, INDEX.md, BACKLOG.md, STATUS.md, tasks/2026-12-23-pipeline-dag/, knowledge/patterns.md (если урок уместен)
 - Read: invariants/pipelines.md; src/v2/docs/pipelines.md; DESIGN-LONG-HORIZON.md:605-616; INDEX.md §Задачи; BACKLOG.md
 
 ### Зачем?
@@ -335,6 +336,69 @@ ready analyze; terminal; dagParentsContext порядок/пропуск пус�
 ### Как проверить?
 `npm run typecheck && npm test` → exit 0; проверка grep: инвариант упоминает новые тесты;
 `git status` — только ожидаемые файлы.
+
+## C6. Follow-up после ревью 53591c7: null-safe CLI-сводка, валидация, preflight
+
+- Type: mechanical
+- Status: done
+- Files: src/v2/cli.ts, src/v2/pipeline-dag.ts, src/__tests__/v2/pipeline-dag.test.ts, src/__tests__/v2/cli-pipeline-dag.test.ts, src/__tests__/v2/pipeline-dag-run.test.ts, tasks/2026-12-23-pipeline-dag/PLAN.md
+- Read: `.context/deus-review-53591c7/final-review.md`; src/v2/cli.ts:1322-1419,3360-3390,3525-3556; src/v2/pipeline-dag.ts:70-260; src/__tests__/v2/cli-pipeline-dag.test.ts; src/__tests__/v2/pipeline-dag.test.ts; src/__tests__/v2/pipeline-dag-run.test.ts
+
+### Зачем?
+Закрыть Major (падение `printHumanResult` на resumed DAG state с `null`-слотами) и Minor валидации/preflight из ревью коммита 53591c7: дубли `dependsOn`, `join` у `change`, preflight neither steps/nodes и `--dag-parallel` с linear steps до сервиса.
+
+### Что?
+1. `src/v2/cli.ts:1415`: `state.steps.flatMap((step) => step.gate?.warnings ?? [])` → `state.steps.flatMap((step) => step?.gate?.warnings ?? [])`.
+2. `src/v2/pipeline-dag.ts` (после проверки self-зависимости):
+   - дубли id в `dependsOn`: `new Set(dependsOn).size !== dependsOn.length` → `throw new Error(`${where}.dependsOn must not contain duplicate ids`)`;
+   - `join` у `change`: существующую ошибку для `concat` (`join "concat" is only allowed for mode "analyze"`) сохранить; добавить для `synthesize`: при `join === "synthesize" && raw.mode !== "analyze"` → `throw new Error(`${where}.join "synthesize" is only allowed for mode "analyze"`)`.
+3. `src/v2/cli.ts`, structural preflight в `if (options.fromPlan !== undefined)` (сейчас ~3365-3385): для объекта-плана до `createOpenCodeRuntime`:
+   - оба `steps`+`nodes` → прежняя `CliInputError("plan must contain either steps or nodes, not both")`;
+   - `nodes` есть → `validateDagPlan(raw)` (как сейчас);
+   - ни `steps`, ни `nodes` → `CliInputError("plan must contain either steps or nodes")`;
+   - `steps` есть и `options.dagParallel !== undefined` → `CliInputError("--dag-parallel requires a DAG plan (--from-plan with nodes)")`.
+   Линейный `--from-plan` без `dagParallel` и остальное поведение не менять; поздние guard'ы оставить.
+4. Тесты:
+   - `pipeline-dag.test.ts`: негативный кейс `dependsOn: ["a","a"]` → `/dependsOn must not contain duplicate ids/`; кейс `change` + `join:"synthesize"` (2 родителя) → `/join "synthesize" is only allowed for mode "analyze"/`; существующий тест concat+change остаётся зелёным.
+   - `cli-pipeline-dag.test.ts`: `{goal}` без `steps`/`nodes` через `--from-plan` → exit 1, `/plan must contain either steps or nodes/`, `assertNoService`; в тесте `--dag-parallel` на linear steps добавить `assertNoService(result.stderr)`.
+   - `pipeline-dag-run.test.ts`: в тесте fail-closed (blocks descendants) после прогона загрузить состояние через `loadRunState(projectDir, runId)` (JSON превратит дыры в `null`) и вызвать `printHumanResult` (импорт из `../../v2/cli.ts`) с перехватом `console.error` → не должно бросать, в выводе есть `error:`. Плюс проверить, что в тесте волн `executor.inputs.every((input) => input.timeoutMs === timeoutMs)` (например 1000).
+5. Не менять прочие файлы и поведение; отчёт вернуть списком правок и команд.
+
+### Зависимости и деградация
+Независима от C1–C5. Откат: `git checkout HEAD -- <изменённые файлы>`.
+
+### Как проверить?
+`npm run typecheck && node --import tsx --test src/__tests__/v2/pipeline-dag.test.ts src/__tests__/v2/pipeline-dag-run.test.ts src/__tests__/v2/cli-pipeline-dag.test.ts` → exit 0.
+
+## C7. Синк инвариантов, сводных карт и STATUS после C6
+
+- Type: mechanical
+- Status: done
+- Files: invariants/pipelines.md, SYSTEM_INVARIANTS.md, src/v2/README.md, src/v2/docs/pipelines.md, tasks/2026-12-23-pipeline-dag/STATUS.md, tasks/2026-12-23-pipeline-dag/PLAN.md
+- Read: PLAN.md C5/C6; `.context/deus-review-53591c7/final-review.md`; `.context/deus-review-53591c7/c6-verification.md` (или `/mnt/disk-e/vibecoding/.context/deus-review-53591c7/c6-verification.md`); текущие invariants/pipelines.md:53-75; src/v2/docs/pipelines.md:205-235; SYSTEM_INVARIANTS.md:10-16; src/v2/README.md:99-105; STATUS.md
+
+### Зачем?
+Закрыть доковый дрейф из ревью 53591c7 (Minor 1/4) и отразить C6 в инвариантах/доках/STATUS: C25 и pipelines.md должны описывать отклонение дублей `dependsOn`, `join` только у `analyze` (включая synthesize) и preflight `neither steps/nodes` / `--dag-parallel` с linear steps до сервиса; сводные карты — знать про C25/DAG.
+
+### Что?
+1. `invariants/pipelines.md` (C25, первая **Rule**): заменить «`join:"concat"` only for `mode:"analyze"`» на «`join` (both `concat` and `synthesize`) only for `mode:"analyze"`»; добавить «no duplicate/unknown `dependsOn`»; в **Check** можно оставить существующее, но правило должно упоминать `duplicate ids` (слово `duplicate` обязательно). Не менять остальные C-инварианты.
+2. `SYSTEM_INVARIANTS.md:13` строка Pipelines: дописать `, C25 DAG fan-out/resume` (слово `C25` обязательно).
+3. `src/v2/README.md:103`: в строке `pipelines.md` добавить упоминание DAG (`--from-plan` с `nodes`, `--dag-parallel`) — слово `DAG` обязательно.
+4. `src/v2/docs/pipelines.md` (раздел про DAG, ~211-218): в список ошибок валидации добавить «дубли `dependsOn`» и «`join` допустим только у `analyze`-узла (оба вида; у `change` — ошибка)»; отметить, что документ без `steps`/`nodes` и `--dag-parallel` с линейным планом отклоняются до сервиса. Остальной текст не переписывать.
+5. `tasks/2026-12-23-pipeline-dag/STATUS.md`:
+   - шапка: `status: done (verified; base commit 53591c7; follow-up C6/C7 uncommitted — no owner commit command)`;
+   - в «Итог» добавить пункт про C6: null-safe `printHumanResult` на resumed DAG state, отклонение дублей `dependsOn` и `join` у `change`, preflight `neither steps/nodes`/`--dag-parallel` до сервиса; C7 — синк доков/инвариантов;
+   - таблица Evidence: A1 дополнить C6-кейсами (дубли `dependsOn`, `synthesize` у change) без выдуманных чисел; A2 уточнить «каждый вход executor получает `timeoutMs` (unit-проверка)»; A9 заменить на `npm run typecheck` → 0, `npm test` → 0, `2033/2033` (verifier C6); A10 дополнить C6/C7;
+   - «Gate и verifier»: добавить `card-gate C6: PASS (.context/card-gate-C6.log)`, `verifier C6: VERDICT pass` + путь к `c6-verification.md` (см. актуальный путь выше); C7 gate отметить после проверки;
+   - «Артефакты»: заменить «Коммит не делался» на «Коммит 53591c7 (brick 2); follow-up C6/C7 не закоммичены (нет команды владельца)»; отчёты ревью — `.context/deus-review-53591c7/` (если путь вне проекта, написать `vibecoding/.context/deus-review-53591c7/`).
+   Сохранить честные остаточные риски (живой LLM-прогон, mission-gate без unit-теста, cosmetic run.md blocked artifact).
+6. В `PLAN.md` C7: поставить `Status: done` (C6 уже done). Других правок плана нет.
+
+### Зависимости и деградация
+Нужны C6 и его verifier pass. Откат: `git checkout HEAD -- invariants/pipelines.md SYSTEM_INVARIANTS.md src/v2/README.md src/v2/docs/pipelines.md tasks/2026-12-23-pipeline-dag/STATUS.md` (PLAN/SPEC не откатывать).
+
+### Как проверить?
+`grep -q "C25" SYSTEM_INVARIANTS.md && grep -q "DAG" src/v2/README.md && grep -q "duplicate" invariants/pipelines.md && grep -q "дубли" src/v2/docs/pipelines.md && git diff --check` → exit 0.
 
 ## Покрытие acceptance
 

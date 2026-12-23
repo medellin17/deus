@@ -140,6 +140,10 @@ export function validateDagPlan(value: unknown, agents?: PlanAgent[]): DagPlan {
       throw new Error(`${where}.dependsOn must not contain the node itself`);
     }
 
+    if (new Set(dependsOn).size !== dependsOn.length) {
+      throw new Error(`${where}.dependsOn must not contain duplicate ids`);
+    }
+
     let join: DagJoin | undefined;
     if (raw.join === "concat" || raw.join === "synthesize") {
       join = raw.join;
@@ -153,6 +157,9 @@ export function validateDagPlan(value: unknown, agents?: PlanAgent[]): DagPlan {
       }
       if (join === "concat" && raw.mode !== "analyze") {
         throw new Error(`${where}.join "concat" is only allowed for mode "analyze"`);
+      }
+      if (join === "synthesize" && raw.mode !== "analyze") {
+        throw new Error(`${where}.join "synthesize" is only allowed for mode "analyze"`);
       }
     } else if (dependsOn.length >= 2) {
       throw new Error(`${where}: multi-parent node needs join`);

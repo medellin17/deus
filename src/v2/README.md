@@ -100,7 +100,7 @@ deus --cwd /path/to/project --prune --older-than 30d --prune-token <токен �
 [INDEX.md](../../INDEX.md).
 
 - [config.md](docs/config.md) — `deus.json`: модель, `stepModels`, `pipelineAgents`, `fanout`, `checks`, policy.
-- [pipelines.md](docs/pipelines.md) — пайплайны, stack pipeline, планировщик, миссия auto-прогона (`--mission`/`--approve-mission`, exit 2/`waiting`), gate, apply, resume, worktree.
+- [pipelines.md](docs/pipelines.md) — пайплайны, stack pipeline, планировщик, миссия auto-прогона (`--mission`/`--approve-mission`, exit 2/`waiting`), gate, apply, resume, worktree, DAG (`--from-plan` с `nodes`, `--dag-parallel`).
 - [fanout.md](docs/fanout.md) — Fan-out режимы A, B и C1: config, раскладка/fan-in (A), кандидаты/судья/выбор (режим B), adapter план → доска (C1), артефакты.
 - [permissions.md](docs/permissions.md) — permission-политика и границы (не песочница).
 - [agents.md](docs/agents.md) — реестр агентов, `workspace`, `budget`, пять ролей stack.

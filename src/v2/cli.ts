@@ -1412,7 +1412,7 @@ export function printHumanResult(
   if (state.apply) printApply(state.apply);
   const warnings = [
     ...(state.baseline?.warnings ?? []),
-    ...state.steps.flatMap((step) => step.gate?.warnings ?? []),
+    ...state.steps.flatMap((step) => step?.gate?.warnings ?? []),
   ];
   for (const warning of [...new Set(warnings)]) log(`warning:  ${warning}`);
   if (state.error) log(`error:    ${state.error}`);
@@ -3362,19 +3362,24 @@ async function main(): Promise<void> {
     );
   }
 
-  // Structural DAG preflight (SPEC A8): a DAG file is validated before the
-  // service is touched, so an invalid graph or a steps+nodes mix costs no
-  // session. A linear plan file passes through untouched and is validated
-  // later against the live agent list.
+  // Structural DAG preflight (SPEC A8): a plan document is validated before the
+  // service is touched, so an invalid graph, a steps+nodes mix, a document with
+  // neither shape or a --dag-parallel on a linear plan costs no session. A linear
+  // plan file passes through untouched and is validated later against the live
+  // agent list.
   if (options.fromPlan !== undefined) {
     const raw = readPlanFile(options.fromPlan);
     if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
       const doc = raw as { steps?: unknown; nodes?: unknown };
+      if (doc.nodes !== undefined && doc.steps !== undefined) {
+        throw new CliInputError("plan must contain either steps or nodes, not both");
+      }
       if (doc.nodes !== undefined) {
-        if (doc.steps !== undefined) {
-          throw new CliInputError("plan must contain either steps or nodes, not both");
-        }
         validateDagPlan(raw);
+      } else if (doc.steps === undefined) {
+        throw new CliInputError("plan must contain either steps or nodes");
+      } else if (options.dagParallel !== undefined) {
+        throw new CliInputError("--dag-parallel requires a DAG plan (--from-plan with nodes)");
       }
     }
   }

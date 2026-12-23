@@ -12,6 +12,7 @@ import {
   type PipelineProgress,
   type RunPipelineOptions,
 } from "../../v2/pipeline.ts";
+import { printHumanResult } from "../../v2/cli.ts";
 import type {
   Executor,
   ExecutorInput,
@@ -209,6 +210,11 @@ void describe("runPipeline DAG branch", () => {
     const persisted = loadRunState(options.projectDir, options.runId);
     assert.equal(persisted.dag?.parallel, 3);
     assert.equal(persisted.dag?.nodes.length, 5);
+    // Каждый вызов получает таймаут прогона: per-node таймаутов в DAG нет.
+    assert.ok(
+      executor.inputs.every((input) => input.timeoutMs === options.timeoutMs),
+      `every node call must carry the run timeoutMs (${options.timeoutMs})`,
+    );
     assert.deepEqual(
       Object.keys(persisted.nodeStatus ?? {}).sort(),
       ["recon-a", "recon-b", "recon-c", "recon-d", "synth"],
@@ -351,6 +357,24 @@ void describe("runPipeline DAG branch", () => {
     assert.ok(
       !fs.existsSync(path.join(runDirFor(options.projectDir, options.runId), "step-c.md")),
     );
+
+    // Resume-путь: JSON превращает невыполненные слоты в null, и сводка
+    // обязана напечатать error, а не упасть на step.gate.
+    const persisted = loadRunState(options.projectDir, options.runId);
+    const lines: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    };
+    try {
+      printHumanResult({
+        runDir: runDirFor(options.projectDir, options.runId),
+        state: persisted,
+      });
+    } finally {
+      console.error = originalError;
+    }
+    assert.match(lines.join("\n"), /error:/);
   });
 
   void it("resumes by node id: skips succeeded, repeats failed, unblocks after parent", async () => {

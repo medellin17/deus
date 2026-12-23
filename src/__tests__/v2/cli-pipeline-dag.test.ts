@@ -98,6 +98,16 @@ void describe("DAG --from-plan CLI preflight", () => {
     assert.match(result.stderr, /plan must contain either steps or nodes, not both/);
     assertNoService(result.stderr);
   });
+  void it("rejects a plan with neither steps nor nodes before the service", () => {
+    const dir = tempDir();
+    const plan = writePlan(dir, { goal: "Ship a thing" });
+
+    const result = cli(["--cwd", dir, "--from-plan", plan, "--no-worktree", "task"]);
+
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /plan must contain either steps or nodes/);
+    assertNoService(result.stderr);
+  });
 });
 
 void describe("--dag-parallel CLI guards", () => {
@@ -141,6 +151,7 @@ void describe("--dag-parallel CLI guards", () => {
 
     assert.equal(result.code, 1);
     assert.match(result.stderr, /--dag-parallel requires a DAG plan/);
+    assertNoService(result.stderr);
   });
 });
 
