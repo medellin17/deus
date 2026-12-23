@@ -23,6 +23,7 @@ import type { OpenCodeClient } from "../../v2/client.ts";
 import { RunBusyError } from "../../v2/lock.ts";
 import { resolveStepModel, PROFILE_MODELS } from "../../v2/model.ts";
 import { preflightCostCap } from "../../v2/pricing.ts";
+import { shortRunId } from "../../v2/peer-context.ts";
 import {
   applyPriorLedgers,
   assertStackAvailability,
@@ -7053,5 +7054,555 @@ void describe("C2 required cardStack.modelFor", () => {
     assert.equal(board.events({ taskId }).length, eventsBefore, "no board mutation");
     assert.equal(calls.length, 0, "no session starts");
     assert.equal(fs.existsSync(cardDirFor(repo, "run-c2missing", taskId)), false);
+  });
+});
+
+void describe("team peer context", () => {
+  /** A sibling branch of the run: one commit on top of the current HEAD. */
+  function siblingBranch(repo: string, sibId: string, runId: string): string {
+    const branch = `deus/t-${sibId}-a1-${shortRunId(runId)}`;
+    const main = git(repo, "symbolic-ref", "--short", "HEAD");
+    git(repo, "checkout", "-qb", branch);
+    fs.writeFileSync(path.join(repo, "sibling.txt"), "sibling work\n", "utf-8");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-qm", "sibling finds the shared trap");
+    git(repo, "checkout", "-q", main);
+    return branch;
+  }
+
+  /** Every file under `dir` (outside `.git`) that carries the peer header. */
+  function peerTextFiles(dir: string): string[] {
+    const found: string[] = [];
+    const walk = (current: string): void => {
+      for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+        const full = path.join(current, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name !== ".git") walk(full);
+        } else if (fs.readFileSync(full, "utf-8").includes("Соседние ветки этого прогона")) {
+          found.push(full);
+        }
+      }
+    };
+    walk(dir);
+    return found;
+  }
+
+  void it("keeps the off prompt byte-identical and anchored to the base format", async () => {
+    const run = async (extra: { peerContext?: "off" }) => {
+      const repo = makeRepo();
+      const { board, teamId } = makeBoard(repo);
+      const taskId = addTask(board, teamId, "minimal");
+      const fake = fakeExecutor({
+        run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+      });
+      const result = await runCodingTeam({} as OpenCodeClient, board, {
+        ...teamOptions(repo, teamId, "run-peeroff", fake.executor),
+        ...extra,
+      });
+      const messages = board.events({ taskId }).filter((event) => event.type === "task/message").length;
+      board.close();
+      return { result, prompt: fake.prompts[0], messages };
+    };
+
+    const explicit = await run({ peerContext: "off" });
+    const implicit = await run({});
+
+    assert.equal(explicit.result.merged, 1, explicit.result.tasks[0]?.reason ?? "");
+    assert.equal(implicit.result.merged, 1, implicit.result.tasks[0]?.reason ?? "");
+    assert.equal(explicit.prompt, implicit.prompt, "`off` must not change the prompt");
+    assert.doesNotMatch(explicit.prompt, /Соседние ветки этого прогона/);
+    assert.equal(explicit.messages, 0, "off writes no runner note");
+
+    // Anchor: the exact base prompt of a minimal card (no notes, no diff).
+    assert.equal(
+      explicit.prompt,
+      [
+        "Ты работаешь в отдельном git worktree этой задачи.",
+        "",
+        "Задача: minimal",
+        "",
+        "Цель: goal for minimal",
+        "",
+        "Правила:",
+        "- меняй файлы только в этом каталоге;",
+        "- не делай git commit, merge, rebase или push: коммит и слияние выполнит раннер;",
+        "- не трогай `.deus/**`;",
+        "- в конце перечисли изменённые файлы и что проверил.",
+      ].join("\n"),
+    );
+  });
+
+  void it("injects the neighbor summary into the worker prompt", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const selfId = addTask(board, teamId, "self work");
+    const sibId = addTask(board, teamId, "sib work");
+
+    const runId = "run-peersummary";
+    const branch = siblingBranch(repo, sibId, runId);
+    board.addMessage(sibId, "runner", "sib found the shared trap in store.mjs");
+
+    // A branch of another run and a card of another team must not leak in.
+    git(repo, "branch", `deus/t-${sibId}-a1-${shortRunId("run-other")}`);
+    const other = board.createTeam({ name: "peer-other", goal: "other team", leadAgent: "build" });
+    const otherTaskId = addTask(board, other.teamId, "other team work");
+    git(repo, "branch", `deus/t-${otherTaskId}-a1-${shortRunId(runId)}`);
+
+    const fake = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "self.txt"), "self\n", "utf-8"),
+    });
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fake.executor),
+      taskIds: [selfId],
+      peerContext: "summary",
+    });
+
+    assert.equal(result.merged, 1, result.tasks[0]?.reason ?? "");
+    const prompt = fake.prompts[0];
+    assert.match(prompt, /Соседние ветки этого прогона/);
+    assert.match(prompt, /Правила кооперации с соседями/);
+    assert.match(prompt, /share early/);
+    assert.match(prompt, /verify independently/);
+    assert.match(prompt, /avoid blind agreement/);
+    assert.ok(prompt.includes(sibId), "the neighbor card id is shown");
+    assert.ok(prompt.includes(branch), "the neighbor branch is shown");
+    assert.match(prompt, /sibling finds the shared trap/, "the neighbor commit is shown");
+    assert.match(prompt, /1 file changed/, "the diffstat shortstat is shown");
+    assert.match(prompt, /sib found the shared trap in store\.mjs/, "the neighbor note is shown");
+    assert.ok(
+      !prompt.includes(`deus/t-${otherTaskId}-a1-${shortRunId(runId)}`),
+      "another team's branch leaks not",
+    );
+    assert.ok(
+      !prompt.includes(`deus/t-${sibId}-a1-${shortRunId("run-other")}`),
+      "another run's branch leaks not",
+    );
+    board.close();
+  });
+
+  void it("injects the richer neighbor snapshot in full mode", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const selfId = addTask(board, teamId, "self work");
+    const sibId = addTask(board, teamId, "sib work");
+
+    const runId = "run-peerfull";
+    const branch = siblingBranch(repo, sibId, runId);
+    // A second commit so full mode shows more than one commit.
+    const main = git(repo, "symbolic-ref", "--short", "HEAD");
+    git(repo, "checkout", "-q", branch);
+    fs.writeFileSync(path.join(repo, "sibling2.txt"), "sib2\n", "utf-8");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-qm", "sibling second commit");
+    git(repo, "checkout", "-q", main);
+
+    board.addMessage(sibId, "runner", "older note");
+    board.addMessage(sibId, "runner", "newer note");
+
+    const fake = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "self.txt"), "self\n", "utf-8"),
+    });
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, fake.executor),
+      taskIds: [selfId],
+      peerContext: "full",
+    });
+
+    assert.equal(result.merged, 1, result.tasks[0]?.reason ?? "");
+    const prompt = fake.prompts[0];
+    assert.match(prompt, /Соседние ветки этого прогона/);
+    assert.match(prompt, /коммиты: /, "full lists the commits");
+    assert.match(prompt, /sibling second commit/);
+    assert.match(prompt, /sibling finds the shared trap/);
+    assert.match(prompt, /diffstat: /, "full keeps the diffstat");
+    assert.ok(prompt.includes("sibling.txt"), "the per-file diffstat line is shown");
+    assert.match(prompt, /заметки: /, "full lists the notes");
+    assert.match(prompt, /«older note»/);
+    assert.match(prompt, /«newer note»/);
+    assert.ok(prompt.includes(branch), "the neighbor branch is shown");
+    board.close();
+  });
+
+  void it("shows prior-attempt neighbors on resume and does not rerun the finished one", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const selfId = addTask(board, teamId, "self work");
+    const sibId = addTask(board, teamId, "sib work");
+
+    const runId = "run-peerresume";
+    const branch = `deus/t-${sibId}-a1-${shortRunId(runId)}`;
+
+    // The first launch of this run finishes only the sibling and keeps its
+    // branch and worktree.
+    const first = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "sibling.txt"), "sib\n", "utf-8"),
+    });
+    const firstResult = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, first.executor),
+      taskIds: [sibId],
+      keepWorktrees: true,
+    });
+    assert.equal(firstResult.merged, 1, firstResult.tasks[0]?.reason ?? "");
+    assert.equal(first.calls.length, 1);
+    assert.equal(board.getTask(sibId)?.status, "done");
+    assert.ok(
+      git(repo, "branch", "--list", `deus/t-${sibId}-*`).includes(branch),
+      "the finished sibling keeps its branch",
+    );
+
+    // The runner posts the sibling result before the resume.
+    board.addMessage(sibId, "runner", "sib posted its finding");
+
+    // The resume continues the same run: the finished sibling is not rerun,
+    // and the new prompt is rebuilt from the current branches and notes.
+    const second = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "self.txt"), "self\n", "utf-8"),
+    });
+    const secondResult = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, second.executor),
+      resume: true,
+      peerContext: "summary",
+    });
+
+    assert.equal(second.calls.length, 1, "only the unfinished task runs");
+    assert.equal(secondResult.merged, 1, secondResult.tasks[0]?.reason ?? "");
+    assert.equal(secondResult.tasks.length, 1);
+    assert.equal(secondResult.tasks[0].boardTaskId, selfId);
+    const prompt = second.prompts[0];
+    assert.match(prompt, /Задача: self work/);
+    assert.match(prompt, /Соседние ветки этого прогона/);
+    assert.ok(prompt.includes(branch), "the kept sibling branch is visible");
+    assert.match(prompt, /sib posted its finding/, "the sibling note is visible");
+    board.close();
+  });
+
+  void it("isolates checks, artifacts and the worktree from the peer block", async () => {
+    const runId = "run-peeriso";
+    const arms: Array<{
+      repo: string;
+      prompt: string;
+      result: Awaited<ReturnType<typeof runCodingTeam>>;
+      worktreeHasPeerText: boolean;
+    }> = [];
+
+    for (const peerContext of ["off", "summary"] as const) {
+      const repo = makeRepo();
+      const { board, teamId } = makeBoard(repo);
+      const selfId = addTask(board, teamId, "self work");
+      const sibId = addTask(board, teamId, "sib work");
+      siblingBranch(repo, sibId, runId);
+      board.addMessage(sibId, "runner", "sib note");
+
+      let worktreeHasPeerText = false;
+      const fake = fakeExecutor({
+        run: (input) => {
+          fs.writeFileSync(path.join(input.workDir, "self.txt"), "self\n", "utf-8");
+          worktreeHasPeerText = peerTextFiles(input.workDir).length > 0;
+        },
+      });
+      const result = await runCodingTeam({} as OpenCodeClient, board, {
+        ...teamOptions(repo, teamId, runId, fake.executor),
+        taskIds: [selfId],
+        peerContext,
+      });
+      board.close();
+      arms.push({ repo, prompt: fake.prompts[0], result, worktreeHasPeerText });
+    }
+
+    const [off, summary] = arms;
+    assert.equal(off.result.merged, 1, off.result.tasks[0]?.reason ?? "");
+    assert.equal(summary.result.merged, 1, summary.result.tasks[0]?.reason ?? "");
+    assert.doesNotMatch(off.prompt, /Соседние ветки этого прогона/);
+    assert.match(summary.prompt, /Соседние ветки этого прогона/);
+
+    // The same checks and the same verdicts.
+    const verdict = (arm: (typeof arms)[number]): unknown => [
+      arm.result.tasks[0]?.status,
+      arm.result.tasks[0]?.boardStatus,
+      arm.result.tasks[0]?.gate?.status,
+      arm.result.tasks[0]?.gate?.checks.map((check) => [check.name, check.command, check.status]),
+      arm.result.finalGate?.status,
+    ];
+    assert.equal(off.result.tasks[0]?.status, "merged");
+    assert.equal(summary.result.tasks[0]?.status, "merged");
+    assert.deepEqual(verdict(off), verdict(summary));
+
+    // The peer text lives only in the prompt: not in the worktree, not on disk.
+    assert.equal(off.worktreeHasPeerText, false);
+    assert.equal(summary.worktreeHasPeerText, false);
+    for (const arm of arms) {
+      assert.deepEqual(peerTextFiles(arm.repo), [], "peer text leaked to disk");
+    }
+
+    // The artifact schemas are unchanged.
+    const teamOff = JSON.parse(fs.readFileSync(teamRecordFile(off.repo, runId), "utf-8"));
+    const teamSummary = JSON.parse(fs.readFileSync(teamRecordFile(summary.repo, runId), "utf-8"));
+    assert.deepEqual(Object.keys(teamOff).sort(), Object.keys(teamSummary).sort());
+    assert.deepEqual(
+      Object.keys((teamOff.summary ?? {}) as object).sort(),
+      Object.keys((teamSummary.summary ?? {}) as object).sort(),
+    );
+    const runOff = JSON.parse(
+      fs.readFileSync(path.join(off.repo, ".deus", "runs", runId, "run.json"), "utf-8"),
+    );
+    const runSummary = JSON.parse(
+      fs.readFileSync(path.join(summary.repo, ".deus", "runs", runId, "run.json"), "utf-8"),
+    );
+    assert.deepEqual(Object.keys(runOff).sort(), Object.keys(runSummary).sort());
+  });
+
+  void it("posts the worker result once per attempt, truncated to 2000 chars", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "long result");
+    const longText = `FINDING-${"x".repeat(2992)}`; // 3000 chars
+    const prompts: string[] = [];
+    const executor: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        prompts.push(input.prompt);
+        fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8");
+        return { ...ok(input), text: longText, transcript: longText };
+      },
+    };
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-peerpost", executor),
+      peerContext: "summary",
+    });
+
+    assert.equal(result.merged, 1, result.tasks[0]?.reason ?? "");
+    const notes = board.events({ taskId }).filter((event) => event.type === "task/message");
+    assert.equal(notes.length, 1, "exactly one runner note per attempt");
+    const text = (notes[0].payload as { text?: unknown }).text;
+    assert.equal(typeof text, "string");
+    assert.ok((text as string).length <= 2000, "the note is clipped to 2000 chars");
+    assert.ok((text as string).startsWith("FINDING-"), "the note starts with the worker result");
+    assert.equal(text, `${longText.slice(0, 1999)}…`);
+    board.close();
+  });
+
+  void it("writes no runner note for off or for an empty result", async () => {
+    const arms = [
+      { peerContext: "off" as const, text: "done" },
+      { peerContext: "summary" as const, text: "   \n " },
+    ];
+    for (const arm of arms) {
+      const repo = makeRepo();
+      const { board, teamId } = makeBoard(repo);
+      const taskId = addTask(board, teamId, "no note");
+      const executor: Executor = {
+        async run(input: ExecutorInput): Promise<StepExecution> {
+          fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8");
+          return { ...ok(input), text: arm.text, transcript: arm.text };
+        },
+      };
+      const result = await runCodingTeam({} as OpenCodeClient, board, {
+        ...teamOptions(repo, teamId, "run-peernone", executor),
+        peerContext: arm.peerContext,
+      });
+
+      assert.equal(result.merged, 1, result.tasks[0]?.reason ?? "");
+      const notes = board.events({ taskId }).filter((event) => event.type === "task/message");
+      assert.equal(
+        notes.length,
+        0,
+        `${arm.peerContext} with ${JSON.stringify(arm.text)} posts no note`,
+      );
+      board.close();
+    }
+  });
+
+  void it("keeps the task alive when the note channel throws", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const taskId = addTask(board, teamId, "broken channel");
+    // A board whose note channel is down: every other method still works.
+    const broken: Board = Object.create(board) as Board;
+    broken.addMessage = () => {
+      throw new Error("board notes are down");
+    };
+    const fake = fakeExecutor({
+      run: (input) => fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8"),
+    });
+    const result = await runCodingTeam({} as OpenCodeClient, broken, {
+      ...teamOptions(repo, teamId, "run-peerbroken", fake.executor),
+      peerContext: "summary",
+    });
+
+    assert.equal(result.merged, 1, result.tasks[0]?.reason ?? "");
+    assert.equal(result.tasks[0]?.boardStatus, "done");
+    assert.equal(board.getTask(taskId)?.status, "done");
+    board.close();
+  });
+
+  void it("makes the posted result visible to the neighbor's prompt", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    // A higher priority sorts A before B inside the same round, and a serial
+    // pool makes the order deterministic: A finishes (and posts its result)
+    // before B builds its peer snapshot.
+    const aId = board
+      .createTask({ teamId, title: "task A", goal: "goal for task A", actor: "lead", priority: 1 })
+      .boardTaskId;
+    const bId = addTask(board, teamId, "task B");
+
+    const prompts: string[] = [];
+    const executor: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        prompts.push(input.prompt);
+        fs.writeFileSync(path.join(input.workDir, `${input.step.id}.txt`), "work\n", "utf-8");
+        const text = input.step.id === aId ? "A found the shared trap in store.mjs" : "B finished";
+        return { ...ok(input), text };
+      },
+    };
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-peerneighbor", executor),
+      maxParallel: 1,
+      keepWorktrees: true,
+      peerContext: "summary",
+    });
+
+    assert.equal(
+      result.merged,
+      2,
+      result.tasks.map((task) => `${task.boardTaskId}:${task.status}`).join(", "),
+    );
+    const aNotes = board.events({ taskId: aId }).filter((event) => event.type === "task/message");
+    assert.equal(aNotes.length, 1, "A posted exactly one note");
+    assert.equal(
+      (aNotes[0].payload as { text?: unknown }).text,
+      "A found the shared trap in store.mjs",
+    );
+    const bPrompt = prompts[1];
+    assert.match(bPrompt, /Соседние ветки этого прогона/);
+    assert.ok(
+      bPrompt.includes("A found the shared trap in store.mjs"),
+      "B's prompt carries A's posted result",
+    );
+    assert.ok(
+      bPrompt.includes(board.getTask(aId)?.artifacts[0] ?? ""),
+      "A's branch is visible",
+    );
+    // A ran first: its own prompt was built before any neighbor existed.
+    assert.match(prompts[0], /Соседних веток пока нет/);
+    assert.ok(!prompts[0].includes(bId), "A does not see B before B runs");
+    board.close();
+  });
+
+  void it("keeps the merged neighbor visible with the default keepWorktrees=false", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    // A higher priority sorts A before B inside the same round, and a serial
+    // pool makes the order deterministic: A merges (and its branch is removed)
+    // before B builds its peer snapshot.
+    const aId = board
+      .createTask({ teamId, title: "task A", goal: "goal for task A", actor: "lead", priority: 1 })
+      .boardTaskId;
+    const bId = addTask(board, teamId, "task B");
+
+    const prompts: string[] = [];
+    const executor: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        prompts.push(input.prompt);
+        fs.writeFileSync(path.join(input.workDir, `${input.step.id}.txt`), "work\n", "utf-8");
+        const text = input.step.id === aId ? "A found the shared trap in store.mjs" : "B finished";
+        return { ...ok(input), text, transcript: text };
+      },
+    };
+    // `keepWorktrees` is deliberately NOT set: the default merge removes A's
+    // branch, and the run record must keep the neighbor visible anyway (D-2).
+    const result = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, "run-peerdefault", executor),
+      maxParallel: 1,
+      peerContext: "summary",
+    });
+
+    assert.equal(
+      result.merged,
+      2,
+      result.tasks.map((task) => `${task.boardTaskId}:${task.status}`).join(", "),
+    );
+    assert.equal(prompts.length, 2, "both tasks ran once");
+
+    const aBranch = board.getTask(aId)?.artifacts[0] ?? "";
+    assert.ok(aBranch.startsWith("deus/t-"), `A's branch artifact: ${aBranch}`);
+    assert.ok(
+      !git(repo, "branch", "--list", aBranch).includes(aBranch),
+      "the default merge removed A's branch",
+    );
+
+    const bPrompt = prompts[1];
+    assert.match(bPrompt, /Соседние ветки этого прогона/);
+    assert.ok(bPrompt.includes(aId), "A's card id is visible");
+    assert.ok(bPrompt.includes(aBranch), "A's branch from the run record is visible");
+    assert.ok(
+      bPrompt.includes("A found the shared trap in store.mjs"),
+      "A's posted note is visible",
+    );
+    const aCommit = loadTeamRun(repo, "run-peerdefault")?.tasks
+      .find((task) => task.boardTaskId === aId)
+      ?.commit;
+    assert.ok(aCommit !== undefined, "the run record keeps A's commit");
+    assert.ok(
+      bPrompt.includes(git(repo, "log", "--format=%h %s", "-n", "1", aCommit)),
+      "A's commit is visible through the recorded sha",
+    );
+    board.close();
+  });
+
+  void it("shows the merged neighbor on resume when the default merge removed its branch", async () => {
+    const repo = makeRepo();
+    const { board, teamId } = makeBoard(repo);
+    const aId = addTask(board, teamId, "task A");
+    const runId = "run-peerresumedefault";
+
+    // The first launch finishes only A with the default options: the merge
+    // removes A's branch, and the run record keeps A's branch and commit.
+    const firstPrompts: string[] = [];
+    const first: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        firstPrompts.push(input.prompt);
+        fs.writeFileSync(path.join(input.workDir, "a.txt"), "a\n", "utf-8");
+        const text = "A found the shared trap";
+        return { ...ok(input), text, transcript: text };
+      },
+    };
+    const firstResult = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, first),
+      taskIds: [aId],
+      peerContext: "summary",
+    });
+    assert.equal(firstResult.merged, 1, firstResult.tasks[0]?.reason ?? "");
+    assert.equal(firstPrompts.length, 1);
+    const aBranch = board.getTask(aId)?.artifacts[0] ?? "";
+    assert.ok(
+      !git(repo, "branch", "--list", aBranch).includes(aBranch),
+      "the default merge removed A's branch",
+    );
+
+    const bId = addTask(board, teamId, "task B");
+    const secondPrompts: string[] = [];
+    const second: Executor = {
+      async run(input: ExecutorInput): Promise<StepExecution> {
+        secondPrompts.push(input.prompt);
+        fs.writeFileSync(path.join(input.workDir, "b.txt"), "b\n", "utf-8");
+        return { ...ok(input), text: "B finished", transcript: "B finished" };
+      },
+    };
+    const secondResult = await runCodingTeam({} as OpenCodeClient, board, {
+      ...teamOptions(repo, teamId, runId, second),
+      resume: true,
+      peerContext: "summary",
+    });
+
+    assert.equal(secondPrompts.length, 1, "the merged A is not rerun");
+    assert.equal(secondResult.merged, 1, secondResult.tasks[0]?.reason ?? "");
+    assert.equal(secondResult.tasks[0]?.boardTaskId, bId);
+    const prompt = secondPrompts[0];
+    assert.match(prompt, /Задача: task B/);
+    assert.match(prompt, /Соседние ветки этого прогона/);
+    assert.ok(prompt.includes(aId), "the merged neighbor is visible");
+    assert.ok(prompt.includes(aBranch), "A's branch from the run record is visible");
+    assert.ok(prompt.includes("A found the shared trap"), "A's note is visible");
+    board.close();
   });
 });

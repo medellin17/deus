@@ -478,6 +478,56 @@ void describe("loadConfig", () => {
     );
     assert.throws(() => loadConfig(dir), /at least one command/);
   });
+
+  void it("leaves team undefined when the block is absent", () => {
+    const dir = tempDir();
+    fs.writeFileSync(path.join(dir, "deus.json"), JSON.stringify({}));
+    assert.equal(loadConfig(dir).team, undefined);
+  });
+
+  void it("reads team peer context settings and applies defaults", () => {
+    const dir = tempDir();
+
+    fs.writeFileSync(path.join(dir, "deus.json"), JSON.stringify({ team: {} }));
+    assert.deepEqual(loadConfig(dir).team, { peerContext: "off" });
+
+    for (const peerContext of ["off", "summary", "full"] as const) {
+      fs.writeFileSync(
+        path.join(dir, "deus.json"),
+        JSON.stringify({ team: { peerContext } }),
+      );
+      assert.deepEqual(loadConfig(dir).team, { peerContext });
+    }
+  });
+
+  void it("rejects invalid team peer context values", () => {
+    const dir = tempDir();
+    for (const peerContext of ["all", 1, null, "", ["off"]]) {
+      fs.writeFileSync(
+        path.join(dir, "deus.json"),
+        JSON.stringify({ team: { peerContext } }),
+      );
+      assert.throws(
+        () => loadConfig(dir),
+        /deus\.json: "team\.peerContext" must be "off", "summary", or "full"/,
+      );
+    }
+  });
+
+  void it("rejects unknown team keys and non-object team", () => {
+    const dir = tempDir();
+
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      JSON.stringify({ team: { peerContext: "off", foo: 1 } }),
+    );
+    assert.throws(() => loadConfig(dir), /deus\.json: "team\.foo" is not a known team key/);
+
+    for (const team of [null, [], "summary"]) {
+      fs.writeFileSync(path.join(dir, "deus.json"), JSON.stringify({ team }));
+      assert.throws(() => loadConfig(dir), /deus\.json: "team" must be an object/);
+    }
+  });
 });
 
 void describe("detectChecks", () => {

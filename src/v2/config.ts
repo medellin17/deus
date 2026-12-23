@@ -59,6 +59,12 @@ export class FanoutInputError extends Error {
   }
 }
 
+/** Peer context modes for the coding team; values and type share one source. */
+export const TEAM_PEER_CONTEXT_VALUES = ["off", "summary", "full"] as const;
+
+/** How much neighboring-branch context the coding team sees. */
+export type TeamPeerContext = (typeof TEAM_PEER_CONTEXT_VALUES)[number];
+
 export interface DeusConfig {
   model?: string;
   modelProfile?: ModelProfile;
@@ -70,6 +76,8 @@ export interface DeusConfig {
   swarm?: SwarmSettings;
   /** Opt-in fan-out settings for `plan_review`/`verify`; absent means off. */
   fanout?: FanoutSettings;
+  /** Team settings; absent means defaults (peer context off). */
+  team?: { peerContext: TeamPeerContext };
   timeoutSeconds?: number;
   maxCost?: number;
   pipeline?: string;
@@ -437,6 +445,33 @@ function parseFanout(file: string, value: unknown): FanoutSettings | undefined {
   };
 }
 
+const TEAM_KEYS = ["peerContext"] as const;
+
+function parseTeam(file: string, value: unknown): { peerContext: TeamPeerContext } | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) {
+    throw new Error(`${file}: "team" must be an object`);
+  }
+
+  for (const entry of Object.keys(value)) {
+    if (!(TEAM_KEYS as readonly string[]).includes(entry)) {
+      throw new Error(`${file}: "team.${entry}" is not a known team key`);
+    }
+  }
+
+  let peerContext: TeamPeerContext = "off";
+  if (value.peerContext !== undefined) {
+    if (!(TEAM_PEER_CONTEXT_VALUES as readonly unknown[]).includes(value.peerContext)) {
+      throw new Error(
+        `${file}: "team.peerContext" must be "off", "summary", or "full"`,
+      );
+    }
+    peerContext = value.peerContext as TeamPeerContext;
+  }
+
+  return { peerContext };
+}
+
 function parseChecks(file: string, value: unknown): CheckCommand[] | undefined {
   if (value === undefined) return undefined;
   if (!isRecord(value)) {
@@ -493,6 +528,7 @@ export function loadConfig(projectDir: string): DeusConfig {
     pipelineAgents: parsePipelineAgents(CONFIG_FILE, raw.pipelineAgents),
     swarm: parseSwarm(CONFIG_FILE, raw.swarm),
     fanout: parseFanout(CONFIG_FILE, raw.fanout),
+    team: parseTeam(CONFIG_FILE, raw.team),
     timeoutSeconds: optionalPositiveNumber(CONFIG_FILE, "timeoutSeconds", raw.timeoutSeconds),
     maxCost: optionalNumber(CONFIG_FILE, "maxCost", raw.maxCost),
     pipeline: optionalString(CONFIG_FILE, "pipeline", raw.pipeline),

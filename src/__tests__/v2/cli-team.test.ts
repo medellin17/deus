@@ -499,6 +499,25 @@ void describe("team-run CLI guards", () => {
     assert.equal(result.code, 1);
     assert.match(result.stderr, /error: dirty_worktree:/);
   });
+
+  void it("fails closed on an invalid team.peerContext before any session", () => {
+    const dir = makeRepo();
+    fs.writeFileSync(
+      path.join(dir, "deus.json"),
+      `${JSON.stringify({ checks: { ok: "true" }, team: { peerContext: "bogus" } })}\n`,
+      "utf-8",
+    );
+    git(dir, "add", "-A");
+    git(dir, "commit", "-qm", "config");
+
+    // loadConfig runs before the try block, before openBoard and the service:
+    // the run must die on the config error with no session and no run artifact.
+    const result = cli(["--team-run", "--team-name", "main", "--cwd", dir]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /team\.peerContext/);
+    assert.doesNotMatch(result.stderr, /service|session/i);
+    assert.equal(fs.existsSync(path.join(dir, ".deus", "runs")), false);
+  });
 });
 
 void describe("team resume flags", () => {

@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -23,6 +22,7 @@ import {
 } from "./card-checkpoint.ts";
 import { assertCardDocumentsUnchanged, runCardStack } from "./card-stack.ts";
 import type { OpenCodeClient } from "./client.ts";
+import type { TeamPeerContext } from "./config.ts";
 import { SessionExecutor, type SessionExecutorOptions } from "./executor.ts";
 import { applyBaseline, runGate } from "./gate.ts";
 import {
@@ -58,6 +58,7 @@ import {
 } from "./final-gate.ts";
 import { acquireProjectLock, clearCrashMarker, readCrashMarker } from "./lock.ts";
 import { assertModelRef, resolveStepModel, type ModelProfile } from "./model.ts";
+import { buildPeerContext, shortRunId } from "./peer-context.ts";
 import type { PermissionPolicy } from "./permissions.ts";
 import { detectPartialPlanSet } from "./plan-board-guard.ts";
 import { isCostKnown, preflightCostCap } from "./pricing.ts";
@@ -118,6 +119,8 @@ export interface CodingTeamOptions {
   resume?: boolean;
   model: string;
   checks: CheckCommand[];
+  /** Passive peer snapshot for worker prompts; "off" keeps today's prompt. */
+  peerContext?: TeamPeerContext;
   /** Board actor for every mutation the runner performs. */
   actor?: string;
   /** Agent that writes the code; a task assignee takes precedence. */
@@ -884,7 +887,7 @@ function attemptOf(branch: string): number {
 
 function promptFor(
   task: BoardTask,
-  context: { notes: string[]; human: string[]; diff?: string },
+  context: { notes: string[]; human: string[]; diff?: string; peer?: string },
 ): string {
   const lines = [
     "Ты работаешь в отдельном git worktree этой задачи.",
@@ -916,6 +919,12 @@ function promptFor(
       context.diff,
       "```",
     );
+  }
+
+  // The peer block is a separate paragraph between the previous attempt and
+  // the rules; without it the prompt stays byte-identical to the base format.
+  if (context.peer !== undefined && context.peer.trim().length > 0) {
+    lines.push("", context.peer);
   }
 
   lines.push(
@@ -1009,7 +1018,7 @@ export function selectedStackTasks(
 function shortRun(runId: string): string {
   // A hash of the whole id: a slice of the timestamp dropped an hour digit and
   // let two runs of the same day share a worktree name.
-  return crypto.createHash("sha1").update(runId).digest("hex").slice(0, 10);
+  return shortRunId(runId);
 }
 
 async function pool<T>(
@@ -2339,7 +2348,27 @@ async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResul
         `task ${task.boardTaskId}: previous branch ${prevBranch} has no readable diff`,
       );
     }
-    const prompt = promptFor(task, { notes, human, diff });
+    // A read-only snapshot of the run's neighbors. Any failure degrades to the
+    // base prompt instead of failing the task; `off` performs no peer reads.
+    const peerMode = options.peerContext ?? "off";
+    let peer: string | undefined;
+    if (peerMode !== "off") {
+      try {
+        const baselineHead = readRunBaseline(options.projectDir, options.runId)?.head;
+        peer = await buildPeerContext({
+          projectDir: options.projectDir,
+          runId: options.runId,
+          teamId: options.teamId,
+          selfTaskId: task.boardTaskId,
+          mode: peerMode === "full" ? "full" : "summary",
+          baselineHead,
+          board,
+        });
+      } catch {
+        peer = undefined;
+      }
+    }
+    const prompt = promptFor(task, { notes, human, diff, peer });
 
     const execution = await deps.executor.run({
       step: { id: task.boardTaskId, agent, model, task: prompt },
@@ -2364,6 +2393,25 @@ async function runTask(task: BoardTask, deps: Deps, baseline: { value: GateResul
         sessionID,
         agent,
       });
+    }
+
+    // The post channel: publish this attempt's worker result so the neighbors
+    // of the same run see it in their next peer snapshot. One note per attempt,
+    // clipped to 2000 characters, and the channel must never fail the task.
+    // `off` posts nothing at all.
+    if (peerMode !== "off") {
+      const result = execution.text.trim();
+      if (result.length > 0) {
+        try {
+          board.addMessage(
+            task.boardTaskId,
+            actor,
+            result.length > 2000 ? `${result.slice(0, 1999)}…` : result,
+          );
+        } catch {
+          // The note is best effort: a broken channel keeps the task alive.
+        }
+      }
     }
 
     if (options.signal?.aborted) {

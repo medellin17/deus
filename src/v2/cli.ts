@@ -2925,6 +2925,7 @@ async function runTeam(signal: AbortSignal, options: CliOptions): Promise<number
       resume: options.resume !== undefined,
       model: options.model,
       checks,
+      peerContext: config.team?.peerContext ?? "off",
       agents,
       policy,
       policies,
