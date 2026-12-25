@@ -137,6 +137,10 @@ import {
   type PruneSnapshot,
 } from "./prune.ts";
 import { prepareConductContext, prepareWorkdir, removeWorkdir } from "./worktree.ts";
+import { freeze, ReviewRoundError, type RoundStatus } from "./review-round.ts";
+import { packet } from "./review-round-packet.ts";
+import { parseLaneClaim, record } from "./review-round-record.ts";
+import { verify } from "./review-round-verify.ts";
 
 const DEFAULT_MODEL = "opencode-go/hy4-flash-free#high";
 const DEFAULT_TIMEOUT_SECONDS = 15 * 60;
@@ -230,6 +234,26 @@ export interface CliOptions {
   pruneDryRunExplicit: boolean;
   pruneToken?: string;
   pruneTokenExplicit: boolean;
+  reviewCommand?: ReviewCommand;
+  taskDir?: string;
+  /** Raw `--round` value; parsed to a positive integer at dispatch time. */
+  round?: string;
+  target?: string;
+  paths?: string[];
+  ownerContinue?: string;
+  file?: string;
+  methodBaseline?: string;
+  lanes?: string[];
+  head?: string;
+  diffFile?: string;
+  status?: string;
+  laneSpecs?: string[];
+  unavailableLanes?: string[];
+  /** Long flags seen on the command line, for the review-subcommand allowlist. */
+  seenFlags?: string[];
+  /** Parse-level argument error deferred for a review subcommand (F8), so the
+   * review dispatcher can exit with JSON on stdout instead of stderr. */
+  reviewParseError?: CliInputError;
   task: string;
 }
 
@@ -251,6 +275,17 @@ Usage:
   node --import tsx src/v2/cli.ts --cwd <project> --conduct "<task>"
   node --import tsx src/v2/cli.ts --cwd <project> --conduct --resume <runId>
   node --import tsx src/v2/cli.ts --cwd <project> --answer "<text>" --run <runId>
+
+Review round commands:
+  freeze    --task-dir <dir> --round <n> --target <repo> [--paths p1,p2,...] [--owner-continue "<decision>"]
+  packet    --task-dir <dir> --round <n> --file <packet.md> [--method-baseline <dir>] [--lanes id1,id2,...]
+  verify    --task-dir <dir> --round <n> [--head <sha>] [--diff-file <path>] [--paths p1,p2,...]
+  record    --task-dir <dir> --round <n> --status accepted|needs_changes|incomplete
+                          --lane <lane>:<status>:<result>[:<meta>] ... [--unavailable <lane> ...]
+
+  Each review command prints one compact JSON object {ok, ...} on stdout:
+  exit 0 on success, exit 1 on any refusal (fail-closed). --lane, --unavailable
+  and --paths repeat and accept comma-separated values.
 
 Options:
   --pipeline <name>    Pipeline: build, fix, audit, auto, stack (default: build)
@@ -392,353 +427,414 @@ function parseArgs(argv: string[]): CliOptions {
   let resumeFlag: string | undefined;
   let runFlag: string | undefined;
 
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (typeof arg === "string" && arg.startsWith("--") && arg !== "--") {
-      seenFlags.add(arg);
-    }
-    const next = (): string => {
-      const value = argv[++i];
-      if (value === undefined) throw new CliInputError(`missing value for ${arg}`);
-      return value;
-    };
-
-    switch (arg) {
-      case "--help":
-      case "-h":
-        printHelp();
-        process.exit(0);
-      case "--pipeline":
-        options.pipeline = next();
-        options.pipelineExplicit = true;
-        break;
-      case "--cwd":
-        options.cwd = path.resolve(next());
-        break;
-      case "--resume":
-        options.resume = next();
-        resumeFlag = options.resume;
-        break;
-      case "--run":
-        options.resume = next();
-        runFlag = options.resume;
-        break;
-      case "--conduct":
-        options.conduct = true;
-        break;
-      case "--autonomy": {
-        const value = next();
-        if (value !== "strict" && value !== "balanced" && value !== "auto") {
-          throw new CliInputError("--autonomy must be strict, balanced or auto");
-        }
-        options.autonomy = value;
-        options.autonomyExplicit = true;
-        break;
+  // F8 (SPEC "Команды и правила fail-closed"): a parse-level argument error on
+  // a review subcommand (unknown flag, missing value, invalid shared-flag
+  // value) is deferred onto the options so the review dispatcher exits with
+  // compact JSON on stdout. Every other command keeps throwing to stderr.
+  let deferredParseError: CliInputError | undefined;
+  try {
+    for (let i = 0; i < argv.length; i++) {
+      const arg = argv[i];
+      if (typeof arg === "string" && arg.startsWith("--") && arg !== "--") {
+        seenFlags.add(arg);
       }
-      case "--answer":
-        options.answer = next();
-        break;
-      case "--approve-spec":
-        options.approveSpec = true;
-        break;
-      case "--mission":
-        options.mission = next();
-        break;
-      case "--approve-mission":
-        options.approveMission = true;
-        break;
-      case "--model":
-        options.model = next();
-        options.modelExplicit = true;
-        break;
-      case "--timeout":
-        options.timeoutSeconds = Number(next());
-        if (!Number.isFinite(options.timeoutSeconds) || options.timeoutSeconds <= 0) {
-          throw new CliInputError("--timeout must be a positive number of seconds");
+      const next = (): string => {
+        const value = argv[++i];
+        if (value === undefined) throw new CliInputError(`missing value for ${arg}`);
+        return value;
+      };
+
+      switch (arg) {
+        case "--help":
+        case "-h":
+          printHelp();
+          process.exit(0);
+        case "--pipeline":
+          options.pipeline = next();
+          options.pipelineExplicit = true;
+          break;
+        case "--cwd":
+          options.cwd = path.resolve(next());
+          break;
+        case "--resume":
+          options.resume = next();
+          resumeFlag = options.resume;
+          break;
+        case "--run":
+          options.resume = next();
+          runFlag = options.resume;
+          break;
+        case "--conduct":
+          options.conduct = true;
+          break;
+        case "--autonomy": {
+          const value = next();
+          if (value !== "strict" && value !== "balanced" && value !== "auto") {
+            throw new CliInputError("--autonomy must be strict, balanced or auto");
+          }
+          options.autonomy = value;
+          options.autonomyExplicit = true;
+          break;
         }
-        options.timeoutExplicit = true;
-        break;
-      case "--max-cost":
-        options.maxCost = Number(next());
-        if (!Number.isFinite(options.maxCost) || options.maxCost < 0) {
-          throw new CliInputError("--max-cost must be a non-negative number");
-        }
-        options.maxCostExplicit = true;
-        break;
-      case "--no-max-cost":
-        options.noMaxCost = true;
-        break;
-      case "--policy":
-        options.policy = path.resolve(next());
-        break;
-      case "--no-worktree":
-        options.worktree = false;
-        options.worktreeExplicit = true;
-        break;
-      case "--worktree":
-        options.worktree = true;
-        options.worktreeExplicit = true;
-        break;
-      case "--no-gate":
-        options.gate = false;
-        break;
-      case "--no-baseline":
-        options.baseline = false;
-        options.baselineExplicit = true;
-        break;
-      case "--baseline":
-        options.baseline = true;
-        options.baselineExplicit = true;
-        break;
-      case "--merge":
-        options.merge = true;
-        options.mergeExplicit = true;
-        break;
-      case "--no-merge":
-        options.merge = false;
-        options.mergeExplicit = true;
-        break;
-      case "--cleanup":
-        options.cleanup = true;
-        break;
-      case "--json":
-        options.json = true;
-        break;
-      case "--smoke":
-        options.smoke = true;
-        break;
-      case "--board":
-        options.board = true;
-        break;
-      case "--board-graph":
-        options.boardGraph = true;
-        break;
-      case "--board-status":
-        options.boardStatus = next();
-        break;
-      case "--board-message":
-        options.boardMessage = next();
-        break;
-      case "--wake":
-        options.wake = true;
-        break;
-      case "--board-task":
-        options.boardTask = next();
-        break;
-      case "--board-flow":
-        options.boardFlow = next();
-        break;
-      case "--board-id":
-        options.boardId = next();
-        break;
-      case "--board-title":
-        options.boardTitle = next();
-        break;
-      case "--board-goal":
-        options.boardGoal = next();
-        break;
-      case "--board-done-when":
-        options.boardDoneWhen = next();
-        break;
-      case "--board-team":
-        options.boardTeam = next();
-        break;
-      case "--board-actor":
-        options.boardActor = next();
-        break;
-      case "--board-assignee":
-        options.boardAssignee = next();
-        break;
-      case "--board-model":
-        options.boardModel = next();
-        break;
-      case "--board-token":
-        options.boardToken = next();
-        break;
-      case "--board-reason":
-        options.boardReason = next();
-        break;
-      case "--board-note":
-        options.boardNote = next();
-        break;
-      case "--board-summary":
-        options.boardSummary = next();
-        break;
-      case "--board-gate":
-        options.boardGate = next();
-        break;
-      case "--board-execution-ref":
-        options.boardExecutionRef = next();
-        break;
-      case "--board-priority":
-        options.boardPriority = Number(next());
-        if (!Number.isInteger(options.boardPriority)) {
-          throw new CliInputError("--board-priority must be an integer");
-        }
-        break;
-      case "--board-depends-on":
-        options.boardDependsOn = next();
-        break;
-      case "--team-add":
-        options.teamAdd = true;
-        break;
-      case "--team-run":
-        options.teamRun = true;
-        break;
-      case "--team-parallel":
-        options.teamParallel = Number(next());
-        if (!Number.isInteger(options.teamParallel) || options.teamParallel < 1) {
-          throw new CliInputError("--team-parallel must be a positive integer");
-        }
-        break;
-      case "--dag-parallel":
-        options.dagParallel = Number(next());
-        if (
-          !Number.isInteger(options.dagParallel) ||
-          options.dagParallel < 1 ||
-          options.dagParallel > 5
-        ) {
-          throw new CliInputError("--dag-parallel must be an integer between 1 and 5");
-        }
-        break;
-      case "--team-tasks":
-        options.teamTasks = next();
-        break;
-      case "--team-max-attempts":
-        options.teamMaxAttempts = Number(next());
-        if (!Number.isInteger(options.teamMaxAttempts) || options.teamMaxAttempts < 1) {
-          throw new CliInputError("--team-max-attempts must be a positive integer");
-        }
-        break;
-      case "--team-auto-lead":
-        options.teamAutoLead = true;
-        break;
-      case "--team-max-rounds":
-        options.teamMaxRounds = Number(next());
-        if (
-          !Number.isInteger(options.teamMaxRounds) ||
-          options.teamMaxRounds < 1 ||
-          options.teamMaxRounds > 9
-        ) {
-          throw new CliInputError("--team-max-rounds must be an integer between 1 and 9");
-        }
-        break;
-      case "--team-keep-worktrees":
-        options.teamKeepWorktrees = true;
-        break;
-      case "--swarm":
-        options.swarm = true;
-        break;
-      case "--swarm-agents":
-        options.swarmAgents = next();
-        break;
-      case "--swarm-max-handoffs":
-        options.swarmMaxHandoffs = Number(next());
-        if (!Number.isInteger(options.swarmMaxHandoffs) || options.swarmMaxHandoffs < 1) {
-          throw new CliInputError("--swarm-max-handoffs must be a positive integer");
-        }
-        break;
-      case "--swarm-max-iterations":
-        options.swarmMaxIterations = Number(next());
-        if (!Number.isInteger(options.swarmMaxIterations) || options.swarmMaxIterations < 1) {
-          throw new CliInputError("--swarm-max-iterations must be a positive integer");
-        }
-        break;
-      case "--swarm-execution-timeout":
-        options.swarmExecutionTimeoutMs = Number(next()) * 1_000;
-        if (
-          !Number.isInteger(options.swarmExecutionTimeoutMs) ||
-          options.swarmExecutionTimeoutMs < 1
-        ) {
-          throw new CliInputError("--swarm-execution-timeout must be a positive number of seconds");
-        }
-        break;
-      case "--swarm-node-timeout":
-        options.swarmNodeTimeoutMs = Number(next()) * 1_000;
-        if (!Number.isInteger(options.swarmNodeTimeoutMs) || options.swarmNodeTimeoutMs < 1) {
-          throw new CliInputError("--swarm-node-timeout must be a positive number of seconds");
-        }
-        break;
-      case "--team-name":
-        options.teamName = next();
-        break;
-      case "--team-goal":
-        options.teamGoal = next();
-        break;
-      case "--team-lead":
-        options.teamLead = next();
-        break;
-      case "--wake-status":
-        options.wakeStatus = true;
-        break;
-      case "--wake-register":
-        options.wakeRegister = next();
-        break;
-      case "--wake-max-cost":
-        options.wakeMaxCost = Number(next());
-        if (!Number.isFinite(options.wakeMaxCost) || options.wakeMaxCost < 0) {
-          throw new CliInputError("--wake-max-cost must be a non-negative number");
-        }
-        break;
-      case "--wake-max-steps":
-        options.wakeMaxSteps = Number(next());
-        if (!Number.isInteger(options.wakeMaxSteps) || options.wakeMaxSteps <= 0) {
-          throw new CliInputError("--wake-max-steps must be a positive integer");
-        }
-        break;
-      case "--wake-max-wall-ms":
-        options.wakeMaxWallMs = Number(next());
-        if (!Number.isFinite(options.wakeMaxWallMs) || options.wakeMaxWallMs <= 0) {
-          throw new CliInputError("--wake-max-wall-ms must be a positive number");
-        }
-        break;
-      case "--wake-coalesce-ms":
-        options.wakeCoalesceMs = Number(next());
-        if (!Number.isFinite(options.wakeCoalesceMs) || options.wakeCoalesceMs < 0) {
-          throw new CliInputError("--wake-coalesce-ms must be a non-negative number");
-        }
-        break;
-      case "--direct":
-        options.direct = true;
-        break;
-      case "--agent":
-        options.agent = next();
-        break;
-      case "--plan-only":
-        options.planOnly = true;
-        break;
-      case "--from-plan":
-        options.fromPlan = path.resolve(next());
-        break;
-      case "--board-from-plan":
-        options.boardFromPlan = path.resolve(next());
-        break;
-      case "--prune":
-        options.prune = true;
-        break;
-      case "--older-than":
-        options.olderThan = next();
-        options.olderThanExplicit = true;
-        break;
-      case "--dry-run":
-        options.pruneDryRun = true;
-        options.pruneDryRunExplicit = true;
-        break;
-      case "--prune-token":
-        options.pruneToken = next();
-        options.pruneTokenExplicit = true;
-        break;
-      case "--":
-        positional.push(...argv.slice(i + 1));
-        i = argv.length;
-        break;
-      default:
-        if (arg.startsWith("-")) throw new CliInputError(`unknown option: ${arg}`);
-        positional.push(arg);
+        case "--answer":
+          options.answer = next();
+          break;
+        case "--approve-spec":
+          options.approveSpec = true;
+          break;
+        case "--mission":
+          options.mission = next();
+          break;
+        case "--approve-mission":
+          options.approveMission = true;
+          break;
+        case "--model":
+          options.model = next();
+          options.modelExplicit = true;
+          break;
+        case "--timeout":
+          options.timeoutSeconds = Number(next());
+          if (!Number.isFinite(options.timeoutSeconds) || options.timeoutSeconds <= 0) {
+            throw new CliInputError("--timeout must be a positive number of seconds");
+          }
+          options.timeoutExplicit = true;
+          break;
+        case "--max-cost":
+          options.maxCost = Number(next());
+          if (!Number.isFinite(options.maxCost) || options.maxCost < 0) {
+            throw new CliInputError("--max-cost must be a non-negative number");
+          }
+          options.maxCostExplicit = true;
+          break;
+        case "--no-max-cost":
+          options.noMaxCost = true;
+          break;
+        case "--policy":
+          options.policy = path.resolve(next());
+          break;
+        case "--no-worktree":
+          options.worktree = false;
+          options.worktreeExplicit = true;
+          break;
+        case "--worktree":
+          options.worktree = true;
+          options.worktreeExplicit = true;
+          break;
+        case "--no-gate":
+          options.gate = false;
+          break;
+        case "--no-baseline":
+          options.baseline = false;
+          options.baselineExplicit = true;
+          break;
+        case "--baseline":
+          options.baseline = true;
+          options.baselineExplicit = true;
+          break;
+        case "--merge":
+          options.merge = true;
+          options.mergeExplicit = true;
+          break;
+        case "--no-merge":
+          options.merge = false;
+          options.mergeExplicit = true;
+          break;
+        case "--cleanup":
+          options.cleanup = true;
+          break;
+        case "--json":
+          options.json = true;
+          break;
+        case "--smoke":
+          options.smoke = true;
+          break;
+        case "--board":
+          options.board = true;
+          break;
+        case "--board-graph":
+          options.boardGraph = true;
+          break;
+        case "--board-status":
+          options.boardStatus = next();
+          break;
+        case "--board-message":
+          options.boardMessage = next();
+          break;
+        case "--wake":
+          options.wake = true;
+          break;
+        case "--board-task":
+          options.boardTask = next();
+          break;
+        case "--board-flow":
+          options.boardFlow = next();
+          break;
+        case "--board-id":
+          options.boardId = next();
+          break;
+        case "--board-title":
+          options.boardTitle = next();
+          break;
+        case "--board-goal":
+          options.boardGoal = next();
+          break;
+        case "--board-done-when":
+          options.boardDoneWhen = next();
+          break;
+        case "--board-team":
+          options.boardTeam = next();
+          break;
+        case "--board-actor":
+          options.boardActor = next();
+          break;
+        case "--board-assignee":
+          options.boardAssignee = next();
+          break;
+        case "--board-model":
+          options.boardModel = next();
+          break;
+        case "--board-token":
+          options.boardToken = next();
+          break;
+        case "--board-reason":
+          options.boardReason = next();
+          break;
+        case "--board-note":
+          options.boardNote = next();
+          break;
+        case "--board-summary":
+          options.boardSummary = next();
+          break;
+        case "--board-gate":
+          options.boardGate = next();
+          break;
+        case "--board-execution-ref":
+          options.boardExecutionRef = next();
+          break;
+        case "--board-priority":
+          options.boardPriority = Number(next());
+          if (!Number.isInteger(options.boardPriority)) {
+            throw new CliInputError("--board-priority must be an integer");
+          }
+          break;
+        case "--board-depends-on":
+          options.boardDependsOn = next();
+          break;
+        case "--team-add":
+          options.teamAdd = true;
+          break;
+        case "--team-run":
+          options.teamRun = true;
+          break;
+        case "--team-parallel":
+          options.teamParallel = Number(next());
+          if (!Number.isInteger(options.teamParallel) || options.teamParallel < 1) {
+            throw new CliInputError("--team-parallel must be a positive integer");
+          }
+          break;
+        case "--dag-parallel":
+          options.dagParallel = Number(next());
+          if (
+            !Number.isInteger(options.dagParallel) ||
+            options.dagParallel < 1 ||
+            options.dagParallel > 5
+          ) {
+            throw new CliInputError("--dag-parallel must be an integer between 1 and 5");
+          }
+          break;
+        case "--team-tasks":
+          options.teamTasks = next();
+          break;
+        case "--team-max-attempts":
+          options.teamMaxAttempts = Number(next());
+          if (!Number.isInteger(options.teamMaxAttempts) || options.teamMaxAttempts < 1) {
+            throw new CliInputError("--team-max-attempts must be a positive integer");
+          }
+          break;
+        case "--team-auto-lead":
+          options.teamAutoLead = true;
+          break;
+        case "--team-max-rounds":
+          options.teamMaxRounds = Number(next());
+          if (
+            !Number.isInteger(options.teamMaxRounds) ||
+            options.teamMaxRounds < 1 ||
+            options.teamMaxRounds > 9
+          ) {
+            throw new CliInputError("--team-max-rounds must be an integer between 1 and 9");
+          }
+          break;
+        case "--team-keep-worktrees":
+          options.teamKeepWorktrees = true;
+          break;
+        case "--swarm":
+          options.swarm = true;
+          break;
+        case "--swarm-agents":
+          options.swarmAgents = next();
+          break;
+        case "--swarm-max-handoffs":
+          options.swarmMaxHandoffs = Number(next());
+          if (!Number.isInteger(options.swarmMaxHandoffs) || options.swarmMaxHandoffs < 1) {
+            throw new CliInputError("--swarm-max-handoffs must be a positive integer");
+          }
+          break;
+        case "--swarm-max-iterations":
+          options.swarmMaxIterations = Number(next());
+          if (!Number.isInteger(options.swarmMaxIterations) || options.swarmMaxIterations < 1) {
+            throw new CliInputError("--swarm-max-iterations must be a positive integer");
+          }
+          break;
+        case "--swarm-execution-timeout":
+          options.swarmExecutionTimeoutMs = Number(next()) * 1_000;
+          if (
+            !Number.isInteger(options.swarmExecutionTimeoutMs) ||
+            options.swarmExecutionTimeoutMs < 1
+          ) {
+            throw new CliInputError("--swarm-execution-timeout must be a positive number of seconds");
+          }
+          break;
+        case "--swarm-node-timeout":
+          options.swarmNodeTimeoutMs = Number(next()) * 1_000;
+          if (!Number.isInteger(options.swarmNodeTimeoutMs) || options.swarmNodeTimeoutMs < 1) {
+            throw new CliInputError("--swarm-node-timeout must be a positive number of seconds");
+          }
+          break;
+        case "--team-name":
+          options.teamName = next();
+          break;
+        case "--team-goal":
+          options.teamGoal = next();
+          break;
+        case "--team-lead":
+          options.teamLead = next();
+          break;
+        case "--wake-status":
+          options.wakeStatus = true;
+          break;
+        case "--wake-register":
+          options.wakeRegister = next();
+          break;
+        case "--wake-max-cost":
+          options.wakeMaxCost = Number(next());
+          if (!Number.isFinite(options.wakeMaxCost) || options.wakeMaxCost < 0) {
+            throw new CliInputError("--wake-max-cost must be a non-negative number");
+          }
+          break;
+        case "--wake-max-steps":
+          options.wakeMaxSteps = Number(next());
+          if (!Number.isInteger(options.wakeMaxSteps) || options.wakeMaxSteps <= 0) {
+            throw new CliInputError("--wake-max-steps must be a positive integer");
+          }
+          break;
+        case "--wake-max-wall-ms":
+          options.wakeMaxWallMs = Number(next());
+          if (!Number.isFinite(options.wakeMaxWallMs) || options.wakeMaxWallMs <= 0) {
+            throw new CliInputError("--wake-max-wall-ms must be a positive number");
+          }
+          break;
+        case "--wake-coalesce-ms":
+          options.wakeCoalesceMs = Number(next());
+          if (!Number.isFinite(options.wakeCoalesceMs) || options.wakeCoalesceMs < 0) {
+            throw new CliInputError("--wake-coalesce-ms must be a non-negative number");
+          }
+          break;
+        case "--direct":
+          options.direct = true;
+          break;
+        case "--agent":
+          options.agent = next();
+          break;
+        case "--plan-only":
+          options.planOnly = true;
+          break;
+        case "--from-plan":
+          options.fromPlan = path.resolve(next());
+          break;
+        case "--board-from-plan":
+          options.boardFromPlan = path.resolve(next());
+          break;
+        case "--prune":
+          options.prune = true;
+          break;
+        case "--older-than":
+          options.olderThan = next();
+          options.olderThanExplicit = true;
+          break;
+        case "--dry-run":
+          options.pruneDryRun = true;
+          options.pruneDryRunExplicit = true;
+          break;
+        case "--prune-token":
+          options.pruneToken = next();
+          options.pruneTokenExplicit = true;
+          break;
+        case "--task-dir":
+          options.taskDir = next();
+          break;
+        case "--round":
+          options.round = next();
+          break;
+        case "--target":
+          options.target = next();
+          break;
+        case "--paths":
+          options.paths = appendCsv(options.paths, next());
+          break;
+        case "--owner-continue":
+          options.ownerContinue = next();
+          break;
+        case "--file":
+          options.file = next();
+          break;
+        case "--method-baseline":
+          options.methodBaseline = next();
+          break;
+        case "--lanes":
+          options.lanes = appendCsv(options.lanes, next());
+          break;
+        case "--head":
+          options.head = next();
+          break;
+        case "--diff-file":
+          options.diffFile = next();
+          break;
+        case "--status":
+          options.status = next();
+          break;
+        case "--lane":
+          (options.laneSpecs ??= []).push(next());
+          break;
+        case "--unavailable":
+          (options.unavailableLanes ??= []).push(next());
+          break;
+        case "--":
+          positional.push(...argv.slice(i + 1));
+          i = argv.length;
+          break;
+        default:
+          if (arg.startsWith("-")) throw new CliInputError(`unknown option: ${arg}`);
+          if (positional.length === 0 && (REVIEW_COMMANDS as readonly string[]).includes(arg)) {
+            // Top-level review-round subcommand; the flags above fill its options.
+            options.reviewCommand = arg as ReviewCommand;
+            break;
+          }
+          positional.push(arg);
+      }
     }
+  } catch (error) {
+    if (!(error instanceof CliInputError) || options.reviewCommand === undefined) throw error;
+    deferredParseError = error;
   }
 
   options.task = positional.join(" ").trim();
+  if (options.reviewCommand !== undefined) {
+    // Review subcommands carry their own flags plus --cwd only. Validation
+    // happens in runReviewRound so every refusal can exit as JSON on stdout.
+    options.seenFlags = [...seenFlags];
+    options.reviewParseError = deferredParseError;
+    return options;
+  }
   if (resumeFlag !== undefined && runFlag !== undefined && resumeFlag !== runFlag) {
     throw new CliInputError("--run and --resume must name the same run");
   }
@@ -1086,6 +1182,30 @@ function parseArgs(argv: string[]): CliOptions {
     }
     if (options.fromPlan === undefined) {
       throw new CliInputError("--dag-parallel requires --from-plan with a DAG plan");
+    }
+  }
+  {
+    const reviewStrays: Array<[boolean, string]> = [
+      [options.taskDir !== undefined, "--task-dir"],
+      [options.round !== undefined, "--round"],
+      [options.target !== undefined, "--target"],
+      [options.paths !== undefined, "--paths"],
+      [options.ownerContinue !== undefined, "--owner-continue"],
+      [options.file !== undefined, "--file"],
+      [options.methodBaseline !== undefined, "--method-baseline"],
+      [options.lanes !== undefined, "--lanes"],
+      [options.head !== undefined, "--head"],
+      [options.diffFile !== undefined, "--diff-file"],
+      [options.status !== undefined, "--status"],
+      [options.laneSpecs !== undefined, "--lane"],
+      [options.unavailableLanes !== undefined, "--unavailable"],
+    ];
+    for (const [present, flag] of reviewStrays) {
+      if (present) {
+        throw new CliInputError(
+          `${flag} is only valid with a review-round subcommand (freeze, packet, verify, record)`,
+        );
+      }
     }
   }
   return options;
@@ -1925,6 +2045,11 @@ const BOARD_GRAPH_STATUSES = [
 function splitCsv(value: string | undefined): string[] {
   if (value === undefined) return [];
   return value.split(",").map((item) => item.trim()).filter((item) => item.length > 0);
+}
+
+/** Collects a repeatable CSV flag into an array (review-round `--paths`/`--lanes`). */
+function appendCsv(current: string[] | undefined, value: string): string[] {
+  return [...(current ?? []), ...splitCsv(value)];
 }
 
 function actorName(value: string | undefined): string {
@@ -3008,8 +3133,144 @@ function loadConductRunState(projectDir: string, runId: string): RunState {
   return state;
 }
 
+/* ------------------------------ review round ------------------------------- */
+
+const REVIEW_COMMANDS = ["freeze", "packet", "verify", "record"] as const;
+
+type ReviewCommand = (typeof REVIEW_COMMANDS)[number];
+
+/** Flags a review subcommand may carry, on top of the shared `--cwd`. */
+const REVIEW_FLAGS = new Set([
+  "--task-dir",
+  "--round",
+  "--target",
+  "--paths",
+  "--owner-continue",
+  "--file",
+  "--method-baseline",
+  "--lanes",
+  "--head",
+  "--diff-file",
+  "--status",
+  "--lane",
+  "--unavailable",
+  "--cwd",
+]);
+
+function reviewJson(payload: Record<string, unknown>): void {
+  process.stdout.write(`${JSON.stringify(payload)}\n`);
+}
+
+function parseReviewRound(raw: string | undefined): number {
+  if (raw === undefined) throw new CliInputError("--round is required");
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1) {
+    throw new CliInputError(`--round must be a positive integer: ${raw}`);
+  }
+  return value;
+}
+
+/**
+ * Runs one review-round subcommand (SPEC "Команды и правила fail-closed").
+ * Success: exit 0 with compact JSON `{ok:true, ...}` on stdout. Any refusal —
+ * a CLI input error or a `ReviewRoundError`: exit 1 with JSON
+ * `{ok:false, reason, message}` on stdout, no stack trace and no silent 0.
+ */
+function runReviewRoundCommand(options: CliOptions): number {
+  const command = options.reviewCommand;
+  if (command === undefined) return 0; // parseArgs sets it on this path
+  try {
+    return runReviewRound(options, command);
+  } catch (error) {
+    if (error instanceof ReviewRoundError) {
+      reviewJson({ ok: false, command, reason: error.reason, message: error.message });
+    } else {
+      const message = error instanceof Error ? error.message : String(error);
+      reviewJson({ ok: false, command, reason: "invalid_arguments", message });
+    }
+    return 1;
+  }
+}
+
+function runReviewRound(options: CliOptions, command: ReviewCommand): number {
+  // F8 (SPEC "Команды и правила fail-closed"): parse-level argument errors
+  // (unknown flag, missing value, invalid shared-flag value) exit as JSON on
+  // stdout, never as a stack trace on stderr.
+  if (options.reviewParseError !== undefined) throw options.reviewParseError;
+  for (const flag of options.seenFlags ?? []) {
+    if (!REVIEW_FLAGS.has(flag)) {
+      throw new CliInputError(`${command} cannot be combined with ${flag}`);
+    }
+  }
+  if (options.task.length > 0) {
+    throw new CliInputError(`${command} does not take a positional task`);
+  }
+
+  const cwd = options.cwd;
+  const taskDir = path.resolve(cwd, requireOption(options.taskDir, "--task-dir"));
+  const round = parseReviewRound(options.round);
+
+  if (command === "freeze") {
+    const revision = freeze({
+      taskDir,
+      round,
+      target: path.resolve(cwd, requireOption(options.target, "--target")),
+      paths: options.paths,
+      ownerContinue: options.ownerContinue,
+    });
+    reviewJson({ ok: true, command, round, revision });
+    return 0;
+  }
+
+  if (command === "packet") {
+    const pinned = packet({
+      taskDir,
+      round,
+      file: path.resolve(cwd, requireOption(options.file, "--file")),
+      methodBaseline:
+        options.methodBaseline === undefined ? undefined : path.resolve(cwd, options.methodBaseline),
+      lanes: options.lanes,
+    });
+    reviewJson({ ok: true, command, round, packet: pinned });
+    return 0;
+  }
+
+  if (command === "verify") {
+    const report = verify({
+      taskDir,
+      round,
+      head: options.head,
+      diffFile: options.diffFile === undefined ? undefined : path.resolve(cwd, options.diffFile),
+      paths: options.paths,
+    });
+    reviewJson({ ok: true, command, round, report });
+    return 0;
+  }
+
+  const result = record({
+    taskDir,
+    round,
+    status: requireOption(options.status, "--status") as RoundStatus,
+    lanes: (options.laneSpecs ?? []).map((spec) => parseLaneClaim(spec)),
+    unavailable: options.unavailableLanes,
+    head: options.head,
+    diffFile: options.diffFile === undefined ? undefined : path.resolve(cwd, options.diffFile),
+    paths: options.paths,
+  });
+  reviewJson({ ok: true, command, round, receipt: result.receipt, verdict: result.verdict });
+  return 0;
+}
+
 async function main(): Promise<void> {
   const options = parseArgs(process.argv.slice(2));
+
+  // Review-round subcommands are pure filesystem/git operations over the
+  // review-round-* modules: no .deus, no service, no lock. Every refusal
+  // exits 1 with JSON `{ok:false, reason}` on stdout (fail-closed).
+  if (options.reviewCommand !== undefined) {
+    process.exitCode = runReviewRoundCommand(options);
+    return;
+  }
 
   {
     const earlyMode =

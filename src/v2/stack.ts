@@ -23,6 +23,7 @@ import {
 } from "./preflight.ts";
 import { isCostKnown, isStepCostKnown, preflightCostCap } from "./pricing.ts";
 import {
+  assertReviewRoundBinding,
   formatGateFeedback,
   isRunCostKnown,
   persistRunState,
@@ -30,6 +31,7 @@ import {
   totalCost,
   writeStepArtifact,
 } from "./pipeline.ts";
+import { ReviewRoundError, validateReviewRound } from "./review-round.ts";
 import { IMPLEMENTER_LOCAL, STACK_ROLES, stackPermissions, type StackAgents, type StackRole } from "./roles.ts";
 import {
   addAgentUsage,
@@ -61,6 +63,7 @@ import type {
   GateResult,
   PipelineStepDef,
   PlanStep,
+  ReviewRoundBinding,
   RunState,
   StepExecution,
 } from "./types.ts";
@@ -242,6 +245,16 @@ export interface RunStackOptions {
   baseline?: boolean;
   /** Opt-in fan-out phase settings; absent means strict n=1 compatibility. */
   fanout?: FanoutSettings;
+  /**
+   * Review-round binding input (SPEC «Интеграция с V2 runner»): pin this run
+   * to one round packet. The runner computes `packetSha256` from the packet
+   * bytes and stores `{taskDir, round, packetSha256, status}` in `run.json`
+   * before the first session; `status` defaults to `"bound"`. Resume refuses
+   * before any step when the stored hash no longer matches the packet bytes,
+   * and a resume cannot rebind to another task dir or round. Absent means the
+   * run carries no binding and behaves exactly as before.
+   */
+  reviewRound?: { taskDir: string; round: number; status?: string };
   executor: Executor;
   resume?: RunState;
   approveSpec?: boolean;
@@ -1066,6 +1079,106 @@ function hashBytes(bytes: Buffer): string {
   return crypto.createHash("sha256").update(bytes).digest("hex");
 }
 
+/* ------------------------- review-round binding ---------------------------- */
+
+/** `<taskDir>/review-rN/packet.md` bytes hash; `undefined` when the file is absent. */
+function packetFileSha256(taskDir: string, round: number): string | undefined {
+  const file = path.join(taskDir, `review-r${round}`, "packet.md");
+  if (!fs.existsSync(file)) return undefined;
+  return hashBytes(fs.readFileSync(file));
+}
+
+/**
+ * Review-round binding (SPEC «Интеграция с V2 runner»): pins the run to one
+ * round packet in `run.json` before the first session, and on resume re-proves
+ * the stored binding against the current packet bytes — a changed packet
+ * refuses before any step (no silent restart with another packet), and a
+ * rebind to another task dir or round refuses too. The stored pin is the
+ * authority; `card.json` is never touched here, its single writer remains
+ * `card-checkpoint.ts`. An unbound run keeps its checkpoint byte-identical.
+ */
+function bindReviewRound(options: RunStackOptions, state: RunState, runDir: string): void {
+  const stored = state.reviewRound;
+  if (stored !== undefined) {
+    assertReviewRoundBinding(stored);
+    const current = packetFileSha256(stored.taskDir, stored.round);
+    if (current === undefined) {
+      throw new ReviewRoundError(
+        "review_round_packet_missing",
+        `${stored.taskDir}/review-r${stored.round}/packet.md does not exist; the bound packet is gone`,
+      );
+    }
+    if (current !== stored.packetSha256) {
+      throw new ReviewRoundError(
+        "review_round_packet_changed",
+        `resume refused: ${stored.taskDir}/review-r${stored.round}/packet.md hash ${current} differs from run.json reviewRound.packetSha256 ${stored.packetSha256}`,
+      );
+    }
+    const requested = options.reviewRound;
+    if (requested !== undefined) {
+      const taskDir = path.resolve(requested.taskDir);
+      if (taskDir !== stored.taskDir || requested.round !== stored.round) {
+        throw new ReviewRoundError(
+          "review_round_rebind",
+          `resume refused: cannot rebind the review round from ${stored.taskDir} r${stored.round} to ${taskDir} r${requested.round}`,
+        );
+      }
+      // Same binding: the stored pin stays and the guard above proved the bytes.
+    }
+    return;
+  }
+
+  const requested = options.reviewRound;
+  if (requested === undefined) return;
+
+  validateReviewRound(requested.round);
+  if (requested.taskDir.trim().length === 0) {
+    throw new ReviewRoundError("invalid_task_dir", "reviewRound.taskDir must be a non-empty string");
+  }
+  const taskDir = path.resolve(requested.taskDir);
+  const packetSha256 = packetFileSha256(taskDir, requested.round);
+  if (packetSha256 === undefined) {
+    throw new ReviewRoundError(
+      "packet_missing",
+      `${taskDir}/review-r${requested.round}/packet.md does not exist; run packet for round ${requested.round} first`,
+    );
+  }
+  state.reviewRound = {
+    taskDir,
+    round: requested.round,
+    packetSha256,
+    status: requested.status === undefined ? "bound" : requiredString(requested.status, "reviewRound status"),
+  };
+  persistRunState(runDir, state);
+}
+
+/**
+ * Fan-out A packet block (SPEC «Интеграция с V2 runner»): when the run is
+ * bound to a review round, every node of the wave receives the same pinned
+ * packet hash, so all lanes review one packet. Lane results stay separate
+ * (`<lane>.json` per lane in the task dir); the summary is pure code per
+ * `invariants/fanout.md` — `fanInLaneFindings` in review-round-closure.ts is
+ * reused by `record` and is never duplicated here. An unbound run keeps its
+ * byte-identical prompt.
+ */
+function reviewRoundPacketBlock(base: string, binding: ReviewRoundBinding | undefined): string {
+  if (binding === undefined) return base;
+  return `${base}
+
+## Пакет ревью
+
+Этот прогон привязан к одному пакету раунда; все узлы волны получают один и тот же пакет:
+
+- taskDir: ${binding.taskDir}
+- round: ${binding.round}
+- packetSha256: ${binding.packetSha256}
+
+Результат каждой линии — отдельный файл; сводку делает код по правилам fan-out:
+дедуп находок по (file, line ?? 0, problem), severity — максимум, класс дефекта
+по приоритету spec > environment > plan > code. Отдельной сессии-сводки нет.
+`;
+}
+
 const SPEC_STATUS_LINE = /^([ \t]*>?[ \t]*Status:[ \t]*)[^\r\n]*/im;
 
 /**
@@ -1689,7 +1802,9 @@ async function runFanoutPhase(
   const nodeStep = (node: FanoutManifest["nodes"][number]): PipelineStepDef => ({
     id: node.stepId,
     agent,
-    task: fanoutNodePrompt(basePrompt(), node.focus, partition),
+    // Fan-out A: every node of the wave receives the same pinned packet hash
+    // when the run is bound to a review round; unbound runs stay byte-identical.
+    task: reviewRoundPacketBlock(fanoutNodePrompt(basePrompt(), node.focus, partition), state.reviewRound),
     permissions: stackPermissions(role),
   });
 
@@ -3318,6 +3433,10 @@ export async function runStack(options: RunStackOptions): Promise<StackResult> {
       stack: { version: 1, phase: "discover", agents: options.agents },
     };
   }
+
+  // Review-round binding: pinned before the first session; on resume the
+  // stored packet hash is re-proved before any step starts.
+  bindReviewRound(options, state, runDir);
 
   if (state.stack !== undefined && state.stack.agentUsage === undefined && state.steps.length > 0) {
     state.stack.agentUsage = deriveAgentUsage(state.steps);

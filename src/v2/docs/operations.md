@@ -38,6 +38,25 @@ Step-артефакт печатает `- Cwd:` только когда cwd от
 читает: доска знает только `flow`/`stack_run`, фазу показывает `--board`
 read-only. Детали полей и recovery — в разделе [Stack-карточки](board.md#stack-карточки-flow-cardjson-и-resume-phase-2c).
 
+## Пакет ревью (review-round)
+
+Артефакты раунда ревью лежат в `<task-dir>/review-rN/` (task-dir отслеживаемый,
+не `.context/`): `revision.json` (замороженная ревизия), `diff.txt`/
+`manifest.json`, `packet.md` и `packet.json` (один пакет на раунд,
+`packetSha256`/`revisionSha256`), `inputs/` (read-only копии метода и
+диффа/манифеста, режим `0400`, без симлинков, без переиспользования),
+`scratch/`, `<lane>.json` (результат каждой линии), `verify.json`
+(диагностический отчёт `verify`, не источник истины) и `receipt.json`
+(квитанция: `{round, status, packetSha256, revisionSha256, lanes[],
+openDisputed[], timestamps}`; `lanes` — `string[]` имён линий с актуальным
+результатом). Durable-политика: task-dir не должен проходить через
+`git checkout`/упаковку, сбрасывающую режим `0400`; восстановление прав вместо
+отказа запрещено. Прогон может быть привязан к раунду: `run.json.reviewRound`
+(`{taskDir, round, packetSha256, status}`), и resume отказывает до любого шага
+при изменившемся пакете. Команды `freeze|packet|verify|record` — в
+[pipelines.md](pipelines.md#пакет-ревью-и-квитанции-раундов-review-round);
+`stats`, `--deliver` и `scaffold` не реализованы.
+
 ## Модель и стоимость
 
 По умолчанию:

@@ -126,6 +126,21 @@ Aggregate сериализуется каноническим компактны
 завершения даёт одинаковые JSON и hash. Воспроизводимость самих моделей не
 обещается.
 
+## Review-round и режим A
+
+Если прогон привязан к раунду ревью (`run.json.reviewRound`), fan-out A раздаёт
+всем узлам волны один и тот же запинованный пакет: в промпт каждого узла
+добавляется блок «Пакет ревью» с `taskDir`, `round` и `packetSha256`. Результаты
+линий остаются отдельными файлами `<lane>.json` в task-dir; сводку делает код по
+правилам дедупа выше (`fanInLaneFindings`), без отдельной сессии-сводки.
+Resume отказывает до любого шага при изменившемся пакете
+(`review_round_packet_changed`) или перепривязке к другому task-dir/раунду
+(`review_round_rebind`); `card.json` не пишется (single writer —
+`card-checkpoint.ts`). Непривязанный прогон получает байт-идентичный промпт и
+прежний checkpoint. Команды раунда (`freeze|packet|verify|record`) — см.
+[pipelines.md](pipelines.md#пакет-ревью-и-квитанции-раундов-review-round);
+`stats`, `--deliver` и `scaffold` не реализованы.
+
 ## Routing, blocked и resume
 
 - `plan_review`: `pass` → `implementing`; `changes_requested` → один plan

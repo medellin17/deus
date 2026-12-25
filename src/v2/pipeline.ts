@@ -34,6 +34,7 @@ import type {
   PipelineStepDef,
   PlanNode,
   PlanStep,
+  ReviewRoundBinding,
   RunState,
   StepExecution,
 } from "./types.ts";
@@ -108,6 +109,31 @@ export function runDirFor(projectDir: string, runId: string): string {
   return path.join(projectDir, ".deus", "runs", runId);
 }
 
+/**
+ * Shape validation of a stored review-round binding (SPEC «Интеграция с V2
+ * runner»). Fail-closed: a malformed binding refuses before any step instead
+ * of being silently ignored. An absent binding is legal — legacy runs carry
+ * no field and behave byte-identically.
+ */
+export function assertReviewRoundBinding(value: unknown): asserts value is ReviewRoundBinding {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error("run.json reviewRound must be an object");
+  }
+  const record = value as Record<string, unknown>;
+  if (typeof record.taskDir !== "string" || record.taskDir.trim().length === 0) {
+    throw new Error("run.json reviewRound.taskDir must be a non-empty string");
+  }
+  if (!Number.isInteger(record.round) || (record.round as number) < 1) {
+    throw new Error("run.json reviewRound.round must be a positive integer");
+  }
+  if (typeof record.packetSha256 !== "string" || !/^[a-f0-9]{64}$/.test(record.packetSha256)) {
+    throw new Error("run.json reviewRound.packetSha256 must be a sha256 hex string");
+  }
+  if (typeof record.status !== "string" || record.status.trim().length === 0) {
+    throw new Error("run.json reviewRound.status must be a non-empty string");
+  }
+}
+
 export function makeRunId(now = new Date()): string {
   const stamp = now.toISOString().replace(/[-:]/g, "").replace(".", "");
   return `run-${stamp}`;
@@ -134,6 +160,9 @@ export function loadRunState(projectDir: string, runId: string): RunState {
       `checkpoint ${runId} belongs to a team run, not a pipeline; --resume cannot continue it`,
     );
   }
+  // A stored review-round binding is validated on load: a malformed binding
+  // must fail closed on every resume path, not only inside runStack.
+  if (state.reviewRound !== undefined) assertReviewRoundBinding(state.reviewRound);
   return state;
 }
 

@@ -161,6 +161,23 @@ export interface ApplyResult {
   aborted?: boolean;
 }
 
+/**
+ * Review-round binding of a run (SPEC «Интеграция с V2 runner»): the run is
+ * pinned to one round packet. `card.json` stays the single writer of card
+ * state; the packet lives next to the task dir, and resume refuses before any
+ * step when the stored `packetSha256` no longer matches the packet bytes.
+ */
+export interface ReviewRoundBinding {
+  /** Task directory owning `<taskDir>/review-rN/`. */
+  taskDir: string;
+  /** Round number pinned by the binding. */
+  round: number;
+  /** SHA-256 of the pinned `packet.md` bytes. */
+  packetSha256: string;
+  /** Round status recorded with the binding; `"bound"` unless provided. */
+  status: string;
+}
+
 export interface RunState {
   version: 1;
   runId: string;
@@ -183,6 +200,8 @@ export interface RunState {
   conductor?: ConductorState;
   /** Mission contract binding (version + body hash) attached to this run. */
   mission?: MissionBinding;
+  /** Review-round binding; absent for runs without a review round. */
+  reviewRound?: ReviewRoundBinding;
   error?: string;
   cost?: number;
   /** Aggregate cost knowledge across steps, planner and conflict resolution. */

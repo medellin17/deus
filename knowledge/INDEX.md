@@ -2,7 +2,7 @@
 confidence: low
 status: draft
 valid_from: 2026-12-13
-last_verified: 2026-12-13
+last_verified: 2026-12-25
 ---
 
 # knowledge — deus
@@ -14,3 +14,27 @@ last_verified: 2026-12-13
 |---|---|---|
 | [bugs.md](bugs.md) | Разобранные баги: симптом → причина → фикс | Странное поведение, регрессии |
 | [patterns.md](patterns.md) | Грабли и обходы | Повторяющаяся проблема |
+
+## Уроки
+
+### 2026-12-25 — Пакет ревью: одна квитанция на ревизию, `receipt.json.lanes: string[]`, fail-closed
+
+- **Проект-источник:** deus
+- **Оригинал:** `tasks/2026-12-25-review-round/STATUS.md`, `SPEC.md` (корень)
+- **Статус:** действующая
+- **Уверенность:** высокая — покрыто unit-тестами (итог 2187 pass / 0 fail)
+- **Суть:** три решения review-round и почему они такие.
+  (1) Одна квитанция на ревизию: `receipt.json` привязан к
+  `packetSha256`/`revisionSha256`; повторный `freeze` с отличной ревизией —
+  отказ, с идентичной — idempotent. Иначе вердикт раунда «отмывается»
+  правками после ревью, и одобрение переносится на другие байты.
+  (2) `receipt.json.lanes: string[]` — контракт между `record` и
+  closure/packet следующего раунда: закрытие читает `LANE#INDEX` 1-based по
+  `findings[]` линии. Объекты вместо строк (дефект C5, попытка 1) ломали
+  раунд ≥2 (`[object Object].json` → `lane_result_missing`): формат receipt
+  — часть контракта, а не деталь реализации.
+  (3) Fail-closed до записи: `verify` пересчитывает хеши ревизии/пакета/
+  входов перед `record` (любой FAIL → exit 1, стоп до dispatch), раунд ≥5
+  без дословного `--owner-continue` в `packet.md` — отказ. Проверять байты
+  до квитанции дешевле, чем отзывать её после.
+  Инвариант: [`invariants/stack.md`](../invariants/stack.md), C27.

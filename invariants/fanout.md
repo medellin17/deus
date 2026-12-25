@@ -36,6 +36,28 @@ Mode A fans out only `plan_review` and `verify`; it is configured in `deus.json`
   **Why:** Fan-out is opt-in, and a default run must not change behavior, evidence or spend.
   **Check:** `stack.test.ts` "keeps strict n=1 behavior when fan-out is configured off", "keeps the legacy single verifier session when verify.n=1", "does not derive phantom reviewer sessions from pending or synthetic slots"; the existing `stack.test.ts`, `cli-stack.test.ts` and `card-stack.test.ts` suites remain green.
 
+- **Rule:** Review-round binding does not change the wave: when `run.json.reviewRound`
+  pins the run to a round packet, every node of the mode-A wave receives the same
+  pinned `packetSha256` (the «Пакет ревью» prompt block); lane results stay
+  separate `<lane>.json` files in the task dir and the summary is the pure
+  fan-in above (`fanInLaneFindings` in `review-round-closure.ts`), never a
+  duplicated dedupe and never an extra session. Resume refuses before any step
+  when the stored binding's `packetSha256` differs from the current packet bytes
+  (`review_round_packet_changed`) or rebinds to another task dir/round
+  (`review_round_rebind`); `card.json` stays untouched (single writer
+  `card-checkpoint.ts`); an unbound run keeps byte-identical prompts and
+  checkpoint.
+  **Why:** All lanes must review one pinned packet, and a changed packet must not
+  be silently resumed under a stale verdict; reusing the fan-in keeps one
+  dedupe/precedence implementation.
+  **Check:** `src/__tests__/v2/review-round-integration.test.ts` "hands fan-out A
+  every node the same packetSha256 and keeps lane slots separate", "keeps lane
+  results in separate files and summarizes them with the reused fan-in", "leaves
+  card.json untouched (single writer is card-checkpoint.ts)", "writes the binding
+  into run.json and reads it back; unbound runs carry no field", "refuses resume
+  when the packet changed, before any step", "refuses a resume that rebinds to
+  another task dir or round".
+
 ## Orchestration C19 — stack fan-out mode B
 
 Mode B is best-of-N planning: initial `planning` runs N `planner` candidates plus one judge session, and only the winner plan is written. It is configured in `deus.json`, never by CLI flags or an LLM; C17 is not weakened.

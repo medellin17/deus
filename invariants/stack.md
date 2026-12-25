@@ -186,6 +186,109 @@
   **Why:** These are the recorded readings of SPEC corners; unnamed, they would be re-litigated as defects or silently "fixed" into divergence between the two stack paths.
   **Check:** `unborn HEAD skips scope check` and `scopeViolations and normalizeRepoPath normalize separators, subtrees and statuses` (`stack.test.ts`); fan-out all-invalid / resume-reparse tests (`excludes a mechanical-without-files candidate and never picks it as winner`, `excludes a stale valid:true slot whose plan omits mechanical files on resume`); D3 lazy-set behaviour in the confirmed-command preflight tests above.
 
+## Orchestration C27 — review round: freeze/packet/verify/record
+
+- **Rule:** One round owns exactly one revision, one packet and one receipt.
+  `freeze` pins `<task-dir>/review-rN/revision.json` (git: HEAD, scope and
+  canonical `diff.txt` incl. untracked with `diffSha256`; non-git `--paths`:
+  `manifest.json` with `manifestSha256`); a re-freeze with a different revision
+  (beyond `frozenAt`) refuses and an identical one is idempotent. `packet` pins
+  `packet.json` exactly once (`packet_already_pinned` on regeneration) with
+  `packetSha256`, `revisionSha256`, `lanes[]` and `inputs[]`; `record` writes one
+  `receipt.json` per round. Round ≥5 refuses `freeze` without a non-empty
+  `--owner-continue` and stores the decision verbatim; `packet` requires the same
+  decision verbatim in `packet.md`. `inputs/` are fresh regular files at mode
+  `0400`, no symlinks, no reuse of existing files.
+  **Why:** Approval must bind to exact bytes: a re-pinned revision or a
+  regenerated packet must not carry a verdict produced against different bytes,
+  and a long round must carry an explicit owner decision instead of an implicit
+  pass.
+  **Check:** `src/__tests__/v2/review-round-freeze.test.ts` ("canonicalJson sorts
+  object keys and sha256 hashes bytes", "pins git revision: HEAD, implicit scope
+  with exclusions, canonical diff incl. untracked", "non-git --paths pins a
+  manifest sorted by path", "round >= 5 refuses without owner-continue and pins
+  it verbatim with it", "refreeze refuses a different revision and is idempotent
+  for an identical one"); `review-round-packet.test.ts` ("pins a git packet:
+  hashes, default lanes, canonical packet.md, 0400 inputs, scratch", "refuses
+  regeneration of a pinned packet", "refuses foreign files in inputs/",
+  "refuses symlinks in the method baseline source", "refuses symlinks already in
+  inputs/", "rewrites inputs fresh without reusing existing files", "requires the
+  owner decision verbatim in packet.md"); `cli-review-round.test.ts` ("refuses
+  regenerating a pinned packet with packet_already_pinned").
+- **Rule:** `verify` is fail-closed on tampering of every pinned surface, with the
+  two revision checks split: `packet_unchanged` (packet.md bytes),
+  `revision_file_unchanged` (revision.json bytes incl. `frozenAt`),
+  `revision_target_unchanged` (recomputed head/scope/diffSha256/manifestSha256/
+  ownerContinue against `target`, optional `--head`/`--diff-file`/`--paths`;
+  `frozenAt` is not recomputed), `inputs_unchanged` (exact file set, sha256,
+  regular files, mode `0400`, no symlinks; reasons `input_changed`,
+  `input_mode_changed`, `foreign_input`, `input_missing`, `symlink_not_allowed`)
+  and `deliver_unchanged` (any `deliver` field refuses). Any FAIL writes
+  `verify.json` and refuses before dispatch; `record` runs `verify` first and
+  refuses before writing the receipt.
+  **Why:** A verdict accepted against tampered bytes is not evidence about the
+  frozen revision; the split lets a `frozenAt`-only rewrite be reported without
+  blaming the target.
+  **Check:** `src/__tests__/v2/review-round-verify.test.ts` ("passes on an
+  untouched git round and writes verify.json", "fails packet_unchanged when
+  packet.md bytes are tampered", "fails only revision_file_unchanged for a
+  frozenAt-only rewrite (split of the two revision checks)", "fails
+  revision_target_unchanged when HEAD moves", "fails inputs_unchanged with
+  input_changed for tampered input bytes", "fails inputs_unchanged with
+  input_mode_changed for a 0400 to 0600 flip", "fails inputs_unchanged with
+  foreign_input for an extra file", "fails inputs_unchanged with input_missing
+  for a removed file", "fails inputs_unchanged with symlink_not_allowed for a
+  symlinked input", "fails deliver_unchanged when the revision carries a deliver
+  field", "writes verify.json with failures and refuses with verify_failed");
+  `review-round-record.test.ts` ("runs verify first and refuses before writing
+  the receipt").
+- **Rule:** Closure is address-based and total: `packet.md` must carry
+  `## Закрытие замечаний` covering every finding of the previous round by
+  `LANE#INDEX` tokens (1-based over `findings[]` of each `review-r(N-1)/<lane>.json`
+  named by `receipt.json.lanes`), lines `- <lane>#<index>: ...` (merged
+  `- lane1#1, lane2#2: ...` allowed) in the forms `нарушено → исправлено → где
+  проверено → evidence`, `исправлено → где проверено → evidence` or `оспорено →
+  evidence`; empty evidence after the arrow refuses `closure_malformed_line`; a
+  missing previous receipt or a round gap refuses (`round_gap`) before any
+  session.
+  **Why:** A round must answer every finding by address, not by a vague "done";
+  a gap or a missing receipt would silently drop an earlier finding.
+  **Check:** `src/__tests__/v2/review-round-closure.test.ts` ("parses all closure
+  forms and merged tokens, 1-based", "refuses a missing section and malformed
+  lines", "covers every finding 1-based by findings[] order", "refuses when a
+  finding is not covered", "fails closed on a missing receipt and on a round
+  gap"); `review-round-packet.test.ts` ("closes every finding of the previous
+  receipt (fixed and disputed forms)", "refuses when a finding is not covered",
+  "refuses round N>1 without the previous receipt").
+- **Rule:** Disputes stay open until the raising lane withdraws them, and the
+  receipt names its lanes: an `оспорено` line enters `receipt.json.openDisputed`
+  and blocks `accepted` until the raising lane withdraws the finding via
+  `withdrawnFindings: ["<lane>#<index>"]` in its own `<lane>.json` of a later
+  round; withdrawal by another lane does not resolve it. `receipt.json.lanes` is
+  `string[]` — the names of the lanes carrying a valid current result, in
+  `packet.json.lanes` order; per-lane data stays in `<lane>.json`. `record`
+  refuses `accepted` with any finding or an unwithdrawn dispute and folds lane
+  results with the pure fan-in of `invariants/fanout.md` (dedupe
+  `(file, line ?? 0, problem)`, max severity, defect precedence
+  `spec > environment > plan > code`), mapping the round status to `Verdict`
+  (`accepted`↔`pass/none`, `needs_changes`↔`changes_requested`,
+  `incomplete`↔`blocked`) with priority `needs_changes > incomplete > accepted`
+  and no voting.
+  **Why:** A disputed finding closed by a different lane would launder the
+  dispute; lane names in the receipt keep the closure loop addressable without
+  duplicating lane data.
+  **Check:** `src/__tests__/v2/review-round-closure.test.ts` ("a disputed finding
+  enters openDisputed and blocks accepted", "withdrawal by the raising lane
+  resolves the dispute", "withdrawal by another lane does not resolve the
+  dispute", "dedupes by (file, line ?? 0, problem) keeping max severity");
+  `review-round-record.test.ts` ("refuses accepted with findings", "retains an
+  open disputed finding until the raising lane withdraws it", "resolves a
+  disputed finding when the raising lane withdraws it", "records accepted when
+  every lane passes cleanly and writes the receipt", "refuses round N > 1
+  without the previous receipt with missing_receipt", "dedupes identical
+  findings across lanes in the verdict", "prefers needs_changes over incomplete
+  without voting").
+
 ## Orchestration C6 — stack CLI, artifacts and safe apply
 
 - **Rule:** `run.md` records stack phase, SPEC/PLAN hashes, accepted plan, current card, rework counters, close timestamp and the latest structured verdict; the step table includes each verdict. Legacy summaries remain readable.

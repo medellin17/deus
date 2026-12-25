@@ -140,6 +140,65 @@ StackPlan — отдельная схема карточек `id/title/why/what/
 runner выбирает исполнителя по `kind`, но `PLAN.md` с карточками остаётся
 runner-owned. Старые `build/fix/audit/auto` не меняют поведение.
 
+## Пакет ревью и квитанции раундов (review-round)
+
+Ревью привязано к конкретной ревизии и машино-проверяемо:
+`freeze → packet → verify → record`. Это top-level подкоманды V2 CLI, не шаги
+пайплайна:
+
+```bash
+npm run v2 -- --cwd <project> freeze --task-dir <dir> --round N --target <repo> [--paths p1,p2,...] [--owner-continue "<решение>"]
+npm run v2 -- --cwd <project> packet --task-dir <dir> --round N --file <packet.md> [--method-baseline <dir>] [--lanes id1,id2,...]
+npm run v2 -- --cwd <project> verify --task-dir <dir> --round N [--head <sha>] [--diff-file <path>] [--paths p1,p2,...]
+npm run v2 -- --cwd <project> record --task-dir <dir> --round N --status accepted|needs_changes|incomplete
+  --lane <lane>:<status>:<result>[:<meta>] ... [--unavailable <lane> ...]
+```
+
+Каждая команда печатает один компактный JSON `{ok, ...}` в stdout; exit `0` при
+успехе, exit `1` при любом отказе (fail-closed), включая parse-level ошибки
+аргументов.
+
+- `freeze` замораживает ревизию в `<task-dir>/review-rN/revision.json`:
+  git-режим — HEAD, scope и канонический `diff.txt` (включая untracked) с
+  `diffSha256`; не-git с `--paths` — `manifest.json` с `manifestSha256`.
+  Повторный freeze с отличной ревизией отказывает, с идентичной — idempotent.
+  Раунд ≥5 без непустого `--owner-continue` отказывает; решение дословно
+  пишется в `revision.json`.
+- `packet` запиновывает один пакет раунда: `packet.json`
+  (`packetSha256`, `revisionSha256`, `lanes[]`, `inputs[]`), канонический
+  `packet.md`, read-only `inputs/` (метод + дифф/манифест, режим `0400`, без
+  симлинков, без переиспользования) и `scratch/`. Перегенерация запинованного
+  пакета — отказ `packet_already_pinned`. `packet.md` обязан содержать
+  `## Закрытие замечаний` с адресным закрытием каждой находки прошлого раунда
+  `LANE#INDEX` (формы `исправлено` / `нарушено → исправлено` / `оспорено` с
+  непустым evidence после стрелки); при `--owner-continue` решение должно
+  встречаться в `packet.md` дословно.
+- `verify` перед dispatch сверяет байты: `packet_unchanged`,
+  `revision_file_unchanged` и `revision_target_unchanged` (две отдельные
+  проверки ревизии), `inputs_unchanged` (точный набор, sha256, regular files,
+  `0400`, без симлинков) и `deliver_unchanged`. Любой FAIL — `verify.json` с
+  перечнем провалов и отказ.
+- `record` сначала вызывает `verify`, затем сводит результаты линий
+  (`<lane>.json`) в `receipt.json` (привязка к хешам, `openDisputed`,
+  timestamps) и `Verdict`; спорная находка удерживается до отзыва поднявшей
+  линией.
+
+Артефакты раунда — в `<task-dir>/review-rN/`: `revision.json`,
+`diff.txt`/`manifest.json`, `packet.md`, `packet.json`, `inputs/`, `scratch/`,
+`<lane>.json`, `verify.json`, `receipt.json`.
+
+Интеграция с runner: `run.json` хранит привязку
+`reviewRound: {taskDir, round, packetSha256, status}`; resume отказывает до
+любого шага при изменившемся пакете и при перепривязке к другому task-dir/
+раунду. `card.json` не пишется (single writer — `card-checkpoint.ts`).
+Durable-политика: task-dir не должен проходить через `git checkout`/упаковку,
+сбрасывающую режим `0400`; восстановление прав вместо отказа запрещено.
+
+Не реализованы в первом релизе: `stats`, `--deliver` и `scaffold` — `packet.md`
+формируется агентом/оркестратором, runner только проверяет его и хеширует.
+Полное правило — инвариант C27 в
+[`invariants/stack.md`](../../../invariants/stack.md).
+
 ## Планировщик
 
 ```bash
